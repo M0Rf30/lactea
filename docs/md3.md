@@ -144,7 +144,7 @@ What a switch replaces:
 |---|---|
 | `EngineConfig::compat` / `Engine::current_compat()` | the new mode (`PresetReport::compat` says which mode a load ran under) |
 | renderer | the next renderer is `Renderer::sibling_with_compat`: same size / mesh / stroke setting, the shared pipelines and noise (neither depends on the mode), new images and the new mode's `CompatRules` |
-| audio analysis | a new `Analyzer` of the mode (`Md3` or `ProjectM`, `VolumeSensitivity` from the config); the PCM ring is carried over (`Analyzer::take_pcm_from`), the long-term averages restart |
+| audio analysis | the `Analyzer` of the mode (`Md3`, or `ProjectM` for projectM and MilkDrop 2). With `auto_compat` the engine keeps both running on the same PCM and frames, so the levels are those of an engine that ran in the new mode all along |
 | expression dialect | a new `GlobalMemory` of the mode's dialect on the same `rand()` stream (`GlobalMemory::sharing_rng_with_dialect`): `reg00..reg99` / `gmegabuf` start empty |
 | shader translation, importer flavour, EEL join rules, per-frame / per-vertex / wave / shape contexts, sprite, `q33..q64` | built by the load itself from the new rules (nothing is cached across loads) |
 | kept | MD3 input state (mouse, shader FFT smoothing), `.milk2` header carry-over, seeded streams, the clock, `EngineConfig` MD3 settings (they only act in MD3) |
@@ -160,7 +160,7 @@ Transitions:
 
 A mixed pair cannot use projectM's image-space blend: it needs both presets to keep rendering, but the running
 preset's contexts (dialect, `q33..q64`, `t9..t16`), its audio analysis, the renderer rules and the per-frame frame
-builder all follow the one engine-wide mode, and the audio analyser and the EEL memory are single objects. Making
+builder all follow the one engine-wide mode, and the audio analyser in use and the EEL memory are single objects. Making
 them per slot would touch every frame path for a transition that happens at most once per mode change. MD2 -> MD3
 would be the one pair a MD2-style blend could cover, but the old state's contexts have no `q33..q64` / `t9..t16`
 to blend, and detection never produces MD2, so it falls under the same rule (hard cut).

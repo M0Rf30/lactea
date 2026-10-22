@@ -24,12 +24,13 @@ impl Engine {
         MAX_SAMPLES
     }
 
-    /// The PCM source now runs at `sample_rate` Hz (a capture reopened on another device); `0` is ignored. Analyzers
-    /// created by later mode switches use it too.
+    /// The PCM source now runs at `sample_rate` Hz (a capture reopened on another device); `0` is ignored.
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         if sample_rate > 0 {
             self.cfg.sample_rate = sample_rate;
-            self.analyzer.set_sample_rate(sample_rate);
+            for a in self.analyzers_mut() {
+                a.set_sample_rate(sample_rate);
+            }
         }
     }
 
@@ -37,7 +38,9 @@ impl Engine {
     /// stereo (more channels: only the first two are analysed). Feeds the BeatDrop shader FFT like
     /// [`Engine::push_pcm_f32`].
     pub fn push_pcm_i16(&mut self, interleaved: &[i16], channels: usize) {
-        self.analyzer.push_pcm_i16(interleaved, channels);
+        for a in self.analyzers_mut() {
+            a.push_pcm_i16(interleaved, channels);
+        }
         if self.cfg.compat.rules().md2_shader_inputs {
             self.md2_in.push_pcm_i16(interleaved, channels);
         }
@@ -46,7 +49,9 @@ impl Engine {
     /// `projectm_pcm_add_uint8`: interleaved unsigned 8-bit PCM (silence = 128). Feeds the BeatDrop shader FFT like
     /// [`Engine::push_pcm_f32`].
     pub fn push_pcm_u8(&mut self, interleaved: &[u8], channels: usize) {
-        self.analyzer.push_pcm_u8(interleaved, channels);
+        for a in self.analyzers_mut() {
+            a.push_pcm_u8(interleaved, channels);
+        }
         if self.cfg.compat.rules().md2_shader_inputs {
             self.md2_in.push_pcm_u8(interleaved, channels);
         }

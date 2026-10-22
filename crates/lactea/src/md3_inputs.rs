@@ -180,10 +180,10 @@ impl Md3Inputs {
     }
 }
 
-/// The audio analyzer of an engine: MilkDrop 3's under `CompatRules::md3_audio_analysis` (with the configured
+/// An audio analyzer of an engine: MilkDrop 3's with `md3` (`CompatRules::md3_audio_analysis`; it gets the configured
 /// `VolumeSensitivity`), otherwise the projectM one.
-pub(crate) fn new_analyzer(cfg: &EngineConfig) -> Analyzer {
-    if cfg.compat.rules().md3_audio_analysis {
+pub(crate) fn new_analyzer(cfg: &EngineConfig, md3: bool) -> Analyzer {
+    if md3 {
         let mut a = Analyzer::with_mode(cfg.sample_rate, AnalysisMode::Md3);
         a.set_volume_sensitivity(cfg.volume_sensitivity);
         a

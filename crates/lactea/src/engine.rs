@@ -13,7 +13,7 @@ use crate::{
     ShaderOutcome, ShaderOverride, Transition, TransitionInfo,
 };
 use lactea_abi::{PassKind, ShaderInterface, TexSource};
-use lactea_audio::{Analyzer, AudioFrame};
+use lactea_audio::{AnalysisMode, Analyzer, AudioFrame};
 use lactea_eel::{GlobalMemory, Lane};
 use lactea_hlsl::{Options as HlslOptions, default_comp_shader, default_warp_shader};
 use lactea_preset::{
@@ -166,7 +166,6 @@ struct Candidate {
 /// What [`Engine::enter_compat`] replaced, to put back when the load that triggered the switch fails.
 struct CompatUndo {
     compat: Compat,
-    analyzer: Analyzer,
     rng_owner: GlobalMemory,
 }
 
@@ -252,6 +251,9 @@ pub struct Engine {
     device: wgpu::Device,
     queue: wgpu::Queue,
     analyzer: Analyzer,
+    /// The analyzer of the other analysis mode, only with [`EngineConfig::auto_compat`]. It hears the same PCM and is
+    /// advanced with the same frames, so a mode switch continues from levels that have settled.
+    standby_analyzer: Option<Analyzer>,
     provider: Option<Box<dyn TextureProvider>>,
     /// Textures and sprites the provider decoded, kept across preset loads (cleared with the provider).
     media_cache: MediaCache,
@@ -360,7 +362,10 @@ impl Engine {
         let rng_owner = GlobalMemory::with_dialect(eel_dialect(&cfg.compat.rules()));
         rng_owner.set_rng_seed(eel_seed(cfg.seed));
         Ok(Self {
-            analyzer: new_analyzer(&cfg),
+            analyzer: new_analyzer(&cfg, cfg.compat.rules().md3_audio_analysis),
+            standby_analyzer: cfg
+                .auto_compat
+                .then(|| new_analyzer(&cfg, !cfg.compat.rules().md3_audio_analysis)),
             device: device.clone(),
             queue: queue.clone(),
             provider: None,
@@ -530,7 +535,9 @@ impl Engine {
 
     /// Interleaved float PCM (`-1..1`), any channel count (only the first two are used).
     pub fn push_pcm_f32(&mut self, interleaved: &[f32], channels: usize) {
-        self.analyzer.push_pcm_f32(interleaved, channels);
+        for a in self.analyzers_mut() {
+            a.push_pcm_f32(interleaved, channels);
+        }
         if self.cfg.compat.rules().md2_shader_inputs {
             self.md2_in.push_pcm(interleaved, channels);
         }
@@ -551,7 +558,14 @@ impl Engine {
             return;
         }
         self.cfg.volume_sensitivity = sensitivity;
-        self.analyzer.set_volume_sensitivity(sensitivity);
+        for a in self.analyzers_mut() {
+            a.set_volume_sensitivity(sensitivity);
+        }
+    }
+
+    /// The analyzer in use and the standby one.
+    pub(crate) fn analyzers_mut(&mut self) -> impl Iterator<Item = &mut Analyzer> {
+        std::iter::once(&mut self.analyzer).chain(&mut self.standby_analyzer)
     }
 
     /// Every renderer the engine owns (active, incoming, idle spare).
@@ -970,8 +984,7 @@ impl Engine {
     fn enter_compat(&mut self, compat: Compat) -> CompatUndo {
         let previous = self.cfg.compat;
         self.cfg.compat = compat;
-        let mut analyzer = new_analyzer(&self.cfg);
-        analyzer.take_pcm_from(&self.analyzer);
+        self.select_analyzer();
         // the BeatDrop shader FFT only sees PCM pushed while its rules are active: it continues from the analyzer's
         // ring (576 frames, fewer than its 2048-frame window)
         if compat.rules().md2_shader_inputs {
@@ -981,15 +994,24 @@ impl Engine {
             GlobalMemory::sharing_rng_with_dialect(&self.rng_owner, eel_dialect(&compat.rules()));
         CompatUndo {
             compat: previous,
-            analyzer: std::mem::replace(&mut self.analyzer, analyzer),
             rng_owner: std::mem::replace(&mut self.rng_owner, owner),
+        }
+    }
+
+    /// Put the analyzer of the engine's current mode in use (projectM and MilkDrop 2 share one).
+    fn select_analyzer(&mut self) {
+        let md3 = self.cfg.compat.rules().md3_audio_analysis;
+        if md3 != (self.analyzer.mode() == AnalysisMode::Md3)
+            && let Some(standby) = &mut self.standby_analyzer
+        {
+            std::mem::swap(&mut self.analyzer, standby);
         }
     }
 
     /// Undo [`Engine::enter_compat`] after a failed load: the running preset keeps its mode.
     fn leave_compat(&mut self, undo: CompatUndo) {
         self.cfg.compat = undo.compat;
-        self.analyzer = undo.analyzer;
+        self.select_analyzer();
         self.rng_owner = undo.rng_owner;
         // a failed load hands its renderer back to the spare slot, built for the mode that failed
         if let Some(r) = self.spare.as_mut().filter(|r| r.compat() != undo.compat) {
@@ -1617,7 +1639,9 @@ impl Engine {
         let dt = self.last_time.map_or(0.0, |t| (clock.time - t).max(0.0));
         self.last_time = Some(clock.time);
         self.last_frame_no = clock.frame;
-        self.analyzer.update_dt(dt);
+        for a in self.analyzers_mut() {
+            a.update_dt(dt);
+        }
         let forced = self.forced.take();
         let forced_incoming = self.forced_incoming.take();
         let forced_blend = self.forced_blend.take();

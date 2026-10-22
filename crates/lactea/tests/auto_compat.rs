@@ -372,6 +372,54 @@ fn after_a_switch_a_preset_renders_as_in_a_fixed_engine() {
     }
 }
 
+/// A mode switch in the middle of a song must not restart the long-term averages: the levels are those of an engine
+/// that ran in the new mode all along, also on the way back and after a failed load.
+#[test]
+fn audio_levels_continue_across_mode_switches() {
+    let play = |rigs: &mut [&mut Rig], frames: u32| {
+        for _ in 0..frames {
+            let at = rigs[0].frame;
+            let pcm: Vec<f32> = (at * 735..(at + 1) * 735)
+                .flat_map(|i| {
+                    let t = i as f32 / 44_100.0;
+                    let beat = 1.0 - (t * 2.0).fract();
+                    let s = beat * (0.4 * (t * 700.0).sin() + 0.2 * (t * 30_000.0).sin());
+                    [s, 0.5 * s]
+                })
+                .collect();
+            for rig in rigs.iter_mut() {
+                rig.engine.push_pcm_f32(&pcm, 2);
+                rig.run(1);
+            }
+        }
+    };
+    let mut auto = rig!(cfg(Compat::ProjectM, true));
+    let mut pm = rig!(cfg(Compat::ProjectM, false));
+    let mut md3 = rig!(cfg(Compat::MilkDrop3, false));
+    for rig in [&mut auto, &mut pm, &mut md3] {
+        rig.load(&plain(0.0, 1.0, 0.0), "a.milk", Transition::Cut);
+    }
+    play(&mut [&mut auto, &mut pm, &mut md3], 120);
+    assert_eq!(auto.engine.audio_frame(), pm.engine.audio_frame());
+
+    auto.load(&q40(1.0, 0.0, 0.0), "b.milk", Transition::Cut);
+    assert_eq!(auto.engine.current_compat(), Compat::MilkDrop3);
+    play(&mut [&mut auto, &mut pm, &mut md3], 5);
+    assert_eq!(auto.engine.audio_frame(), md3.engine.audio_frame());
+
+    let broken = milk2(&plain(1.0, 0.0, 0.0), &plain(0.0, 0.0, 1.0))
+        .replace("blending_progress=0.5", "blending_progress=oops");
+    auto.load(&plain(0.0, 1.0, 0.0), "a.milk", Transition::Cut);
+    assert!(
+        auto.engine
+            .load_preset(broken.as_bytes(), "broken.milk2", Transition::Cut)
+            .is_err()
+    );
+    assert_eq!(auto.engine.current_compat(), Compat::ProjectM);
+    play(&mut [&mut auto, &mut pm, &mut md3], 5);
+    assert_eq!(auto.engine.audio_frame(), pm.engine.audio_frame());
+}
+
 /// A flat preset whose warp shader swizzles a parenthesised constructor: projectM's hlslparser takes `(float3(` as
 /// the start of a cast and cannot parse the `.xyz` after the closing parenthesis, MilkDrop 2's translator can.
 fn swizzled_constructor(r: f32, g: f32, b: f32) -> String {

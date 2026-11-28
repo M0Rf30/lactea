@@ -63,6 +63,7 @@ impl Tr<'_> {
                     self.stmt(i)?;
                 }
                 self.open("loop {");
+                self.loop_guard();
                 if let Some(c) = cond {
                     let cv = self.expr(c)?;
                     let cs = self.to_bool(&cv)?;
@@ -83,6 +84,7 @@ impl Tr<'_> {
             }
             Stmt::While(c, body) => {
                 self.open("loop {");
+                self.loop_guard();
                 let cv = self.expr(c)?;
                 let cs = self.to_bool(&cv)?;
                 self.line(format!("if (!{}) {{ break; }}", paren_s(&cs)));
@@ -96,6 +98,7 @@ impl Tr<'_> {
             }
             Stmt::DoWhile(body, c) => {
                 self.open("loop {");
+                self.loop_guard();
                 self.open("{");
                 self.push_scope();
                 self.stmt(body)?;

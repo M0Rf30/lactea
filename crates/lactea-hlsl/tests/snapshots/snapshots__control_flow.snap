@@ -4,6 +4,7 @@ expression: out
 ---
 @group(1) @binding(1) var tex_sampler_main: texture_2d<f32>;
 @group(1) @binding(2) var smp_sampler_main: sampler;
+var<private> g_loop_budget: u32 = 65536u;
 fn f_PS_0(p__vDiffuse_1: vec4<f32>, p__uv_3: vec4<f32>, p__rad_ang_5: vec2<f32>, p__return_value_7: ptr<function, vec4<f32>>) {
     var vDiffuse_2: vec4<f32> = p__vDiffuse_1;
     var uv_4: vec4<f32> = p__uv_3;
@@ -12,6 +13,8 @@ fn f_PS_0(p__vDiffuse_1: vec4<f32>, p__uv_3: vec4<f32>, p__rad_ang_5: vec2<f32>,
     var acc_9: vec3<f32> = vec3<f32>(0.0f);
     var i_10: f32 = 0.0f;
     loop {
+        if (g_loop_budget == 0u) { break; }
+        g_loop_budget = g_loop_budget - 1u;
         if (!(i_10 < 6.0f)) { break; }
         {
             {
@@ -30,6 +33,8 @@ fn f_PS_0(p__vDiffuse_1: vec4<f32>, p__uv_3: vec4<f32>, p__rad_ang_5: vec2<f32>,
     }
     var k_11: f32 = 0.0f;
     loop {
+        if (g_loop_budget == 0u) { break; }
+        g_loop_budget = g_loop_budget - 1u;
         if (!(k_11 < 3.0f)) { break; }
         {
             {
@@ -39,6 +44,8 @@ fn f_PS_0(p__vDiffuse_1: vec4<f32>, p__uv_3: vec4<f32>, p__rad_ang_5: vec2<f32>,
         }
     }
     loop {
+        if (g_loop_budget == 0u) { break; }
+        g_loop_budget = g_loop_budget - 1u;
         {
             {
                 acc_9 = (acc_9 + 0.01f);

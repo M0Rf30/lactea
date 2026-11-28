@@ -85,7 +85,7 @@ struct An<'a> {
 }
 
 /// The base identifier of an lvalue (`a`, `a.xy`, `a[i]`, `a[i].x`).
-fn lvalue_base(e: &Expr) -> Option<&str> {
+pub(super) fn lvalue_base(e: &Expr) -> Option<&str> {
     match e {
         Expr::Ident(n) => Some(n),
         Expr::Member(b, _) | Expr::Index(b, _) => lvalue_base(b),

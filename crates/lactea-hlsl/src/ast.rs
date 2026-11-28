@@ -231,26 +231,31 @@ impl Expr {
             if h > cap {
                 return true;
             }
-            match e {
-                Expr::Float(_) | Expr::Int(_) | Expr::Bool(_) | Expr::Ident(_) => {}
-                Expr::Unary(_, a)
-                | Expr::Cast(_, a)
-                | Expr::Member(a, _)
-                | Expr::IncDec { e: a, .. } => stack.push((a, h + 1)),
-                Expr::Binary(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
-                    stack.push((a, h + 1));
-                    stack.push((b, h + 1));
-                }
-                Expr::Cond(a, b, c) => {
-                    stack.push((a, h + 1));
-                    stack.push((b, h + 1));
-                    stack.push((c, h + 1));
-                }
-                Expr::Comma(v) | Expr::Call(_, v) | Expr::Ctor(_, v) | Expr::InitList(v) => {
-                    stack.extend(v.iter().map(|x| (x, h + 1)));
-                }
-            }
+            e.children(|c| stack.push((c, h + 1)));
         }
         false
+    }
+
+    /// Calls `f` for every direct operand.
+    pub fn children<'e>(&'e self, mut f: impl FnMut(&'e Expr)) {
+        match self {
+            Expr::Float(_) | Expr::Int(_) | Expr::Bool(_) | Expr::Ident(_) => {}
+            Expr::Unary(_, a)
+            | Expr::Cast(_, a)
+            | Expr::Member(a, _)
+            | Expr::IncDec { e: a, .. } => f(a),
+            Expr::Binary(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
+                f(a);
+                f(b);
+            }
+            Expr::Cond(a, b, c) => {
+                f(a);
+                f(b);
+                f(c);
+            }
+            Expr::Comma(v) | Expr::Call(_, v) | Expr::Ctor(_, v) | Expr::InitList(v) => {
+                v.iter().for_each(f)
+            }
+        }
     }
 }

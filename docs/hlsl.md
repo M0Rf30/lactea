@@ -276,6 +276,11 @@ All commands: `CARGO_TARGET_DIR=target-hlsl cargo test -p lactea-hlsl [--test X]
 
 ## Known divergences / limits
 
+* Shader loops: `Options::max_loop_iterations` (default 65,536, `EngineConfig::shader_loop_budget`) bounds the iterations
+  one invocation may run. `emit/bound.rs` first looks for a static bound (local counters with constant start, step and
+  limit, multiplied through nesting and calls); a shader within the limit is emitted unchanged, in any other every loop
+  counts down `g_loop_budget` and breaks at 0. The counter is left out where it can be because it changes how the driver
+  unrolls and folds the loop, and with that the last bit of the result.
 * Input limits (errors, never a stack overflow): nesting of parentheses, calls, prefix operators, blocks, initializer
   lists and `?:` arms up to 128 levels; macro calls nested in macro arguments and `#if` expressions up to 128; an
   expression tree at most 512 nodes tall (`a + b + c + ...` chains and `.x.y` / `[i][j]` suffix chains included);

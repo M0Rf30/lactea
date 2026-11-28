@@ -728,6 +728,7 @@ impl Engine {
             auto_compat: self.cfg.auto_compat,
             overrides: self.cfg.shader_overrides.clone(),
             md3_cache: self.cfg.md3_shader_cache.clone(),
+            shader_loop_budget: self.cfg.shader_loop_budget,
         }
     }
 
@@ -1399,6 +1400,7 @@ impl Engine {
             self.cfg.compat,
             &self.cfg.shader_overrides,
             self.cfg.md3_shader_cache.as_deref(),
+            self.cfg.shader_loop_budget,
             &mut self.shader_cache,
             report,
         )
@@ -2847,6 +2849,7 @@ fn translate_shaders(
     compat: Compat,
     overrides: &HashMap<u64, ShaderOverride>,
     md3_cache: Option<&crate::Md3ShaderCache>,
+    shader_loop_budget: Option<u32>,
     shader_cache: &mut ShaderCache,
     report: &mut PresetReport,
 ) -> BuiltShaders {
@@ -2865,6 +2868,7 @@ fn translate_shaders(
     opts.reject_include_sampler_redeclaration = rules.reject_include_sampler_redeclaration;
     opts.rand_max_slot = rules.max_rand_slot;
     opts.rand_strict_name = !rules.rand_filter_raw_name;
+    opts.max_loop_iterations = shader_loop_budget;
     let to_compiled = |t: &lactea_hlsl::Translated, report: &mut PresetReport| {
         report.warnings.extend(t.warnings.iter().cloned());
         CompiledShader {
@@ -2988,6 +2992,7 @@ pub struct Preparer {
     auto_compat: bool,
     overrides: HashMap<u64, ShaderOverride>,
     md3_cache: Option<std::sync::Arc<crate::Md3ShaderCache>>,
+    shader_loop_budget: Option<u32>,
 }
 
 impl Preparer {
@@ -3015,6 +3020,7 @@ impl Preparer {
                 compat,
                 &self.overrides,
                 self.md3_cache.as_deref(),
+                self.shader_loop_budget,
                 &mut shaders,
                 &mut report,
             );

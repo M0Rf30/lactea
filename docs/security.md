@@ -1,0 +1,40 @@
+# Untrusted presets: limits and budgets
+
+A preset is code: expressions evaluated every frame on the CPU and HLSL shaders compiled for the GPU. The library
+crates that parse and run it are safe Rust, so a hostile preset cannot corrupt memory; what it can still try is to
+exhaust a resource: the stack, the CPU, memory or the GPU. Each has a limit, and a preset that reaches one fails to
+load or runs degraded.
+
+| Resource | Limit | Default | Where |
+|---|---|---|---|
+| Stack (shader translation) | nesting of parentheses, calls, blocks, macros, `#if` | 128 levels | `lactea-hlsl`, see `hlsl.md` |
+| Stack (expressions) | expression tree depth | 64 levels, 256 under MilkDrop 3 | `lactea_eel::Context::set_max_depth` |
+| CPU (expressions) | `loop()` / `while()` iterations per frame, shared by a preset's code | 4,194,304 | `EngineConfig::loop_budget` |
+| Memory (expressions) | `megabuf` / `gmegabuf` bytes per preset | 64 MiB | `EngineConfig::memory_budget` |
+| GPU (shaders) | loop iterations per shader invocation, shared by its loops | 65,536 | `EngineConfig::shader_loop_budget` |
+
+## How each limit was sized
+
+The numbers come from projectM's Cream of the Crop collection:
+
+- **Expression depth.** The deepest block needs 24 levels in projectM's dialect and 122 in ns-eel2 (MilkDrop 3). At the
+  default a program compiles and runs on a 256 KiB thread stack, or 1 MiB for ns-eel2, an unoptimised build included. A
+  stack overflow aborts the process and cannot be caught, which is why the limit exists.
+- **Loops.** MilkDrop caps one loop at 1,048,576 iterations but lets loops nest; two nested ones run 2^40. The busiest
+  preset runs 14,396 iterations in one frame. A loop that finds the budget spent ends as if its count were reached, so
+  the result stays deterministic; `Engine::expression_usage` reports the use, and a preset that hits a budget is logged
+  once.
+- **Expression memory.** Each of a preset's expression contexts may hold 64 MiB of `megabuf`; the hungriest preset holds
+  8.5 MiB. Writes past the budget are dropped and read 0, as out-of-range indices do.
+- **Shader loops.** Direct3D 9 guarantees a `ps_3_0` shader 65,535 executed instructions, so no shader that ran in
+  MilkDrop 2 needs more loop iterations. A shader whose loops are not provably below the limit counts them down in a
+  per-invocation variable and breaks at 0. wgpu's own loop bounding only removes undefined behaviour (a 64-bit
+  counter), and its GLES backend has none; a GPU hang ends in a lost device or a driver reset.
+
+`None` turns a budget off. A host on weaker hardware lowers them.
+
+## What the limits do not cover
+
+- The GPU driver still compiles the WGSL that naga validated and lowered; a driver bug triggered by valid shader code is
+  outside the engine's reach.
+- A preset that is merely slow within the limits.

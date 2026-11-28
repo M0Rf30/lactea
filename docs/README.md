@@ -16,6 +16,7 @@
 | [Presets](preset.md) | `.milk` parsing |
 | [Expressions](eel.md) | ns-eel2 expression language |
 | [Shaders](hlsl.md) | HLSL-to-WGSL translation |
+| [Security](security.md) | Limits and budgets for untrusted presets |
 | [Audio](audio.md) | Audio analysis |
 | [MilkDrop 3](md3.md) | MilkDrop 3 support and gaps |
 | [Divergences](divergences.md) | projectM vs MilkDrop 2 differences and which one is followed |

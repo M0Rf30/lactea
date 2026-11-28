@@ -2,7 +2,7 @@
 //! recursive (depth 8), keyed by lowercase base name, files of one directory in path order, earlier
 //! directories first. The random pool is sorted by name.
 
-use lactea::{Image, Media, MediaFiles, TextureProvider, decode_gif};
+use lactea::{Image, Media, MediaFiles, TextureProvider, decode_gif_with_limit};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -60,17 +60,40 @@ fn normalize(name: &str) -> String {
 /// stb-exact decoder (libjpeg-family decoders differ by up to 4 code values, which comp shaders amplify)
 /// and a JPEG it rejects is an error; the other formats go through the `image` crate.
 pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
+    decode_image_with_limit(bytes, DEFAULT_DECODE_LIMIT)
+}
+
+/// Default allocation bound of [`decode_image`] and [`DirTextures`]: the `image` crate's own default (512 MiB).
+pub const DEFAULT_DECODE_LIMIT: u64 = 512 << 20;
+
+/// [`decode_image`] that refuses an image whose decode needs more than `max_bytes` (checked against the header before
+/// the pixels are allocated). GIFs ([`decode_media`]) are bounded the same way.
+pub fn decode_image_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Image, String> {
     if lactea_jpeg::is_jpeg(bytes) {
-        let img = lactea_jpeg::decode_rgba(bytes).map_err(|e| e.to_string())?;
+        let img =
+            lactea_jpeg::decode_rgba_with_limit(bytes, max_bytes).map_err(|e| e.to_string())?;
         return Ok(Image {
             width: img.width,
             height: img.height,
             rgba8: img.rgba,
         });
     }
-    let rgba = image::load_from_memory(bytes)
-        .map_err(|e| e.to_string())?
-        .to_rgba8();
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(max_bytes);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| e.to_string())?;
+    // the RGBA copy is allocated on top of the decoded image
+    if u64::from(img.width()) * u64::from(img.height()) * 4 > max_bytes {
+        return Err(format!(
+            "image {}x{} exceeds the decode limit",
+            img.width(),
+            img.height()
+        ));
+    }
+    let rgba = img.to_rgba8();
     Ok(Image {
         width: rgba.width(),
         height: rgba.height(),
@@ -80,18 +103,29 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
 
 /// [`decode_image`] of the file at `path`.
 pub fn decode_file(path: &Path) -> Result<Image, String> {
-    decode_image(&std::fs::read(path).map_err(|e| e.to_string())?)
+    decode_file_with_limit(path, DEFAULT_DECODE_LIMIT)
+}
+
+fn decode_file_with_limit(path: &Path, max_bytes: u64) -> Result<Image, String> {
+    decode_image_with_limit(&std::fs::read(path).map_err(|e| e.to_string())?, max_bytes)
 }
 
 /// A GIF (by content) as frames, anything else as a still image.
 pub fn decode_media(path: &Path) -> Result<Media, String> {
+    decode_media_with_limit(path, DEFAULT_DECODE_LIMIT)
+}
+
+fn decode_media_with_limit(path: &Path, max_bytes: u64) -> Result<Media, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.starts_with(b"GIF8") {
-        return decode_gif(&bytes)
+        let gif_limit = usize::try_from(max_bytes)
+            .unwrap_or(usize::MAX)
+            .min(lactea::MAX_GIF_BYTES);
+        return decode_gif_with_limit(&bytes, gif_limit)
             .map(Media::Animated)
             .map_err(|e| e.to_string());
     }
-    decode_image(&bytes).map(Media::Still)
+    decode_image_with_limit(&bytes, max_bytes).map(Media::Still)
 }
 
 /// Directories' textures for the engine: plain lookups by base name, MD3 sprites / GIFs / shader
@@ -106,6 +140,8 @@ pub struct DirTextures {
     /// Decoded plain textures by name (`None` = not found / undecodable); presets re-request the
     /// same texture on every load. Off by default: a host with many large textures pays memory for it.
     cache: Option<HashMap<String, Option<Image>>>,
+    /// Allocation bound of one decode ([`DirTextures::with_decode_limit`]).
+    decode_limit: u64,
 }
 
 impl DirTextures {
@@ -155,6 +191,7 @@ impl DirTextures {
             pool,
             media,
             cache: None,
+            decode_limit: DEFAULT_DECODE_LIMIT,
         }
     }
 
@@ -167,6 +204,14 @@ impl DirTextures {
     #[must_use]
     pub fn with_cache(mut self) -> Self {
         self.cache = Some(HashMap::new());
+        self
+    }
+
+    /// Refuse textures, sprites and GIFs whose decode needs more than `max_bytes` (default [`DEFAULT_DECODE_LIMIT`]);
+    /// they load as missing. A refused image costs no allocation: the bound is checked against its header.
+    #[must_use]
+    pub fn with_decode_limit(mut self, max_bytes: u64) -> Self {
+        self.decode_limit = max_bytes;
         self
     }
 
@@ -195,7 +240,7 @@ impl TextureProvider for DirTextures {
             .files
             .iter()
             .filter(|(n, _)| *n == key)
-            .find_map(|(_, path)| decode_file(path).ok());
+            .find_map(|(_, path)| decode_file_with_limit(path, self.decode_limit).ok());
         if let Some(cache) = &mut self.cache {
             cache.insert(key, img.clone());
         }
@@ -207,11 +252,11 @@ impl TextureProvider for DirTextures {
     }
 
     fn load_md3_texture(&mut self, name: &str) -> Option<Media> {
-        decode_media(self.media.find_texture(name)?).ok()
+        decode_media_with_limit(self.media.find_texture(name)?, self.decode_limit).ok()
     }
 
     fn load_sprite(&mut self, path: &str) -> Option<Media> {
-        decode_media(self.media.find_sprite(path)?).ok()
+        decode_media_with_limit(self.media.find_sprite(path)?, self.decode_limit).ok()
     }
 }
 
@@ -221,6 +266,24 @@ mod tests {
 
     /// The smallest GIF89a: one transparent 1x1 frame with no delay.
     const TINY_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+
+    #[test]
+    fn decode_limits_refuse_images_before_allocating_them() {
+        // 4096 x 4096 RGBA (64 MiB decoded) in a small PNG
+        let mut png = Vec::new();
+        image::RgbaImage::new(4096, 4096)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(png.len() < 1 << 20);
+        assert!(decode_image_with_limit(&png, 16 << 20).is_err());
+        assert_eq!(
+            decode_image_with_limit(&png, 128 << 20).unwrap().width,
+            4096
+        );
+        // GIFs: a 1 x 1 canvas needs 4 bytes
+        assert!(decode_gif_with_limit(TINY_GIF, 3).is_err());
+        assert!(decode_gif_with_limit(TINY_GIF, 4).is_ok());
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lactea-host-{name}-{}", std::process::id()));

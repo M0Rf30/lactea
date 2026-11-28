@@ -53,10 +53,11 @@ fn err<T>(msg: &'static str) -> Res<T> {
     Err(Error(msg))
 }
 
-/// Upper bound on the memory one decode may allocate: component planes, progressive coefficient
-/// planes, resampling lines and the RGBA output together. A header can declare far more than the
-/// file holds, so this is checked before any allocation.
-const MAX_DECODE_BYTES: u64 = 2 << 30;
+/// Default upper bound on the memory one decode may allocate ([`decode_rgba`]): component planes, progressive
+/// coefficient planes, resampling lines and the RGBA output together. A header can declare far more than the file
+/// holds, so this is checked before any allocation; [`decode_rgba_with_limit`] sets another bound (a phone host wants
+/// far less than 2 GiB).
+pub const MAX_DECODE_BYTES: u64 = 2 << 30;
 
 /// Element types of the decoder's planes: a zeroed `Vec` that is a `calloc`.
 trait Plane: Clone + Default {
@@ -96,7 +97,15 @@ pub fn is_jpeg(data: &[u8]) -> bool {
 /// Decode a JPEG to RGBA8 exactly like `stbi_load_from_memory(.., req_comp = 4)`.
 #[must_use = "the decoded image is the only result"]
 pub fn decode_rgba(data: &[u8]) -> Result<Image, Error> {
+    decode_rgba_with_limit(data, MAX_DECODE_BYTES)
+}
+
+/// [`decode_rgba`] that refuses, before allocating, a decode needing more than `max_bytes` (see
+/// [`MAX_DECODE_BYTES`] for what counts).
+#[must_use = "the decoded image is the only result"]
+pub fn decode_rgba_with_limit(data: &[u8], max_bytes: u64) -> Result<Image, Error> {
     let mut j = Jpeg::new(data);
+    j.max_bytes = max_bytes;
     j.decode()
 }
 
@@ -266,6 +275,8 @@ struct Jpeg<'a> {
     order: [usize; 4],
     restart_interval: i32,
     todo: i32,
+    /// Allocation bound of this decode (`decode_rgba_with_limit`).
+    max_bytes: u64,
 }
 
 impl<'a> Reader<'a> {
@@ -439,6 +450,7 @@ impl<'a> Jpeg<'a> {
             order: [0; 4],
             restart_interval: 0,
             todo: 0,
+            max_bytes: MAX_DECODE_BYTES,
         }
     }
 
@@ -1067,7 +1079,7 @@ impl<'a> Jpeg<'a> {
             total += w2 * h2 * if self.progressive { 3 } else { 1 };
             total += w2 + 8 * self.img_h_max as u64 + 4;
         }
-        if total > MAX_DECODE_BYTES {
+        if total > self.max_bytes {
             return err("image too large");
         }
         for i in 0..c as usize {

@@ -12,6 +12,7 @@ load or runs degraded.
 | CPU (expressions) | `loop()` / `while()` iterations per frame, shared by a preset's code | 4,194,304 | `EngineConfig::loop_budget` |
 | Memory (expressions) | `megabuf` / `gmegabuf` bytes per preset | 64 MiB | `EngineConfig::memory_budget` |
 | GPU (shaders) | loop iterations per shader invocation, shared by its loops | 65,536 | `EngineConfig::shader_loop_budget` |
+| Memory (images) | bytes one decode may allocate | JPEG 2 GiB, GIF 256 MiB; `lactea-host` 512 MiB (GIF 256 MiB) | `lactea_jpeg::decode_rgba_with_limit`, `lactea::decode_gif_with_limit`, `DirTextures::with_decode_limit` |
 
 ## How each limit was sized
 

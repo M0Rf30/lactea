@@ -22,4 +22,7 @@ pub use presets::{
     PlaylistFs, is_preset_file, scan_preset_files, scan_presets, system_preset_dirs,
 };
 pub use readback::FrameReader;
-pub use textures::{DirTextures, TEXTURE_EXTENSIONS, decode_file, decode_image, decode_media};
+pub use textures::{
+    DEFAULT_DECODE_LIMIT, DirTextures, TEXTURE_EXTENSIONS, decode_file, decode_image,
+    decode_image_with_limit, decode_media,
+};

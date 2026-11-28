@@ -114,6 +114,7 @@ impl UserSprite {
         let size = self.pixels().map_or((1, 1), |i| (i.width, i.height));
         let v = &self.vars;
         let ctx = &mut self.ctx;
+        ctx.global().refill_loop_budget();
         if let Some(p) = &self.prog {
             for (var, value) in [
                 (v.time, inp.time),
@@ -480,7 +481,12 @@ impl Engine {
             provider: self.provider.as_mut(),
             media_cache: &mut self.media_cache,
             seed: self.cfg.seed,
-            gm: Arc::new(GlobalMemory::sharing_rng_with(&self.rng_owner)),
+            gm: {
+                let gm = Arc::new(GlobalMemory::sharing_rng_with(&self.rng_owner));
+                gm.set_loop_budget(self.cfg.loop_budget);
+                gm.set_memory_budget(self.cfg.memory_budget);
+                gm
+            },
             time: self.last_time.unwrap_or(0.0),
             frame: self.last_frame_no,
         };

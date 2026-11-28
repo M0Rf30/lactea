@@ -90,6 +90,8 @@ struct Loaded {
     start_time: f64,
     warp_stream: Option<ShaderStream>,
     comp_stream: Option<ShaderStream>,
+    /// The warning that the preset exceeds [`EngineConfig::loop_budget`] / [`EngineConfig::memory_budget`] was logged.
+    budget_reported: bool,
     hue_offsets: [f32; 4],
     has_warp: bool,
     has_comp: bool,
@@ -1150,6 +1152,8 @@ impl Engine {
             ..Default::default()
         };
         let gm = Arc::new(GlobalMemory::sharing_rng_with(&self.rng_owner));
+        gm.set_loop_budget(self.cfg.loop_budget);
+        gm.set_memory_budget(self.cfg.memory_budget);
         let mut rules = self.cfg.compat.rules();
         rules.drop_failed_code &= !self.strict_code;
 
@@ -1361,6 +1365,7 @@ impl Engine {
             hue_offsets: hue_offsets(self.cfg.seed),
             has_warp,
             has_comp,
+            budget_reported: false,
             comp_injected: false,
             encrypted_comp,
             frames: 0,
@@ -1911,6 +1916,18 @@ impl Engine {
         }
     }
 
+    /// How much of [`EngineConfig::loop_budget`] / [`EngineConfig::memory_budget`] the active preset used in the last
+    /// frame; `None` before a preset is loaded. A host tunes its budgets with it.
+    pub fn expression_usage(&self) -> Option<crate::ExpressionUsage> {
+        let gm = self.active.as_ref()?.loaded.pf.ctx.global();
+        Some(crate::ExpressionUsage {
+            loop_iterations: gm.loop_iterations_used(),
+            memory_bytes: gm.memory_used(),
+            loops_cut: gm.loop_budget_exhausted(),
+            memory_refused: gm.memory_budget_exhausted(),
+        })
+    }
+
     /// Variables of the last frame in the `vars/NNNNN.json` dump format: every per-frame variable
     /// (builtins + user variables, lowercase), `reg00..reg99` as seen right after the per-frame
     /// code, `audio.*`, `render.*`, `hue_offset.0..3` and, when shaders are active, the per-pass
@@ -2212,6 +2229,17 @@ fn eval_per_frame(
     forced: Option<&ForcedFrame>,
     last: &mut LastFrame,
 ) {
+    let gm = l.pf.ctx.global();
+    if !l.budget_reported && (gm.loop_budget_exhausted() || gm.memory_budget_exhausted()) {
+        l.budget_reported = true;
+        log::warn!(
+            "preset '{}' exceeds its expression budget (loops cut: {}, memory refused: {})",
+            l.name,
+            gm.loop_budget_exhausted(),
+            gm.memory_budget_exhausted()
+        );
+    }
+    gm.refill_loop_budget();
     l.pf.load_state(base, env);
     l.pp.load_readonly(&l.pf, env);
     l.pf.run();

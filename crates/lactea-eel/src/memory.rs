@@ -2,7 +2,7 @@
 
 use crate::ns::Dialect;
 use crate::rng::{Mt, PROJECTM_DEFAULT_SEED};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) const BLOCKS: usize = 128;
@@ -10,6 +10,8 @@ pub(crate) const BLOCK_LEN: usize = 65536;
 pub(crate) const BLOCK_MASK: usize = BLOCK_LEN - 1;
 /// Number of addressable megabuf / gmegabuf slots (`128 * 65536`).
 pub const MEM_ITEMS: usize = BLOCKS * BLOCK_LEN;
+/// Bytes of one megabuf / gmegabuf block, the unit [`GlobalMemory::set_memory_budget`] counts in.
+pub const MEM_BLOCK_BYTES: usize = BLOCK_LEN * 8;
 
 /// State shared by every [`Context`](crate::Context) of one engine: `gmegabuf`, the
 /// `reg00..reg99` globals and the `rand()` generator, plus the [`Dialect`] they all run.
@@ -24,6 +26,35 @@ pub struct GlobalMemory {
     regs: Arc<[AtomicU64; 100]>,
     blocks: Arc<Vec<OnceLock<Box<[AtomicU64]>>>>,
     rng: Arc<Mt>,
+    budget: Budget,
+}
+
+/// Work limits a host set for the contexts on one [`GlobalMemory`]. `u64::MAX` / `usize::MAX` mean none and are never
+/// decremented.
+struct Budget {
+    /// `loop()` / `while()` iterations granted by every [`GlobalMemory::refill_loop_budget`].
+    loops: AtomicU64,
+    loops_left: AtomicU64,
+    /// A loop stopped early since the last refill.
+    loops_cut: AtomicBool,
+    /// megabuf / gmegabuf blocks granted by [`GlobalMemory::set_memory_budget`], and those still free.
+    blocks: AtomicUsize,
+    blocks_left: AtomicUsize,
+    /// An allocation was refused.
+    blocks_cut: AtomicBool,
+}
+
+impl Budget {
+    fn unlimited() -> Self {
+        Budget {
+            loops: AtomicU64::new(u64::MAX),
+            loops_left: AtomicU64::new(u64::MAX),
+            loops_cut: AtomicBool::new(false),
+            blocks: AtomicUsize::new(usize::MAX),
+            blocks_left: AtomicUsize::new(usize::MAX),
+            blocks_cut: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Default for GlobalMemory {
@@ -55,6 +86,7 @@ impl GlobalMemory {
             regs: new_regs(),
             blocks: new_blocks(),
             rng: Arc::new(Mt::new(PROJECTM_DEFAULT_SEED)),
+            budget: Budget::unlimited(),
         }
     }
 
@@ -80,6 +112,7 @@ impl GlobalMemory {
             regs,
             blocks,
             rng: Arc::clone(&other.rng),
+            budget: Budget::unlimited(),
         }
     }
 
@@ -92,6 +125,7 @@ impl GlobalMemory {
             regs: new_regs(),
             blocks: new_blocks(),
             rng: Arc::clone(&other.rng),
+            budget: Budget::unlimited(),
         }
     }
 
@@ -149,11 +183,113 @@ impl GlobalMemory {
         self.rng.next_u32()
     }
 
-    /// Block `b`, allocated (512 KiB) on first access.  Precondition: `b < BLOCKS`; callers
-    /// take indices from `mem_index`, which rejects every other value.
+    /// Block `b`, allocated (512 KiB) on first access; `None` when the [memory budget](Self::set_memory_budget) refuses
+    /// the allocation. Precondition: `b < BLOCKS`; callers take indices from `mem_index`, which rejects every other
+    /// value.
     #[inline]
-    pub(crate) fn block(&self, b: usize) -> &[AtomicU64] {
-        self.blocks[b].get_or_init(alloc_block)
+    pub(crate) fn block(&self, b: usize) -> Option<&[AtomicU64]> {
+        let cell = &self.blocks[b];
+        if let Some(block) = cell.get() {
+            return Some(block);
+        }
+        self.take_block().then(|| &**cell.get_or_init(alloc_block))
+    }
+
+    /// Bound the `loop()` / `while()` iterations of every context on this memory: at most `iterations` from now until
+    /// the next [`refill_loop_budget`](Self::refill_loop_budget), shared by all of them. `None` (the default)
+    /// leaves only the fixed cap of 4,194,304 per run. A loop that finds the budget spent ends as if its count were
+    /// reached, so a program always terminates and the outcome stays deterministic.
+    pub fn set_loop_budget(&self, iterations: Option<u64>) {
+        let n = iterations.unwrap_or(u64::MAX);
+        self.budget.loops.store(n, Relaxed);
+        self.budget.loops_left.store(n, Relaxed);
+        self.budget.loops_cut.store(false, Relaxed);
+    }
+
+    /// Grant the iterations of [`set_loop_budget`](Self::set_loop_budget) again (the engine does this every frame).
+    pub fn refill_loop_budget(&self) {
+        self.budget
+            .loops_left
+            .store(self.budget.loops.load(Relaxed), Relaxed);
+        self.budget.loops_cut.store(false, Relaxed);
+    }
+
+    /// Whether a loop was cut short since the last refill.
+    pub fn loop_budget_exhausted(&self) -> bool {
+        self.budget.loops_cut.load(Relaxed)
+    }
+
+    /// Loop iterations run since the last refill (0 without a loop budget, which is not counted).
+    pub fn loop_iterations_used(&self) -> u64 {
+        let granted = self.budget.loops.load(Relaxed);
+        if granted == u64::MAX {
+            return 0;
+        }
+        granted - self.budget.loops_left.load(Relaxed).min(granted)
+    }
+
+    /// Bytes allocated against the memory budget and still held (0 without a memory budget, which is not counted).
+    pub fn memory_used(&self) -> usize {
+        let granted = self.budget.blocks.load(Relaxed);
+        if granted == usize::MAX {
+            return 0;
+        }
+        (granted - self.budget.blocks_left.load(Relaxed).min(granted)) * MEM_BLOCK_BYTES
+    }
+
+    /// Bound the megabuf and gmegabuf memory the contexts on this memory may allocate from now on, in bytes, rounded
+    /// down to [`MEM_BLOCK_BYTES`]. `None` (the default) is unlimited: each context may then hold up to
+    /// [`MEM_ITEMS`] doubles (64 MiB), and one preset has dozens of contexts. Once the budget is spent, writes to
+    /// unallocated blocks are dropped and those slots read 0, as out-of-range indices do.
+    pub fn set_memory_budget(&self, bytes: Option<usize>) {
+        let blocks = bytes.map_or(usize::MAX, |b| b / MEM_BLOCK_BYTES);
+        self.budget.blocks.store(blocks, Relaxed);
+        self.budget.blocks_left.store(blocks, Relaxed);
+        self.budget.blocks_cut.store(false, Relaxed);
+    }
+
+    /// Whether the memory budget refused an allocation.
+    pub fn memory_budget_exhausted(&self) -> bool {
+        self.budget.blocks_cut.load(Relaxed)
+    }
+
+    /// One loop iteration from the budget; `false` = spent, stop the loop.
+    #[inline]
+    pub(crate) fn take_loop_iteration(&self) -> bool {
+        let left = self.budget.loops_left.load(Relaxed);
+        if left == u64::MAX {
+            return true;
+        }
+        if left == 0 {
+            self.budget.loops_cut.store(true, Relaxed);
+            return false;
+        }
+        self.budget.loops_left.store(left - 1, Relaxed);
+        true
+    }
+
+    /// One block from the memory budget; `false` = refused.
+    pub(crate) fn take_block(&self) -> bool {
+        let left = self.budget.blocks_left.load(Relaxed);
+        if left == usize::MAX {
+            return true;
+        }
+        if left == 0 {
+            self.budget.blocks_cut.store(true, Relaxed);
+            return false;
+        }
+        self.budget.blocks_left.store(left - 1, Relaxed);
+        true
+    }
+
+    /// Return `n` freed blocks to the memory budget.
+    pub(crate) fn release_blocks(&self, n: usize) {
+        let left = self.budget.blocks_left.load(Relaxed);
+        if left != usize::MAX {
+            self.budget
+                .blocks_left
+                .store(left.saturating_add(n), Relaxed);
+        }
     }
 
     /// [`gmem`](Self::gmem) for an index already validated by `mem_index`.
@@ -186,8 +322,11 @@ impl LocalMem {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Frees every block and returns it to `global`'s memory budget.
+    pub(crate) fn clear(&mut self, global: &GlobalMemory) {
+        let n = self.blocks.iter().flatten().count();
         self.blocks.fill(None);
+        global.release_blocks(n);
     }
 
     #[inline]
@@ -199,11 +338,13 @@ impl LocalMem {
         }
     }
 
+    /// Writes slot `idx`; a write the memory budget of `global` cannot allocate for is dropped.
     #[inline]
-    pub(crate) fn set(&mut self, idx: u32, v: f64) {
+    pub(crate) fn set(&mut self, idx: u32, v: f64, global: &GlobalMemory) {
         let idx = idx as usize;
-        let b = self.blocks[idx >> 16].get_or_insert_with(alloc_local_block);
-        b[idx & BLOCK_MASK] = v;
+        if let Some(b) = alloc_local(&mut self.blocks[idx >> 16], global) {
+            b[idx & BLOCK_MASK] = v;
+        }
     }
 
     /// Read helper for embedders / tests: out of range or unallocated reads 0.
@@ -215,7 +356,13 @@ impl LocalMem {
     }
 
     /// `prjm_eval_memory_copy`; offsets already converted with `(int32_t)(x + 0.0001)`.
-    pub(crate) fn copy(&mut self, mut dest: i32, mut src: i32, mut count: i32) {
+    pub(crate) fn copy(
+        &mut self,
+        mut dest: i32,
+        mut src: i32,
+        mut count: i32,
+        global: &GlobalMemory,
+    ) {
         if src < 0 {
             count = count.wrapping_add(src);
             dest = dest.wrapping_sub(src);
@@ -256,8 +403,11 @@ impl LocalMem {
                     (&hi[0], &mut lo[db])
                 };
                 match s {
-                    Some(s) => d.get_or_insert_with(alloc_local_block)[d_o..d_o + n]
-                        .copy_from_slice(&s[so..so + n]),
+                    Some(s) => {
+                        if let Some(d) = alloc_local(d, global) {
+                            d[d_o..d_o + n].copy_from_slice(&s[so..so + n]);
+                        }
+                    }
                     None => {
                         if let Some(d) = d {
                             d[d_o..d_o + n].fill(0.0);
@@ -272,7 +422,7 @@ impl LocalMem {
     }
 
     /// `prjm_eval_memory_set`.
-    pub(crate) fn fill(&mut self, mut dest: i32, mut count: i32, val: f64) {
+    pub(crate) fn fill(&mut self, mut dest: i32, mut count: i32, val: f64, global: &GlobalMemory) {
         if dest < 0 {
             count = count.wrapping_add(dest);
             dest = 0;
@@ -297,8 +447,10 @@ impl LocalMem {
                 n = count as usize;
             }
             let slot = &mut self.blocks[blk];
-            if !zero || slot.is_some() {
-                slot.get_or_insert_with(alloc_local_block)[off..off + n].fill(val);
+            if (!zero || slot.is_some())
+                && let Some(b) = alloc_local(slot, global)
+            {
+                b[off..off + n].fill(val);
             }
             count -= n as i32;
             dest += n as i32;
@@ -306,8 +458,18 @@ impl LocalMem {
     }
 }
 
-fn alloc_local_block() -> Box<[f64]> {
-    vec![0.0; BLOCK_LEN].into_boxed_slice()
+/// The block in `slot`, allocated from `global`'s memory budget if it is not yet; `None` when the budget refuses.
+fn alloc_local<'a>(
+    slot: &'a mut Option<Box<[f64]>>,
+    global: &GlobalMemory,
+) -> Option<&'a mut Box<[f64]>> {
+    if slot.is_none() {
+        if !global.take_block() {
+            return None;
+        }
+        *slot = Some(vec![0.0; BLOCK_LEN].into_boxed_slice());
+    }
+    slot.as_mut()
 }
 
 #[cfg(test)]
@@ -320,24 +482,26 @@ mod tests {
 
     #[test]
     fn zero_traffic_does_not_allocate() {
+        let g = GlobalMemory::new();
         let mut m = LocalMem::new();
         assert_eq!(m.get(70_000), 0.0);
-        m.fill(0, 200_000, 0.0);
-        m.copy(70_000, 0, 1000);
+        m.fill(0, 200_000, 0.0, &g);
+        m.copy(70_000, 0, 1000, &g);
         assert_eq!(allocated(&m), 0);
-        m.set(5, 3.0);
-        m.copy(65_536, 70_000, 4); // unallocated source, unallocated destination
+        m.set(5, 3.0, &g);
+        m.copy(65_536, 70_000, 4, &g); // unallocated source, unallocated destination
         assert_eq!(allocated(&m), 1);
-        m.copy(0, 70_000, 8); // unallocated source zeroes an allocated destination
+        m.copy(0, 70_000, 8, &g); // unallocated source zeroes an allocated destination
         assert_eq!(m.peek(5), 0.0);
         assert_eq!(allocated(&m), 1);
     }
 
     #[test]
     fn copy_and_fill_still_move_values() {
+        let g = GlobalMemory::new();
         let mut m = LocalMem::new();
-        m.fill(65_530, 12, 2.5);
-        m.copy(200_000, 65_530, 12);
+        m.fill(65_530, 12, 2.5, &g);
+        m.copy(200_000, 65_530, 12, &g);
         assert_eq!(m.peek(200_000), 2.5);
         assert_eq!(m.peek(200_011), 2.5);
         assert_eq!(m.peek(200_012), 0.0);

@@ -189,10 +189,12 @@ pub(crate) fn assign_op(op: AssignOp, cur: f64, r: f64) -> f64 {
 }
 
 impl Context {
-    /// Takes one iteration from the run's loop budget; false once it is spent.
+    /// Takes one iteration from the run's loop budget and from the one the host set
+    /// ([`GlobalMemory::set_loop_budget`](crate::GlobalMemory::set_loop_budget)); false once either is spent.
     #[inline]
     pub(crate) fn spend_loop_iter(&mut self) -> bool {
-        if self.loop_budget > 0 {
+        // the host's first: a cut that spends both is reported by it
+        if self.global.take_loop_iteration() && self.loop_budget > 0 {
             self.loop_budget -= 1;
             true
         } else {
@@ -293,10 +295,12 @@ impl Context {
             Loc::Scratch(i) => self.scratch[i as usize] = v,
             Loc::Var(i) => self.vars[i as usize] = v,
             Loc::Reg(i) => self.global.set_reg(i as usize, v),
-            Loc::Mem(i) => self.mem.set(i, v),
+            Loc::Mem(i) => self.mem.set(i, v, &self.global),
             Loc::GMem(i) => {
                 let i = i as usize;
-                self.global.block(i >> 16)[i & BLOCK_MASK].store(v.to_bits(), Relaxed);
+                if let Some(b) = self.global.block(i >> 16) {
+                    b[i & BLOCK_MASK].store(v.to_bits(), Relaxed);
+                }
             }
         }
     }
@@ -540,7 +544,7 @@ impl Context {
         let dest = range_arg(self.read(dp), ns);
         let src = range_arg(self.read(sp), ns);
         let count = range_arg(self.read(cp), ns);
-        self.mem.copy(dest, src, count);
+        self.mem.copy(dest, src, count, &self.global);
         dp
     }
 
@@ -552,7 +556,7 @@ impl Context {
         let dest = range_arg(self.read(dp), ns);
         let count = range_arg(self.read(cp), ns);
         let v = self.read(vp);
-        self.mem.fill(dest, count, v);
+        self.mem.fill(dest, count, v, &self.global);
         dp
     }
 }

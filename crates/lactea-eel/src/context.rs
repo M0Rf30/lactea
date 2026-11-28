@@ -270,7 +270,7 @@ impl Context {
 
     /// Frees the local megabuf (`projectm_eval_context_free_memory`).
     pub fn free_memory(&mut self) {
-        self.mem.clear();
+        self.mem.clear(&self.global);
     }
 
     /// Reads megabuf slot `index` without side effects (unallocated reads 0).

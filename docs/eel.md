@@ -56,6 +56,11 @@ rely on more total iterations than that differ from projectm-eval. A `loop` / `w
 folded at compile time like projectm-eval does (its result is visible through `exec3` out-pointer sharing), but the value is
 computed directly instead of by iterating, so a constant `while(1)` costs nothing to compile.
 
+A host bounds the work of all contexts on one `GlobalMemory` together: `set_loop_budget` grants iterations until the next
+`refill_loop_budget`, `set_memory_budget` the bytes of megabuf and gmegabuf they may allocate (blocks of 512 KiB; a write
+beyond it is dropped and the slot reads 0, like an out-of-range index). `loop_iterations_used` / `memory_used` report the
+use. Both are off by default; the engine sets them per preset (`docs/security.md`).
+
 ## Seams for a future JIT
 
 `Context::run` only needs `Program` + the context state (`vars`, megabuf, `GlobalMemory`).  A

@@ -123,3 +123,22 @@ fn a_frame_without_any_scan_is_rejected() {
     let e = decode_rgba(&header_only(0xc0, 8, 8, 1)).unwrap_err();
     assert_eq!(e.reason(), "no SOS");
 }
+
+/// A host's own bound refuses what the default accepts, before allocating, and leaves smaller images alone.
+#[test]
+fn decode_limit_is_configurable() {
+    use lactea_jpeg::decode_rgba_with_limit;
+    let jpg = fixture("base_420_33x17");
+    // output alone is 33 x 17 x 4 = 2244 bytes
+    assert_eq!(
+        decode_rgba_with_limit(&jpg, 1000).unwrap_err().reason(),
+        "image too large"
+    );
+    let img = decode_rgba_with_limit(&jpg, 1 << 20).expect("within the limit");
+    assert_eq!(
+        fnv1a64(&img.rgba),
+        fnv1a64(&decode_rgba(&jpg).expect("default").rgba)
+    );
+    // a 1 GiB header is refused under a phone-sized bound without allocating it
+    assert!(decode_rgba_with_limit(&header_only(0xc0, 16384, 16384, 1), 64 << 20).is_err());
+}

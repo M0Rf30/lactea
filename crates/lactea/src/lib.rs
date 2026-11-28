@@ -61,7 +61,10 @@ pub use lactea_render::TransitionKind;
 pub use lactea_render::{Compat, Renderer};
 pub use md2_inputs::{CtrlKeys, DateTime};
 pub use md3_inputs::MouseState;
-pub use media::{AnimFrame, AnimatedImage, Media, MediaFiles, TEXTURE_EXTENSIONS, decode_gif};
+pub use media::{
+    AnimFrame, AnimatedImage, MAX_GIF_BYTES, Media, MediaFiles, TEXTURE_EXTENSIONS, decode_gif,
+    decode_gif_with_limit,
+};
 pub use playlist::{
     DEFAULT_RETRY_COUNT, FailedFn, Filter, INSERT_AT_END, LoadRequest, MAX_HISTORY, Playlist,
     SortOrder, SortPredicate, SwitchedFn,

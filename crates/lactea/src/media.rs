@@ -54,9 +54,10 @@ pub enum Media {
 /// Largest canvas side accepted by [`decode_gif`].
 const MAX_GIF_SIDE: u32 = 16384;
 
-/// Budget for the decoded frames of one GIF (every frame stores a full canvas). Frames past it (or past
-/// [`MAX_GIF_FRAMES`]) are dropped, and a canvas that does not fit even once is an error.
-const MAX_GIF_BYTES: usize = 256 << 20;
+/// Default budget of [`decode_gif`] for the decoded frames of one GIF (every frame stores a full canvas). Frames past
+/// it (or past [`MAX_GIF_FRAMES`]) are dropped, and a canvas that does not fit even once is an error;
+/// [`decode_gif_with_limit`] sets another one.
+pub const MAX_GIF_BYTES: usize = 256 << 20;
 
 /// Most frames kept from one GIF: a tiny canvas passes the byte budget with millions of frames, each its own
 /// allocation and texture layer.
@@ -71,7 +72,18 @@ const MAX_GIF_FRAMES: usize = 4096;
 /// zero (or a missing extension) means 0.1 s. A stream that breaks after at least one frame keeps the frames read
 /// so far.
 pub fn decode_gif(bytes: &[u8]) -> Result<AnimatedImage, String> {
+    decode_gif_with_limit(bytes, MAX_GIF_BYTES)
+}
+
+/// [`decode_gif`] with `max_bytes` for its frames instead of [`MAX_GIF_BYTES`]. A limit below the `gif` crate's own
+/// bound for one frame buffer (50 MB) lowers that too.
+pub fn decode_gif_with_limit(bytes: &[u8], max_bytes: usize) -> Result<AnimatedImage, String> {
+    const GIF_FRAME_LIMIT: u64 = 50_000_000;
     let mut opts = gif::DecodeOptions::new();
+    let frame_limit = (max_bytes as u64).clamp(1, GIF_FRAME_LIMIT);
+    opts.set_memory_limit(gif::MemoryLimit::Bytes(
+        std::num::NonZeroU64::new(frame_limit).unwrap_or(std::num::NonZeroU64::MIN),
+    ));
     opts.set_color_output(gif::ColorOutput::RGBA);
     let mut dec = opts.read_info(bytes).map_err(|e| e.to_string())?;
     let (mut w, mut h) = (u32::from(dec.width()), u32::from(dec.height()));
@@ -97,7 +109,7 @@ pub fn decode_gif(bytes: &[u8]) -> Result<AnimatedImage, String> {
             if w == 0 || h == 0 || w > MAX_GIF_SIDE || h > MAX_GIF_SIDE {
                 return Err(format!("GIF canvas {w}x{h} is unusable"));
             }
-            if w as usize * h as usize * 4 > MAX_GIF_BYTES {
+            if w as usize * h as usize * 4 > max_bytes {
                 return Err(format!("GIF canvas {w}x{h} is too large"));
             }
             canvas = vec![0; w as usize * h as usize * 4];
@@ -141,7 +153,7 @@ pub fn decode_gif(bytes: &[u8]) -> Result<AnimatedImage, String> {
                 canvas[d..d + 4].copy_from_slice(&buf[s..s + 4]);
             }
         }
-        if frames.len() >= MAX_GIF_FRAMES || (frames.len() + 1) * canvas.len() > MAX_GIF_BYTES {
+        if frames.len() >= MAX_GIF_FRAMES || (frames.len() + 1) * canvas.len() > max_bytes {
             break;
         }
         let delay = f64::from(frame.delay) / 100.0;

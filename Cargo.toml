@@ -16,6 +16,7 @@ members = [
     "crates/lactea-host",
     "crates/lactea-app",
     "crates/lactea-testutil",
+    "crates/lactea-preset-check",
 ]
 
 [workspace.package]

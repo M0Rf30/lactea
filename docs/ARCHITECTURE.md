@@ -32,6 +32,7 @@ lactea itself is `MIT OR Apache-2.0`.
 | `lactea-host` | Host helpers shared by the binaries, the C API and Rust hosts: directory-backed `TextureProvider` (`DirTextures`, several dirs, optional cache), image/media decode (`decode_image/file/media`; JPEG via `lactea-jpeg`), headless GPU init, non-blocking RGBA8 read-back (`FrameReader`), interop on the host's own device through raw handles: Vulkan `VkDevice`/`VkImage` (`vulkan`, not on Apple), Metal `MTLDevice`/`MTLTexture` (`metal`, Apple), WAV reader, preset-directory scan and `PlaylistFs` | lactea, jpeg |
 | `lactea-testutil` | GPU test helpers for tests (publish = false); dev-dependency of `lactea` and `lactea-render` | render |
 | `lactea-app` | Standalone: winit + PipeWire/cpal capture + file playback, preset browser; not published to crates.io; features `engine`, `pipewire`, `gles` | abi, host, lactea (optional) |
+| `lactea-preset-check` | Renders a preset collection headless and reports load status, expression budget use and cost per preset, for `scripts/preset_bundle.py`; not published | lactea, host |
 | `lactea-cli` | `fdrender`: deterministic dumps and teacher forcing for fidelity work; not published | lactea, render, preset, abi (serde), host, compare |
 | `lactea-capi` | C API for non-Rust hosts (render into a host Vulkan image or read back RGBA8); not published to crates.io; feature `gles`. Not a frozen ABI: header and library must come from the same release ([`c-api.md`](integration/c-api.md)) | lactea, host |
 

@@ -188,7 +188,7 @@ jobs:
           cargo check --locked
           -p lactea-abi -p lactea-eel -p lactea-preset -p lactea-jpeg -p lactea-audio
           -p lactea-hlsl -p lactea-render -p lactea
-          -p lactea-capi -p lactea-cli -p lactea-compare -p lactea-host
+          -p lactea-capi -p lactea-cli -p lactea-compare -p lactea-host -p lactea-preset-check
       - run: cargo check --locked -p lactea-app --no-default-features --features engine
 
   package:
@@ -227,3 +227,5 @@ jobs:
         run: shellcheck -S error scripts/*.sh oracle/*.sh examples/web/build.sh
       - name: python compile
         run: python3 -m py_compile scripts/*.py oracle/*.py fixtures/audio/gen_audio.py
+      - name: preset bundle script
+        run: python3 -m unittest discover -s scripts -p 'test_preset_bundle.py' -v

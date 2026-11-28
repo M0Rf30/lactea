@@ -12,6 +12,7 @@
 | [`lactea-abi`](../../crates/lactea-abi) | shared contract: shader constants, bindings, dump layout | yes |
 | `lactea-host` | native host helpers: texture directories, image/media/WAV decode, GPU init, preset scan | no |
 | `lactea-testutil` | GPU helpers for tests | no |
+| `lactea-preset-check` | Renders a preset collection and reports what each preset needs | no |
 | `lactea-compare` | dump reader/writer, PSNR/SSIM/variable diffs, `fdcompare` CLI | no (repo tooling) |
 | `lactea-capi` | C ABI (cdylib + staticlib, cbindgen header) | no, released as binaries |
 | `lactea-app` | standalone app | no, released as binaries |

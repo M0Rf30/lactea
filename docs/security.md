@@ -38,4 +38,15 @@ The numbers come from projectM's Cream of the Crop collection:
 
 - The GPU driver still compiles the WGSL that naga validated and lowered; a driver bug triggered by valid shader code is
   outside the engine's reach.
-- A preset that is merely slow within the limits.
+- Rendering cost within the limits: a preset that is merely slow is a curation question. `lactea-preset-check` measures
+  the load time, CPU and device time per frame, loop iterations and expression memory of every preset of a collection,
+  and `scripts/preset_bundle.py` keeps only the ones within a host's limits.
+
+## Preset bundles
+
+`.github/workflows/presets.yml` builds a bundle for a tag `presets-v<N>`: the upstream collections at the commits in
+`presets/sources.json`, every preset rendered on software Vulkan, the ones within the limits packed into
+`lactea-presets-<N>.zip` with a manifest of SHA-256 sums, an index `lactea-presets.json` (version, URL, SHA-256 and size
+of the archive) and build provenance (`gh attestation verify`). Building and rendering run with a read-only token; only a
+second job, which runs nothing from the repository or the presets, may create the release. That keeps a write token away
+from the build; it does not vouch for the bundle, which is what the build job made.

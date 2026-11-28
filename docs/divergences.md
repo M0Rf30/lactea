@@ -20,6 +20,7 @@ every column below headed "MilkDrop 2" applies to it too, and its own difference
 | Shape thick outline offset | half a pixel | one pixel |
 | Motion vectors | skipped on frame 0; min length 1.25 px; geometric lookup | drawn on frame 0; 1 px; mirrored-row lookup (`ReversePropagatePoint`) |
 | Comp-shader `sampler_main` | current frame | previous frame |
+| Shader loops without a provable end (`EngineConfig::shader_loop_budget`, both modes; not a `CompatRules` field) | projectM runs them unbounded, which can hang the GPU; Lactea stops an invocation after 65,536 iterations. Shaders whose loops provably stay below that are emitted unchanged. The guard can move the last bit of the others: 2 of 80 presets with shader loops changed, by 1/255 in a few pixels. `None` restores the unbounded loops | same limit |
 | Warp mesh `ang` seam | no fix | patched to -π / +π |
 | Warp mesh cell diagonal | mirrored (projectM mesh row 0 = top) | MD2 orientation |
 | Warp animation terms' `y` | opposite sign fed to the four sin/cos terms | MD2 sign |

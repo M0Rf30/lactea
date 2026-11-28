@@ -157,7 +157,19 @@ pub struct Options {
     /// `randNN` names must be exactly `randNN` or `randNN_...` (MD2, default) instead of any name that starts with
     /// `randNN` (projectM).
     pub rand_strict_name: bool,
+    /// Loop iterations one shader invocation (one pixel) may run, shared by all its loops (default
+    /// [`DEFAULT_MAX_LOOP_ITERATIONS`]). A shader whose loops provably stay below it (constant
+    /// counters and limits) is emitted as is; in any other, every `for` / `while` / `do` loop counts down a
+    /// per-invocation budget and breaks when it is spent, so a shader cannot hang the GPU (a GPU hang ends in a lost
+    /// device or a driver reset).
+    /// `None` emits the loops unbounded, as projectM does.
+    pub max_loop_iterations: Option<u32>,
 }
+
+/// Default [`Options::max_loop_iterations`]: the executed-instruction count Direct3D 9 guarantees a `ps_3_0` shader
+/// (65,535), so no shader that ran in MilkDrop 2 needs more iterations; each iteration executes at least one
+/// instruction.
+pub const DEFAULT_MAX_LOOP_ITERATIONS: u32 = 65_536;
 
 impl Default for Options {
     fn default() -> Self {
@@ -172,6 +184,7 @@ impl Default for Options {
             reject_include_sampler_redeclaration: false,
             rand_max_slot: 99,
             rand_strict_name: true,
+            max_loop_iterations: Some(DEFAULT_MAX_LOOP_ITERATIONS),
         }
     }
 }
@@ -277,6 +290,7 @@ pub fn translate_wrapped(
     tr.floor_mod = opts.floor_mod;
     tr.pm_flavor = opts.projectm_flavor;
     tr.d3d9_float_rules = opts.d3d9_float_rules;
+    tr.limit_loops(opts.max_loop_iterations);
     if !tr.fns.contains_key("PS") {
         return Err(TranslateError::Wrap("no PS function".into()));
     }

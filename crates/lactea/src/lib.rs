@@ -177,6 +177,10 @@ pub struct EngineConfig {
     /// Resample the feedback image on [`Engine::resize`] / [`Engine::set_render_scale`] instead of clearing it.
     /// Default `false`.
     pub keep_feedback_on_resize: bool,
+    /// Loop iterations one invocation of a preset's warp or composite shader may run, shared by its loops; the loops
+    /// break when it is spent, so a shader cannot hang the GPU. `None` = unbounded, as in projectM. Default
+    /// [`lactea_hlsl::DEFAULT_MAX_LOOP_ITERATIONS`].
+    pub shader_loop_budget: Option<u32>,
 }
 
 impl Default for EngineConfig {
@@ -204,6 +208,7 @@ impl Default for EngineConfig {
             flash_limit: None,
             render_scale: 1.0,
             keep_feedback_on_resize: false,
+            shader_loop_budget: Some(lactea_hlsl::DEFAULT_MAX_LOOP_ITERATIONS),
             md3_transition_patterns: engine::default_enabled_patterns(),
         }
     }

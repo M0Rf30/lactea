@@ -202,6 +202,7 @@ struct ShaderFlags {
     reject_include_sampler_redeclaration: bool,
     rand_max_slot: u8,
     rand_strict_name: bool,
+    max_loop_iterations: Option<u32>,
 }
 
 /// Everything a translation depends on besides the translator itself. Looked up through [`ShaderKeyView`] so a
@@ -291,6 +292,7 @@ impl ShaderCache {
             reject_include_sampler_redeclaration: opts.reject_include_sampler_redeclaration,
             rand_max_slot: opts.rand_max_slot,
             rand_strict_name: opts.rand_strict_name,
+            max_loop_iterations: opts.max_loop_iterations,
         };
         if let Some(hit) = self
             .entries

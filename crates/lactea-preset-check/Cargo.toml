@@ -1,0 +1,15 @@
+[package]
+name = "lactea-preset-check"
+description = "Renders every preset of a collection headless and reports load status, expression budget use and CPU cost, for curating preset bundles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+lactea = { workspace = true }
+lactea-host = { workspace = true }
+wgpu = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }

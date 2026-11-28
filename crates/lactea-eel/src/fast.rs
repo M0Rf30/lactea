@@ -379,7 +379,7 @@ impl Context {
         if global {
             self.write(Loc::GMem(i), v);
         } else {
-            self.mem.set(i, v);
+            self.mem.set(i, v, &self.global);
         }
     }
 

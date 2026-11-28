@@ -49,6 +49,6 @@ mod tree;
 
 pub use context::{CompileError, Context, Program, Var};
 pub use lanes::Lane;
-pub use memory::{GlobalMemory, MEM_ITEMS};
+pub use memory::{GlobalMemory, MEM_BLOCK_BYTES, MEM_ITEMS};
 pub use ns::Dialect;
 pub use rng::PROJECTM_DEFAULT_SEED;

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.3] - 2026-11-30
 
+### Added
+
+- **web:** the web sample ships the M0Rf30 presets
+
+### Fixed
+
+- **hlsl:** MilkDrop 2/3 shaders follow D3D9 multiply rules (`0 * x = 0`, `0 / 0 = 0`), so presets that divide by an unset `q` render instead of going black ([#35](https://github.com/M0Rf30/lactea/pull/35), [#30](https://github.com/M0Rf30/lactea/issues/30)); new `CompatRules::d3d9_float_rules` / `lactea_hlsl::Options::d3d9_float_rules`, off for projectM
 
 ## [0.2.2] - 2026-10-13
 

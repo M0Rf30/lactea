@@ -147,16 +147,29 @@ fn corpus_translates_and_validates() {
 /// divisors) must not make shaders untranslatable that translate in the textbook mode.
 #[test]
 fn corpus_translates_with_projectm_flavor() {
+    let mut flavor = Options::default();
+    flavor.projectm_flavor = true;
+    assert_no_flavor_regression(&flavor);
+}
+
+/// The D3D9 float rules (`Options::d3d9_float_rules`, MilkDrop 2 / 3) rewrite every float product and division; they
+/// must not make shaders untranslatable that translate without them.
+#[test]
+fn corpus_translates_with_d3d9_float_rules() {
+    let mut flavor = Options::default();
+    flavor.d3d9_float_rules = true;
+    assert_no_flavor_regression(&flavor);
+}
+
+fn assert_no_flavor_regression(flavor: &Options) {
     let cases = corpus_cases();
     if cases.is_empty() {
         eprintln!("corpus not present, skipping");
         return;
     }
-    let mut flavor = Options::default();
-    flavor.projectm_flavor = true;
     let results = par_map(&cases, |c| {
         let base = translate(c.kind, &c.text, &Options::default());
-        let pm = translate(c.kind, &c.text, &flavor);
+        let pm = translate(c.kind, &c.text, flavor);
         let pm_bad = match &pm {
             Err(e) => Some(e.to_string()),
             Ok(t) => naga_validate(&t.wgsl).err(),
@@ -174,7 +187,7 @@ fn corpus_translates_with_projectm_flavor() {
     }
     assert!(
         regressed.is_empty(),
-        "{} shaders translate in the textbook mode but not with the hlslparser flavor",
+        "{} shaders translate in the textbook mode but not with the flavor",
         regressed.len()
     );
 }

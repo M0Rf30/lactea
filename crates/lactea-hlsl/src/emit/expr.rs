@@ -407,11 +407,15 @@ impl Tr<'_> {
                     sb = z;
                 }
                 if op == Mul
-                    && self.pm_flavor
-                    && !self.plain_mul
-                    && matches!(rt.sc(), Some(Sc::F | Sc::I))
+                    && ((self.pm_flavor
+                        && !self.plain_mul
+                        && matches!(rt.sc(), Some(Sc::F | Sc::I)))
+                        || (self.d3d9_float_rules && rt.sc() == Some(Sc::F)))
                 {
                     return Ok(self.mult_nan(sa, sb, &ta, &tb, rt));
+                }
+                if op == Div && self.d3d9_float_rules && rt.sc() == Some(Sc::F) {
+                    return Ok(self.div_d3d9(sa, sb, &ta, rt));
                 }
                 let o = match op {
                     Add => "+",
@@ -493,6 +497,23 @@ impl Tr<'_> {
             format!("select(({a} * {b}), {zero}, (({a} == {zero}) | ({b} == {zero})))"),
             rt,
         )
+    }
+
+    /// D3D9 `a / b`: `mul(a, rcp(b))` with the D3D9 product rule, so a zero dividend gives 0 whatever `b` is.
+    fn div_d3d9(&mut self, sa: String, sb: String, ta: &Ty, rt: Ty) -> V {
+        let wt = wgsl_ty(&rt);
+        let a = if ta.dim() == 1 && rt.dim() > 1 {
+            format!("{wt}({sa})")
+        } else {
+            sa
+        };
+        let a = self.bind(V::new(a, rt.clone())).s;
+        let zero = if rt.dim() == 1 {
+            "0.0f".to_string()
+        } else {
+            format!("{wt}(0.0f)")
+        };
+        V::new(format!("select(({a} / {sb}), {zero}, ({a} == {zero}))"), rt)
     }
 
     /// `a / b` where `b` is a literal containing a zero component: `0 / 0` is NaN for certain (see `binary`).

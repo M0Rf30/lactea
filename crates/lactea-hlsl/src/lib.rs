@@ -115,6 +115,11 @@ pub struct Options {
     /// left-associative `?:`; `asin` / `acos` replaced by DX9-like polynomials outside `[-1, 1]` (instead of NaN);
     /// float literals printed with 6 significant digits (`ostream << float`). Default `false` (HLSL semantics).
     pub projectm_flavor: bool,
+    /// D3D9 multiplication rules (MilkDrop 2 / 3 run on D3D9 hardware): a float product with a zero factor is 0 even
+    /// when the other factor is infinite or NaN, for `*` / `*=`, `dot`, `lerp` and `mad`; `a / b` compiles to
+    /// `a * rcp(b)`, so a zero dividend gives 0 (`0 / 0` is 0, not NaN). Matrix products and the other intrinsics stay
+    /// IEEE. Default `false` (IEEE, what glslang produces).
+    pub d3d9_float_rules: bool,
     /// MilkDrop 3 prelude active: [`translate`] wraps with [`md3_wrapped_hlsl`] (adds `_c14`, `mouse*`, `_qi.._qp`,
     /// `q33..q64`, `sampler_fft`, `get_fft`, `get_fft_hz` between `include.fx` and the per-pass defines), the root
     /// sampler name `fft` resolves to [`TexSource::Fft`] and the shader writes `mx.mouse` / `mx.q_hi` for the new
@@ -150,6 +155,7 @@ impl Default for Options {
             derivative_uniformity_off: true,
             floor_mod: false,
             projectm_flavor: false,
+            d3d9_float_rules: false,
             md3: false,
             beatdrop: false,
             gl_varying_fold: false,
@@ -251,6 +257,7 @@ pub fn translate_wrapped(
     let mut tr = emit::Tr::new(&prog, opts.prelude());
     tr.floor_mod = opts.floor_mod;
     tr.pm_flavor = opts.projectm_flavor;
+    tr.d3d9_float_rules = opts.d3d9_float_rules;
     if !tr.fns.contains_key("PS") {
         return Err(TranslateError::Wrap("no PS function".into()));
     }

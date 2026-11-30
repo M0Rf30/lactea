@@ -108,6 +108,8 @@ pub(crate) struct Tr<'a> {
     /// projectM hlslparser behaviours (see `Options::projectm_flavor`): float literals rounded to 6 significant
     /// digits, asin/acos outside `[-1, 1]`.
     pub pm_flavor: bool,
+    /// D3D9 multiplication rules on every float product, `/` included (see `Options::d3d9_float_rules`).
+    pub d3d9_float_rules: bool,
     /// The shader prelude in effect (see `Options::md3` / `Options::beatdrop`): `_c14` / `_qi.._qp` map onto `mx` and
     /// `fft` / `wave` samplers are lowered to `fft_fetch` / `bd_fetch` calls.
     pub prelude: Prelude,
@@ -353,6 +355,7 @@ impl<'a> Tr<'a> {
             warnings: Vec::new(),
             floor_mod: false,
             pm_flavor: false,
+            d3d9_float_rules: false,
             plain_mul: false,
             prelude,
             undef_nan: HashSet::new(),

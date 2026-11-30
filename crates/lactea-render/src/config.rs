@@ -169,6 +169,11 @@ pub struct CompatRules {
     /// translator emits those per-vertex values (`CompiledShader::folds`) and the renderer delivers them as extra
     /// varyings. MD2 (D3D9) and wgpu keep the fragment-stage arithmetic.
     pub gl_varying_fold: bool,
+    /// MilkDrop 2 / 3 run their shaders on D3D9, whose `mul` / `mad` / `dp*` / `lrp` give 0 when a factor is 0 (also
+    /// against an infinite or NaN factor) and whose `a / b` is `a * rcp(b)`: `0 / 0` is 0. Shaders that divide by an
+    /// unset `q` value render there and turn NaN (black) on IEEE hardware. projectM applies its `mult()` emulation to
+    /// the binary `*` only (part of the projectM translator flavour), so `/` stays IEEE.
+    pub d3d9_float_rules: bool,
     /// Borders are one 8-vertex / 8-triangle mesh in projectM (`Border.cpp`, mirrored vertically by its y-flipping
     /// projection), four rotated quads in MD2. Identical for sane sizes, different when `ob + ib > 1` or a size is
     /// negative (self-overlapping triangles).
@@ -334,6 +339,7 @@ const MILKDROP2_RULES: CompatRules = CompatRules {
     blur_alloc_drops_overlays: false,
     gl_fill_ties: false,
     gl_varying_fold: false,
+    d3d9_float_rules: true,
     pm_border_mesh: false,
     custom_slots: 16,
     max_rand_slot: 99,
@@ -411,6 +417,7 @@ impl Compat {
                 blur_alloc_drops_overlays: true,
                 gl_fill_ties: true,
                 gl_varying_fold: true,
+                d3d9_float_rules: false,
                 pm_border_mesh: true,
                 custom_slots: 4,
                 max_rand_slot: 15,

@@ -1021,15 +1021,16 @@ impl<'a> Jpeg<'a> {
             return err("image too large");
         }
         let (mut h_max, mut v_max) = (1, 1);
-        for i in 0..c as usize {
-            h_max = h_max.max(self.comp[i].h);
-            v_max = v_max.max(self.comp[i].v);
+        let comps = &self.comp[..c as usize];
+        for comp in comps {
+            h_max = h_max.max(comp.h);
+            v_max = v_max.max(comp.v);
         }
-        for i in 0..c as usize {
-            if h_max % self.comp[i].h != 0 {
+        for comp in comps {
+            if h_max % comp.h != 0 {
                 return err("bad H");
             }
-            if v_max % self.comp[i].v != 0 {
+            if v_max % comp.v != 0 {
                 return err("bad V");
             }
         }

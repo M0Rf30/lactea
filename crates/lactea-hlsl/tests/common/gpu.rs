@@ -301,12 +301,10 @@ pub fn make_uniforms() -> MilkUniforms {
     mu.c[12] = [6.0, 6.0, 6.0, 0.0];
     mu.c[13] = [0.05, 0.8, 0.0, 0.7];
     let mut r = Rng(0x1234_5678_9abc);
-    for i in 0..8 {
-        for j in 0..4 {
-            mu.q[i][j] = (r.f() * 2.0 - 1.0) * 1.5;
-        }
+    for v in mu.q.iter_mut().flatten() {
+        *v = (r.f() * 2.0 - 1.0) * 1.5;
     }
-    for i in 0..NUM_ROT {
+    for (i, rot) in mu.rot.iter_mut().enumerate() {
         let m = if i < 20 {
             let b = [
                 r.f() * std::f32::consts::TAU,
@@ -330,7 +328,7 @@ pub fn make_uniforms() -> MilkUniforms {
         #[allow(clippy::needless_range_loop)] // the transposed index pair is the point
         for col in 0..3 {
             for row in 0..4 {
-                mu.rot[i][col][row] = m[row][col];
+                rot[col][row] = m[row][col];
             }
         }
     }

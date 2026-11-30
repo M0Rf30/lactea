@@ -14,8 +14,8 @@ use lactea_preset::{
 use lactea_render::CompatRules;
 use std::sync::Arc;
 
-pub const NUM_Q: usize = 32;
-/// `q1..q64` / `t1..t16` of MilkDrop 3: the capacity of every q / t array. A context registers [`NUM_Q`] q (and 8 t)
+/// `q1..q64` / `t1..t16` of MilkDrop 3: the capacity of every q / t array. A context registers
+/// [`lactea_abi::NUM_Q`] q (and 8 t)
 /// variables, or all of them after `extend_md3`; the loops follow the registered handles.
 pub const MAX_Q: usize = lactea_abi::NUM_Q_MD3;
 pub const MAX_T: usize = lactea_abi::NUM_T_MD3;

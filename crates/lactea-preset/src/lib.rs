@@ -758,11 +758,11 @@ impl Preset {
         p.base.parse_general(&mut lk);
         // STATE_WAVE
         p.base.parse_wave(&mut lk);
-        for i in 0..MAX_CUSTOM_WAVES {
-            p.waves[i].import(&mut lk, i);
+        for (i, wave) in p.waves.iter_mut().enumerate() {
+            wave.import(&mut lk, i);
         }
-        for i in 0..MAX_CUSTOM_SHAPES {
-            p.shapes[i].import(&mut lk, i);
+        for (i, shape) in p.shapes.iter_mut().enumerate() {
+            shape.import(&mut lk, i);
         }
         // STATE_MOTION
         p.base.parse_motion(&mut lk);
@@ -840,31 +840,28 @@ impl Preset {
             "border_b",
             "border_a",
         ];
-        for i in 0..MAX_CUSTOM_WAVES {
+        for (i, wave) in self.waves.iter().enumerate() {
             for k in WAVE {
                 s.insert(format!("wavecode_{i}_{k}"));
             }
             for (pfx, code) in [
-                ("init", &self.waves[i].init),
-                ("per_frame", &self.waves[i].per_frame),
-                ("per_point", &self.waves[i].per_point),
+                ("init", &wave.init),
+                ("per_frame", &wave.per_frame),
+                ("per_point", &wave.per_point),
             ] {
                 for n in 1..=code_lines(code).count() {
                     s.insert(format!("wave_{i}_{pfx}{n}"));
                 }
             }
         }
-        for i in 0..MAX_CUSTOM_SHAPES {
+        for (i, shape) in self.shapes.iter().enumerate() {
             for k in SHAPE {
                 s.insert(format!("shapecode_{i}_{k}"));
             }
-            if !self.shapes[i].image.is_empty() {
+            if !shape.image.is_empty() {
                 s.insert(format!("shapecode_{i}_image"));
             }
-            for (pfx, code) in [
-                ("init", &self.shapes[i].init),
-                ("per_frame", &self.shapes[i].per_frame),
-            ] {
+            for (pfx, code) in [("init", &shape.init), ("per_frame", &shape.per_frame)] {
                 for n in 1..=code_lines(code).count() {
                     s.insert(format!("shape_{i}_{pfx}{n}"));
                 }

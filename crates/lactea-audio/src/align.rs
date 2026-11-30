@@ -48,7 +48,7 @@ impl Aligner {
     fn gen_weights(&mut self) {
         for o in 0..self.octaves {
             let cs = self.samples[o] - self.spacing[o];
-            for s in 0..cs {
+            for (s, weight) in self.weights[o][..cs].iter_mut().enumerate() {
                 // triangular pdf 0..1..0, then steepen (centre matters, edges do not)
                 let mut w = if s < cs / 2 {
                     (s * 2) as f32 / cs as f32
@@ -56,7 +56,7 @@ impl Aligner {
                     ((cs - 1 - s) * 2) as f32 / cs as f32
                 };
                 w = (w - 0.8f32) * 5.0f32 + 0.8f32;
-                self.weights[o][s] = w.clamp(0.0, 1.0);
+                *weight = w.clamp(0.0, 1.0);
             }
             let mut s = 0;
             while s < cs && self.weights[o][s] == 0.0 {

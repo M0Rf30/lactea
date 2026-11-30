@@ -5,9 +5,7 @@ use crate::md2_inputs::{Md2Frame, Md2Inputs, Md2Vars};
 use crate::md3_inputs::{Md3Frame, Md3Inputs, MouseState, new_analyzer, shader_ext, state_q64};
 use crate::media::Media;
 use crate::rng::{ShaderStream, StreamRng, hue_offsets};
-use crate::runtime::{
-    Env, MAX_Q, NUM_Q, PerFrame, PerPixel, ShapeRt, WaveRt, compile_part, eel_dialect,
-};
+use crate::runtime::{Env, MAX_Q, PerFrame, PerPixel, ShapeRt, WaveRt, compile_part, eel_dialect};
 use crate::sprites::{SpriteInputs, SpriteRt};
 use crate::textures::{TextureProvider, pick_for_sampler, rand_slot};
 use crate::{
@@ -1761,12 +1759,9 @@ fn slot_frame_vars(slot: &Slot) -> Vec<(String, f64)> {
             out.push((format!("{prefix}progress"), f64::from(last.progress)));
             if let Some(rot) = &p.rot {
                 for (m, name) in ROT_NAMES.iter().enumerate() {
-                    for col in 0..3 {
-                        for row in 0..4 {
-                            out.push((
-                                format!("{prefix}{name}.{}", col * 4 + row),
-                                f64::from(rot[m][col][row]),
-                            ));
+                    for (col, column) in rot[m].iter().enumerate() {
+                        for (row, &v) in column.iter().enumerate() {
+                            out.push((format!("{prefix}{name}.{}", col * 4 + row), f64::from(v)));
                         }
                     }
                 }
@@ -2109,8 +2104,8 @@ fn frame_head(l: &mut Loaded, cx: &FrameCtx, base: &BaseValues, warp: WarpHead) 
         ..Default::default()
     };
     let pf = &l.pf;
-    for i in 0..NUM_Q {
-        fi.q[i] = pf.q(i) as f32;
+    for (i, q) in fi.q.iter_mut().enumerate() {
+        *q = pf.q(i) as f32;
     }
     fi.warp_uv = warp_uv;
     // projectM evaluates the warp UV formula on the GPU (the renderer ignores this for MilkDrop 2 compat)

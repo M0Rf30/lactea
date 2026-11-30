@@ -924,10 +924,8 @@ impl<'t, 'a> An<'t, 'a> {
             }
             // start loads in creation order: the farthest movable post-dominator of a load is moved
             let mut next = None;
-            for l in 0..len {
-                if !matches!(self.nodes[l].kind, Kind::Load(..) | Kind::Folded)
-                    || !self.nodes[l].live
-                {
+            for (l, node) in self.nodes.iter().enumerate() {
+                if !matches!(node.kind, Kind::Load(..) | Kind::Folded) || !node.live {
                     continue;
                 }
                 let mut iter = l;

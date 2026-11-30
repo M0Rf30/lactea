@@ -19,12 +19,7 @@ struct Rig {
 
 impl Rig {
     fn new(compat: Compat, w: u32, h: u32) -> Option<Rig> {
-        let instance = wgpu::Instance::default();
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .ok()?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let (device, queue) = lactea_testutil::gpu()?;
         let engine = Engine::new(
             &device,
             &queue,

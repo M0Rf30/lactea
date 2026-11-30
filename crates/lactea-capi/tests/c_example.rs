@@ -12,10 +12,15 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// `target/<profile>`: the test binary lives in `target/<profile>/deps`.
+/// `target/<profile>`, where cargo puts the cdylib. The test binary lives in `target/<profile>/deps` or, with the
+/// build-dir layout, `target/<profile>/build/<package>/<hash>/out`.
 fn profile_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().parent().unwrap().to_path_buf()
+    exe.ancestors()
+        .find(|d| d.file_name().is_some_and(|n| n == "deps" || n == "build"))
+        .and_then(Path::parent)
+        .expect("test binary outside target/<profile>/{deps,build}")
+        .to_path_buf()
 }
 
 fn have_gpu() -> bool {

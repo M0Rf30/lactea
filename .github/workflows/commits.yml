@@ -18,7 +18,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   commits:
-    if: github.actor != 'dependabot[bot]'
+    # Keyed on the PR author, not the actor: a maintainer pushing onto a dependabot branch must not make its
+    # generated commit bodies (long release-note lines) subject to commitlint.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

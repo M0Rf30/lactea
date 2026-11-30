@@ -167,6 +167,19 @@ impl Tr<'_> {
                 if keep_int {
                     ty = Ty::vec(Sc::I, ty.dim());
                 }
+                if self.d3d9_float_rules && matches!(name, "lerp" | "mad") {
+                    // D3D9 `lrp` is `x + a * (y - x)` and `mad` `a * b + c`, both with the D3D9 product
+                    let [a, b, c] = [0, 1, 2].map(|i| V::new(s[i].clone(), ty.clone()));
+                    return if name == "lerp" {
+                        let x = self.bind(a);
+                        let d = self.binary(BinOp::Sub, b, x.clone())?;
+                        let p = self.binary(BinOp::Mul, c, d)?;
+                        self.binary(BinOp::Add, x, p)
+                    } else {
+                        let p = self.binary(BinOp::Mul, a, b)?;
+                        self.binary(BinOp::Add, p, c)
+                    };
+                }
                 let out = match name {
                     "lerp" => format!("mix({}, {}, {})", s[0], s[1], s[2]),
                     "mad" => format!("({} * {} + {})", s[0], s[1], s[2]),
@@ -207,6 +220,21 @@ impl Tr<'_> {
                 self.need(name, args, 2)?;
                 let vs = self.args_v(args)?;
                 let (s, ty) = self.unify_all(&vs, true)?;
+                if name == "dot" && self.d3d9_float_rules {
+                    let [a, b] = [0, 1].map(|i| V::new(s[i].clone(), ty.clone()));
+                    if ty.dim() == 1 {
+                        return self.binary(BinOp::Mul, a, b);
+                    }
+                    // D3D9 `dp*`: a component meeting a zero in the other operand contributes 0
+                    let (a, b) = (self.bind(a).s, self.bind(b).s);
+                    let zero = format!("{}(0.0f)", wgsl_ty(&ty));
+                    return Ok(V::new(
+                        format!(
+                            "dot(select({a}, {zero}, ({b} == {zero})), select({b}, {zero}, ({a} == {zero})))"
+                        ),
+                        Ty::F,
+                    ));
+                }
                 let out = match (name, ty.dim()) {
                     ("dot", 1) => format!("({} * {})", s[0], s[1]),
                     ("distance", 1) => format!("abs({} - {})", s[0], s[1]),

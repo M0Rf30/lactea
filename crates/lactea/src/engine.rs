@@ -1120,6 +1120,7 @@ impl Engine {
         opts.floor_mod = !md2;
         opts.projectm_flavor = !md2;
         let rules = self.cfg.compat.rules();
+        opts.d3d9_float_rules = rules.d3d9_float_rules;
         opts.md3 = rules.md3_shader_prelude;
         opts.beatdrop = rules.md2_shader_inputs;
         opts.gl_varying_fold = rules.gl_varying_fold;

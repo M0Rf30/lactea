@@ -58,8 +58,8 @@ globals + functions + `@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32>
   (`MilkdropShader.cpp:80-86`), so `sampler_fw_rand03` is slot 3 there; only the pool *prefix filter* of `randNN_prefix`
   (`GetRandomTexture` reads byte 6 of the raw name) is defeated by a quality prefix. The engine sets both options from
   `CompatRules::{max_rand_slot, rand_filter_raw_name}` (`strict = !rand_filter_raw_name`). The engine's `ShaderCache` key holds
-  kind, source and every option that changes the output: `derivative_uniformity_off`, `floor_mod`, `projectm_flavor`, `md3`,
-  `beatdrop`, `gl_varying_fold`, `rand_max_slot`, `rand_strict_name`.
+  kind, source and every option that changes the output: `derivative_uniformity_off`, `floor_mod`, `projectm_flavor`,
+  `d3d9_float_rules`, `md3`, `beatdrop`, `gl_varying_fold`, `rand_max_slot`, `rand_strict_name`.
 
 ## Semantics decisions
 
@@ -270,9 +270,11 @@ All commands: `CARGO_TARGET_DIR=target-hlsl cargo test -p lactea-hlsl [--test X]
   `normalize(scalar)` and a few expressions (`a < sin(..)` after a parenthesised dot()) are rejected
   by its parser, and a generic `sampler` declared 2D but used with `tex3D` cannot be bound
   (3 shaders; reported as "baseline reject", not counted against us).
-* D3D9 `0 * inf = 0` (and `0/0` style rules) are not emulated: `LuxXx - Done For the Night ii` (comp)
+* D3D9 `0 * inf = 0` (and `0/0` style rules) are not emulated by default: `LuxXx - Done For the Night ii` (comp)
   samples with a NaN coordinate and renders differently from glslang (the only >2/255 shader in the
-  differential).
+  differential). `Options::d3d9_float_rules` (set by the engine for MilkDrop 2 / 3, `CompatRules::d3d9_float_rules`)
+  emulates them for `*` / `*=`, scalar `mul()`, `dot`, `lerp`, `mad` (a zero factor gives 0) and `/` (a zero dividend
+  gives 0, as `a * rcp(b)` does on D3D9); matrix products and the other intrinsics stay IEEE.
 * MD2 compiles with `D3DXSHADER_USE_LEGACY_D3DX9_31_DLL` (legacy compiler); constant folding of
   int literals (`7/2`) follows the integer rule above.
 * `sampler_pw_noise_lq` etc. need no declaration: `translate` declares the `sampler_*` / `texsize_*` names a shader uses

@@ -117,10 +117,10 @@ impl ForcedFrame {
         let mut rot = Box::new([[[0.0f32; 4]; 3]; 24]);
         let mut complete = true;
         for (m, name) in names.iter().enumerate() {
-            for col in 0..3 {
-                for row in 0..4 {
+            for (col, column) in rot[m].iter_mut().enumerate() {
+                for (row, slot) in column.iter_mut().enumerate() {
                     match self.vars.get(&format!("{prefix}{name}.{}", col * 4 + row)) {
-                        Some(v) => rot[m][col][row] = *v as f32,
+                        Some(v) => *slot = *v as f32,
                         None => complete = false,
                     }
                 }

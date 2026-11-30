@@ -77,7 +77,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libvulkan-dev
       - run: python3 fixtures/audio/gen_audio.py
       - name: render / engine / cli tests
-        run: cargo test -p lactea-render -p lactea -p lactea-cli -p lactea-capi
+        run: cargo test -p lactea-render -p lactea -p lactea-cli
+      # Every C API engine owns its device. The runner's Vulkan loader (1.3.275) crashes in
+      # vkSetDebugUtilsObjectNameEXT while another thread creates or destroys a device, so these
+      # tests run one at a time (the Rust tests share one device, lactea_testutil::gpu).
+      - name: C API tests
+        run: cargo test -p lactea-capi -- --test-threads=1
 
   eel-oracle:
     name: eel differential vs projectm-eval (advisory)

@@ -5,14 +5,23 @@
 //! nothing, and an image comparison.
 
 use lactea_render::FrameInput;
+use std::sync::LazyLock;
 
-/// A headless device, or `None` when no adapter is available.
+/// The headless device of this test process, or `None` when no adapter is available.
+///
+/// One device serves every test: the Vulkan loader of Ubuntu 24.04 (1.3.275) walks its device list unlocked in
+/// `vkSetDebugUtilsObjectNameEXT`, which debug builds call for every labelled object, and crashes (SIGSEGV) when
+/// parallel tests create or destroy devices meanwhile. Error scopes are per thread, so sharing the device keeps
+/// each test's validation errors its own.
 pub fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::default();
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok()?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    static GPU: LazyLock<Option<(wgpu::Device, wgpu::Queue)>> = LazyLock::new(|| {
+        let instance = wgpu::Instance::default();
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    });
+    GPU.clone()
 }
 
 /// `(device, queue)` of [`gpu`]; without an adapter the calling test returns after printing a message, unless

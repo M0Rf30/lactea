@@ -23,7 +23,7 @@ use crate::wavegen_md3;
 use lactea_abi::dump::Stage;
 use lactea_abi::{
     Address, BINDING_MILK_EXT, FFT_BINS, FRAGMENT_ENTRY, Filter, MeshVertex, MilkUniforms,
-    NoiseTex, PassUniforms, ShaderInterface, TexDim, TexSource,
+    NoiseTex, PassKind, PassUniforms, ShaderInterface, TexDim, TexSource,
 };
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -33,10 +33,12 @@ mod fixed;
 mod orchestrate;
 mod passes;
 mod pipelines;
+mod shader_passes;
 mod uploads;
 mod uv_readback;
 
 use pipelines::*;
+pub use shader_passes::ShaderPassBuilder;
 use uploads::{Slot, Uploaded, Uploads};
 use uv_readback::UvReadback;
 
@@ -742,6 +744,8 @@ struct Pipelines {
     sprite_out_srgb: std::sync::OnceLock<SpritePipes>,
     /// Sprite pipelines for a non-internal non-sRGB format: the output's, or the stand-in's of a `*Srgb` output.
     sprite_out: std::sync::OnceLock<SpritePipes>,
+    /// User shader passes built before ([`shader_passes`]).
+    passes: std::sync::Mutex<shader_passes::PassCache>,
 }
 
 /// Uniforms of [`shaders::warp_vs`] (projectM's warp vertex shader).
@@ -758,6 +762,7 @@ struct WarpVsUniforms {
     diffuse: [f32; 4],
 }
 
+#[derive(Clone)]
 struct ShaderPass {
     pipeline: wgpu::RenderPipeline,
     /// Warp shaders only: the same fragment stage behind projectM's warp vertex shader ([`shaders::warp_vs`]).
@@ -1602,7 +1607,13 @@ impl Renderer {
     /// Install (or remove, `None` = MD2 `WarpedBlit_NoShaders`) the warp shader.
     pub fn set_warp_shader(&mut self, shader: Option<CompiledShader>) -> Result<(), RenderError> {
         self.warp_shader = match shader {
-            Some(s) => Some(self.build_shader_pass(&s, "warp")?),
+            Some(s) => Some(shader_passes::shader_pass(
+                &self.device,
+                &self.pipes,
+                &self.rules,
+                &s,
+                PassKind::Warp,
+            )?),
             None => None,
         };
         Ok(())
@@ -1611,7 +1622,13 @@ impl Renderer {
     /// Install (or remove, `None` = MD2 `ShowToUser_NoShaders`) the composite shader.
     pub fn set_comp_shader(&mut self, shader: Option<CompiledShader>) -> Result<(), RenderError> {
         self.comp_shader = match shader {
-            Some(s) => Some(self.build_shader_pass(&s, "comp")?),
+            Some(s) => Some(shader_passes::shader_pass(
+                &self.device,
+                &self.pipes,
+                &self.rules,
+                &s,
+                PassKind::Comp,
+            )?),
             None => None,
         };
         Ok(())
@@ -1668,165 +1685,6 @@ impl Renderer {
             (self.warp_shader.is_some(), self.comp_shader.is_some()),
             old,
         )
-    }
-
-    fn build_shader_pass(
-        &self,
-        s: &CompiledShader,
-        label: &str,
-    ) -> Result<ShaderPass, RenderError> {
-        if s.interface.textures.len() > lactea_abi::MAX_PASS_TEXTURES {
-            return Err(RenderError::Invalid(format!(
-                "{} textures > {}",
-                s.interface.textures.len(),
-                lactea_abi::MAX_PASS_TEXTURES
-            )));
-        }
-        let device = &self.device;
-        // group(1) layout from the interface
-        // the fold functions read `pu` in the vertex stage
-        let pass_ubo_stages = if s.folds.is_empty() {
-            wgpu::ShaderStages::FRAGMENT
-        } else {
-            wgpu::ShaderStages::VERTEX_FRAGMENT
-        };
-        let mut entries = vec![ubo_entry(
-            lactea_abi::BINDING_PASS_UNIFORMS,
-            pass_ubo_stages,
-        )];
-        for (i, t) in s.interface.textures.iter().enumerate() {
-            let dim = match t.dim {
-                TexDim::D2 => wgpu::TextureViewDimension::D2,
-                TexDim::D3 => wgpu::TextureViewDimension::D3,
-            };
-            // R32Float is not filterable: the translated shader only `textureLoad`s the FFT and BeatDrop's wave
-            // textures (the sampler entry stays `Filtering` and is never paired with it in a `textureSample`)
-            let filterable =
-                !matches!(t.source, TexSource::Fft) && self.engine_wave(&t.source).is_none();
-            entries.push(tex_entry(
-                lactea_abi::texture_binding(i as u32),
-                dim,
-                filterable,
-            ));
-            entries.push(samp_entry(lactea_abi::sampler_binding(i as u32)));
-        }
-
-        // projectM's user warp shader also writes the interpolated warp UV to a second attachment (`texCoords`,
-        // read back by the motion-vector pass). That second use of `uv` keeps Mesa's NIR from folding constants
-        // into the varying's plane equation (`uv - 0.5` becomes `plane(uv) - 0.5` instead of the folded
-        // `plane(uv - 0.5)`, which rounds differently); projectM's driver compiles the shader unfolded, so ours must too.
-        let (wgsl, uv_sink) = match (label == "warp").then(|| with_uv_output(&s.wgsl)).flatten() {
-            Some(w) => (w, true),
-            None => (s.wgsl.clone(), false), // not a recognisable entry: let the shader validation report it
-        };
-        let fold_vs_src = (!s.folds.is_empty()).then(|| shaders::mesh_vs_folds(&s.folds));
-        let warp_vs_src = (label == "warp").then(|| {
-            if s.folds.is_empty() {
-                shaders::warp_vs(2)
-            } else {
-                shaders::warp_vs_folds(2, &s.folds)
-            }
-        });
-        // The web backend reports module errors asynchronously and has no synchronous error scope (native has, below),
-        // so a bad user shader is turned into an `Err` by validating it on the CPU first.
-        #[cfg(target_arch = "wasm32")]
-        for src in [Some(&wgsl), fold_vs_src.as_ref(), warp_vs_src.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            validate_wgsl(label, src)?;
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(label),
-            entries: &entries,
-        });
-        let fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-        });
-        let fold_vs = fold_vs_src.as_ref().map(|src| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
-            })
-        });
-        let mesh_vs = fold_vs.as_ref().unwrap_or(&self.pipes.mesh_vs);
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(label),
-            bind_group_layouts: &[Some(&self.pipes.bgl_mu), Some(&pass_bgl)],
-            immediate_size: 0,
-        });
-        let make_pipeline = |layout: &wgpu::PipelineLayout,
-                             vs: &wgpu::ShaderModule,
-                             buffers: &[Option<wgpu::VertexBufferLayout>],
-                             blend: Option<wgpu::BlendState>| {
-            let targets = shader_targets(blend);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: vs,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers,
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &fs,
-                    entry_point: Some(FRAGMENT_ENTRY),
-                    compilation_options: Default::default(),
-                    targets: &targets[..if uv_sink { 2 } else { 1 }],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipeline = make_pipeline(&layout, mesh_vs, &[Some(mesh_layout())], None);
-        // MD2's preset blend draws the second pass of a shader pair alpha-blended over the first
-        let alpha_pipelines = self.rules.md2_preset_blend.then(|| {
-            [Blend::SrcAlpha, Blend::InvSrcAlpha]
-                .map(|b| make_pipeline(&layout, mesh_vs, &[Some(mesh_layout())], blend_state(b)))
-        });
-        let warp_pipeline = if let Some(src) = &warp_vs_src {
-            let warp_vs_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("warp_vs"),
-                source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
-            });
-            let warp_layout_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("warp gpu"),
-                bind_group_layouts: &[
-                    Some(&self.pipes.bgl_mu),
-                    Some(&pass_bgl),
-                    Some(&self.pipes.bgl_warp_vs),
-                ],
-                immediate_size: 0,
-            });
-            Some(make_pipeline(
-                &warp_layout_pl,
-                &warp_vs_sm,
-                &[Some(warp_layout())],
-                None,
-            ))
-        } else {
-            None
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(err) = pollster::block_on(scope.pop()) {
-            return Err(RenderError::Shader(err.to_string()));
-        }
-        Ok(ShaderPass {
-            pipeline,
-            warp_pipeline,
-            pass_bgl,
-            interface: s.interface.clone(),
-            uv_sink,
-            alpha_pipelines,
-        })
     }
 
     // ---- textures ---------------------------------------------------------------------

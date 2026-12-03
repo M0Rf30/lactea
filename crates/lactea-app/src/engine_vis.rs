@@ -157,6 +157,8 @@ struct EnginePreparer(lactea::Preparer);
 
 impl PresetPreparer for EnginePreparer {
     fn prepare(&self, bytes: &[u8], name: &str) -> Result<Prepared, String> {
+        // built once; the first soft cut would otherwise stall on them
+        self.0.prepare_transitions();
         self.0
             .prepare(bytes, name)
             .map(|p| Box::new(p) as Prepared)

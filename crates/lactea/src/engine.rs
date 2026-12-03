@@ -23,12 +23,12 @@ use lactea_render::warp_mesh::{self, VertexVars, WarpAnim};
 use lactea_render::wavegen::{CustomWaveSampling, NUM_WAVEFORM_SAMPLES};
 use lactea_render::{
     Compat, CompatRules, CompiledShader, CustomWave as RenderWave, FrameInput, MeshGeometry,
-    PassRandom, RenderConfig, Renderer, ShapeInstance, TransitionBlender, TransitionKind,
-    TransitionParams, WarpGpu, WavePoint,
+    PassRandom, RenderConfig, Renderer, ShaderPassBuilder, ShapeInstance, TransitionBlender,
+    TransitionKind, TransitionParams, WarpGpu, WavePoint,
 };
 use params::clamp_mesh_size;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wgpu::util::DeviceExt;
 
 mod blend_patterns;
@@ -38,6 +38,8 @@ use md2_blend::{BlendBase, BlendState, build_blend_frame};
 mod comp_effects;
 mod md2_host;
 mod md3_blend;
+#[cfg(test)]
+mod prepare_tests;
 pub use md3_blend::{
     DoubleMode, DoublePresetInfo, Md3Locks, Md3Pattern, Md3PatternInstance,
     default_enabled_patterns, md3_draw_progress, md3_fill_vertinfo, md3_random_instance,
@@ -271,7 +273,8 @@ pub struct Engine {
     spare: Option<Renderer>,
     /// Transition blenders for `EngineConfig::output_format` and, once user sprites went over a `*Srgb` soft cut, for
     /// its non-sRGB stand-in.
-    blenders: [Option<TransitionBlender>; 2],
+    /// Shared with every [`Preparer`], which can build the first one ahead of the first soft cut.
+    blenders: Arc<[OnceLock<TransitionBlender>; 2]>,
     transition: Option<ActiveTransition>,
     clock: PresetClock,
     /// Owner of the expressions' `rand()` stream, shared by every preset (projectm-eval's static).
@@ -368,7 +371,7 @@ impl Engine {
             active: None,
             incoming: None,
             spare: Some(renderer),
-            blenders: [None, None],
+            blenders: Arc::default(),
             transition: None,
             clock: PresetClock {
                 now: 0.0,
@@ -729,11 +732,15 @@ impl Engine {
             overrides: self.cfg.shader_overrides.clone(),
             md3_cache: self.cfg.md3_shader_cache.clone(),
             shader_loop_budget: self.cfg.shader_loop_budget,
+            passes: self.renderer().pass_builder(),
+            blenders: Arc::clone(&self.blenders),
+            device: self.device.clone(),
+            output_format: self.cfg.output_format,
         }
     }
 
     /// Do the CPU work of [`Engine::load_preset`] that does not depend on the engine's running state: parse the
-    /// preset (a malformed one fails here) and translate its HLSL shaders. Same as `self.preparer().prepare(..)`.
+    /// preset (a malformed one fails here), translate its HLSL shaders and build their render pipelines. Same as `self.preparer().prepare(..)`.
     ///
     /// Expression compilation and init code stay in [`Engine::load_prepared`]: init code draws from the engine's
     /// shared `rand()` stream, whose order must not depend on thread timing, and textures come from the engine's
@@ -742,7 +749,7 @@ impl Engine {
         self.preparer().prepare(bytes, name)
     }
 
-    /// Commit a [`PreparedPreset`]: [`Engine::load_preset`] with the translations already done. Frames are
+    /// Commit a [`PreparedPreset`]: [`Engine::load_preset`] with the translations and pipelines already done. Frames are
     /// identical to `load_preset` of the same bytes (the shader cache is keyed by source and options).
     pub fn load_prepared(
         &mut self,
@@ -1852,7 +1859,7 @@ impl Engine {
         ) else {
             return;
         };
-        let blender = self.blenders[usize::from(stand_in.is_some())].get_or_insert_with(|| {
+        let blender = self.blenders[usize::from(stand_in.is_some())].get_or_init(|| {
             TransitionBlender::new(&self.device, stand_in.unwrap_or(self.cfg.output_format))
         });
         let params = TransitionParams::new(
@@ -3017,7 +3024,8 @@ fn translate_shaders(
     (warp, comp, encrypted_comp)
 }
 
-/// The engine settings preset preparation depends on ([`Engine::preparer`]); cheap to clone, `Send`.
+/// What preset preparation needs of an [`Engine`] ([`Engine::preparer`]): its settings, and the pipelines it shares
+/// with the engine. Cheap to clone; `Send` on native targets.
 #[derive(Clone)]
 pub struct Preparer {
     compat: Compat,
@@ -3025,9 +3033,53 @@ pub struct Preparer {
     overrides: HashMap<u64, ShaderOverride>,
     md3_cache: Option<std::sync::Arc<crate::Md3ShaderCache>>,
     shader_loop_budget: Option<u32>,
+    passes: ShaderPassBuilder,
+    blenders: Arc<[OnceLock<TransitionBlender>; 2]>,
+    device: wgpu::Device,
+    output_format: wgpu::TextureFormat,
 }
 
 impl Preparer {
+    /// Build the pipelines of the soft cut between two presets ([`Transition::Soft`]), unless they are built already.
+    /// Otherwise the first soft cut builds them in its first frame, a stall of up to a second on some drivers (Metal).
+    pub fn prepare_transitions(&self) {
+        self.blenders[0].get_or_init(|| TransitionBlender::new(&self.device, self.output_format));
+    }
+
+    /// Translate the shaders of `bytes` in mode `compat` into `shaders` and build their pipelines; whether all of them
+    /// work.
+    fn prepare_in(
+        &self,
+        bytes: &[u8],
+        compat: Compat,
+        shaders: &mut ShaderCache,
+    ) -> Result<bool, EngineError> {
+        let flavor = if compat.md2_family() {
+            Flavor::Md2
+        } else {
+            Flavor::ProjectM
+        };
+        let preset = Preset::parse_with(bytes, flavor)?;
+        let mut report = PresetReport::default();
+        let (warp, comp, _) = translate_shaders(
+            &preset,
+            compat,
+            &self.overrides,
+            self.md3_cache.as_deref(),
+            self.shader_loop_budget,
+            shaders,
+            &mut report,
+        );
+        let mut works = report.shader_fallbacks.is_empty();
+        for (kind, shader) in [(PassKind::Warp, warp), (PassKind::Comp, comp)] {
+            if let Some(shader) = shader {
+                // a shader the device rejects is reported by the load, which builds it again
+                works &= self.passes.prepare(compat, kind, &shader).is_ok();
+            }
+        }
+        Ok(works)
+    }
+
     /// See [`Engine::prepare_preset`].
     pub fn prepare(&self, bytes: &[u8], name: &str) -> Result<PreparedPreset, EngineError> {
         let compat = if self.auto_compat {
@@ -3040,22 +3092,11 @@ impl Preparer {
         let double = lactea_preset::milk2::is_double_preset(bytes)
             && (compat.rules().md3_double_preset || lactea_preset::milk2::is_milk2_path(name));
         if !double {
-            let flavor = if compat.md2_family() {
-                Flavor::Md2
-            } else {
-                Flavor::ProjectM
-            };
-            let preset = Preset::parse_with(bytes, flavor)?;
-            let mut report = PresetReport::default();
-            translate_shaders(
-                &preset,
-                compat,
-                &self.overrides,
-                self.md3_cache.as_deref(),
-                self.shader_loop_budget,
-                &mut shaders,
-                &mut report,
-            );
+            let works = self.prepare_in(bytes, compat, &mut shaders)?;
+            // auto mode builds a preset again under MilkDrop 2 when one of its shaders fails under projectM
+            if !works && self.auto_compat && compat == Compat::ProjectM {
+                let _ = self.prepare_in(bytes, Compat::MilkDrop2, &mut shaders);
+            }
         }
         Ok(PreparedPreset {
             bytes: bytes.to_vec(),
@@ -3065,7 +3106,7 @@ impl Preparer {
     }
 }
 
-/// A preset whose parse and shader translation are done ([`Engine::prepare_preset`]); commit it with
+/// A preset whose parse, shader translation and pipelines are done ([`Engine::prepare_preset`]); commit it with
 /// [`Engine::load_prepared`]. `Send`.
 pub struct PreparedPreset {
     bytes: Vec<u8>,

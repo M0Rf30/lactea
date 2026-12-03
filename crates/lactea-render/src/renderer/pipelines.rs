@@ -454,6 +454,7 @@ impl Pipelines {
             burn: Default::default(),
             sprite_out_srgb: Default::default(),
             sprite_out: Default::default(),
+            passes: Default::default(),
         }
     }
 

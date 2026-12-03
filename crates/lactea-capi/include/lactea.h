@@ -372,7 +372,7 @@ LacteaPreparer *lactea_preparer_new(LacteaEngine *engine);
 // `preparer` from `lactea_preparer_new`, no call using it in flight, not used afterwards.
 void lactea_preparer_free(LacteaPreparer *preparer);
 
-// Parse a preset and translate its shaders (the CPU work of `lactea_load_preset`) without touching the engine, so
+// Parse a preset, translate its shaders and build their pipelines (the costly part of `lactea_load_preset`) without touching the engine, so
 // a worker thread can do it while the render thread keeps drawing. On success `*out` is a prepared preset for
 // `lactea_load_prepared`; on error `*out` is NULL and `LacteaStatus::Preset` is returned (`lactea_last_error` of
 // the calling thread has the reason; the engine's failure callback does not run). Expression compilation, init

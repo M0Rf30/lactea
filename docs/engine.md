@@ -45,7 +45,8 @@ engine.force_next_frame(Some(ForcedFrame { vars, prev_main }));          // teac
   The engine keeps what the provider returned (found textures, shape images, sprites; up to 128 MiB, least recently
   used evicted) and the translated shaders (16 MiB) across `load_preset` calls, so a reload, a playlist revisit or the
   two halves of a `.milk2` do not decode or translate again; the provider is asked once per name. `set_texture_provider`
-  drops the media. A provider whose files change while it is installed is not re-read.
+  drops the media. A provider whose files change while it is installed is not re-read. The render pipelines of the last
+  32 user shader passes are kept too, shared by every renderer of the engine.
 * `PresetReport`: `compat` (the mode the preset was loaded under), `warp`/`comp` `ShaderOutcome {NotUsed, User, Default,
   Fallback}`, `warnings`, `shader_fallbacks`, `unresolved_textures`, `resolved_textures`.
 * `EngineError {Parse, Compile{what,error}, Render, NoPreset, Unsupported, Milk2}`. On error the previous preset stays active.
@@ -55,8 +56,10 @@ engine.force_next_frame(Some(ForcedFrame { vars, prev_main }));          // teac
 ## Off-thread preparation, output options
 
 * `Engine::prepare_preset(bytes, name) -> PreparedPreset` (`Send`; also `Engine::preparer()` -> `Preparer`, cloneable and independent of the engine) does the
-  CPU work that does not depend on the running engine: parse (a malformed preset fails here) and HLSL to WGSL translation of the shaders, into a
-  private `ShaderCache`. `Engine::load_prepared(prepared, Transition)` merges those translations into the engine's cache and then runs `load_preset`
+  work that does not depend on the running engine: parse (a malformed preset fails here) and HLSL to WGSL translation of the shaders, into a
+  private `ShaderCache`. It also builds the shaders' render pipelines, the costliest part of a load on a slow device, into the pass cache shared with
+  the engine. `Preparer::prepare_transitions()` builds the pipelines of the soft cut the same way; otherwise the first soft cut builds them in its
+  first frame. `Engine::load_prepared(prepared, Transition)` merges those translations into the engine's cache and then runs `load_preset`
   itself, so behaviour and determinism are those of `load_preset` (frames are byte-identical). Expression compilation and init code stay at commit
   time: init code draws from the shared `rand()` stream, whose order must not depend on thread timing; textures come from the engine's provider.
   `lactea-app` prepares the sequentially next preset on a worker thread (shuffle: synchronous); the C API has `lactea_preparer_new`,

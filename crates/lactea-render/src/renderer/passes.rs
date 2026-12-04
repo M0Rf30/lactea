@@ -165,19 +165,10 @@ impl Renderer {
         leak_bg: Option<&wgpu::BindGroup>,
         label: &str,
     ) {
-        let wf_buf = buffer_init(&self.device, "wf", &batch.wf, wgpu::BufferUsages::VERTEX);
-        let mesh_buf = buffer_init(
-            &self.device,
-            "mesh",
-            &batch.mesh,
-            wgpu::BufferUsages::VERTEX,
-        );
-        let stroke_buf = buffer_init(
-            &self.device,
-            "stroke",
-            &batch.strokes,
-            wgpu::BufferUsages::VERTEX,
-        );
+        let max = self.max_buffer_bytes;
+        let wf_buf = Chunked::new(&self.device, "wf", &batch.wf, max);
+        let mesh_buf = Chunked::new(&self.device, "mesh", &batch.mesh, max);
+        let stroke_buf = Chunked::new(&self.device, "stroke", &batch.strokes, max);
         // `image=` textures: projectM's built-in noise textures by name, else the user texture (a 1x1 black
         // placeholder when the host had none, like projectM's `TextureManager` placeholder) with the sampler its
         // prefix asks for (no mip chain: filter only)
@@ -219,15 +210,20 @@ impl Renderer {
             ..Default::default()
         });
         for &(kind, blend, prim, start, count) in &batch.cmds[cmds] {
-            // (vertex data, one instance per element)
-            let (buf, instanced) = match kind {
+            // (vertex data, vertices per primitive, one instance per element)
+            let (buf, unit, instanced) = match kind {
                 Kind::Flat => {
                     pass.set_pipeline(&self.pipes.flat[&(blend, prim, self.rules.main_alpha)]);
-                    (&wf_buf, false)
+                    let unit = match prim {
+                        Prim::Tri => 3,
+                        Prim::Line => 2,
+                        Prim::Point => 1,
+                    };
+                    (&wf_buf, unit, false)
                 }
                 Kind::Stroke => {
                     pass.set_pipeline(&self.pipes.stroke[&(blend, self.rules.main_alpha)]);
-                    (&stroke_buf, true)
+                    (&stroke_buf, 1, true)
                 }
                 // every caller binds the groups its batch kinds need; a draw without one is skipped
                 Kind::Tex => {
@@ -236,7 +232,7 @@ impl Renderer {
                     };
                     pass.set_pipeline(&self.pipes.tex[&(blend, self.rules.main_alpha)]);
                     pass.set_bind_group(0, bg, &[]);
-                    (&mesh_buf, false)
+                    (&mesh_buf, 3, false)
                 }
                 Kind::TexLeak => {
                     let Some(bg) = leak_bg else {
@@ -244,20 +240,22 @@ impl Renderer {
                     };
                     pass.set_pipeline(&self.pipes.tex[&(blend, self.rules.main_alpha)]);
                     pass.set_bind_group(0, bg, &[]);
-                    (&mesh_buf, false)
+                    (&mesh_buf, 3, false)
                 }
                 Kind::TexImage(i) => {
                     pass.set_pipeline(&self.pipes.tex[&(blend, self.rules.main_alpha)]);
                     pass.set_bind_group(0, &image_bgs[i as usize], &[]);
-                    (&mesh_buf, false)
+                    (&mesh_buf, 3, false)
                 }
             };
-            pass.set_vertex_buffer(0, buf.slice(..));
-            if instanced {
-                // four quads (one per pixel parity class) per segment, see `shaders::STROKE_SRC`
-                pass.draw(0..24, start..start + count);
-            } else {
-                pass.draw(start..start + count, 0..1);
+            for (k, first, n) in chunk_pieces(start, count, unit, buf.stride) {
+                pass.set_vertex_buffer(0, buf.bufs[k].slice(..));
+                if instanced {
+                    // four quads (one per pixel parity class) per segment, see `shaders::STROKE_SRC`
+                    pass.draw(0..24, first..first + n);
+                } else {
+                    pass.draw(first..first + n, 0..1);
+                }
             }
         }
     }

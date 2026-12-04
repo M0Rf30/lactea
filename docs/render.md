@@ -123,6 +123,9 @@ and `GL_POINTS` (dots), width 1. On the oracle's GPU (Mesa iris) `GL_LINE_SMOOTH
   different from the same colour drawn as a lone point (1 in ~10^4 near-opaque pixels of interpolated-alpha waves).
   Each stroke quad is drawn four times, each copy lighting one pixel parity class `(i & 1, j & 1)`, so no primitive
   covers two pixels of a 2x2 quad, like the points of the reference.
+* Per-frame vertex data larger than the device's `max_buffer_size` is uploaded as several buffers (`Chunked`,
+  `chunk_pieces`: chunks overlap by 6 elements so no primitive straddles two, primitive order is kept): a single
+  buffer beyond the limit is invalid and `create_buffer_init` panics on it.
 * Rules (window space, row 0 = top, 1/256 px snapped):
   * points: pixel `(floor x, floor y)`; custom-wave dots are **all 2n-1 vertices of `SmoothWave`**, always 1 px
     (`gl_PointSize` is ignored, thick dots do not grow);

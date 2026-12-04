@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The GPU stroke rasteriser (`Kind::Stroke`, `shaders::STROKE_SRC`) against the CPU reference
-//! (`stroke::raster_segments`, every lit pixel a 1-px point).
+//! (`stroke::raster_segments`, every lit pixel a 1-px point), and the chunked upload of oversized batches.
 
 use super::*;
 use crate::rng::Rng;
@@ -146,6 +146,77 @@ fn gpu_strokes_match_the_cpu_reference() {
             assert_eq!(differ, 0, "{rule:?} {w}x{h}: {differ} pixels differ");
         }
     }
+}
+
+/// Every primitive of a draw is drawn once, in order, from the chunk it starts in, and lies wholly inside it.
+#[test]
+fn chunk_pieces_cover_each_primitive_once() {
+    for stride in [6u64, 7, 10, 64] {
+        for unit in [1u32, 2, 3] {
+            for (start, count) in [(0u32, 0u32), (0, 1), (5, 13), (11, 60), (3, 200), (1, 5)] {
+                let mut next = u64::from(start);
+                for (k, first, n) in chunk_pieces(start, count, unit, stride) {
+                    let g = k as u64 * stride + u64::from(first);
+                    assert_eq!(g, next, "order / gaps");
+                    assert!(n > 0 && n % unit == 0);
+                    assert!(u64::from(first) < stride, "starts in its chunk");
+                    assert!(
+                        u64::from(first + n) <= stride + CHUNK_OVERLAP,
+                        "ends in its chunk"
+                    );
+                    next = g + u64::from(n);
+                }
+                let whole = u64::from(count / unit * unit);
+                assert_eq!(next, u64::from(start) + whole);
+            }
+        }
+    }
+}
+
+/// Regression for the panic on a frame whose flat vertex data exceeded `max_buffer_size` (7680x1440, 1.8 M
+/// motion-vector pixels: "Buffer with 'wf' label is invalid"): oversized batches are split over several buffers and
+/// draw the same image.
+#[test]
+fn batches_beyond_the_buffer_limit_are_split() {
+    let (device, queue) = lactea_testutil::gpu_or_skip!();
+    let (w, h) = (160u32, 90u32);
+    let mut r = renderer(&device, &queue, w, h);
+    let mut rng = Rng::new(7);
+    let segs = segments(&mut rng, w, h);
+    let mut b = Batch::default();
+    // points, lines, triangles and stroke instances, each run longer than a chunk
+    b.flat_extend(Prim::Point, Blend::SrcAlpha, |out| {
+        stroke::raster_segments(&segs[..400], w, h, LineRule::Strip, out);
+    });
+    b.segments(
+        StrokeRaster::Emulated,
+        LineRule::Diamond,
+        Blend::SrcAlpha,
+        w as f32,
+        h as f32,
+        &segs,
+    );
+    b.segments(
+        StrokeRaster::Native,
+        LineRule::Strip,
+        Blend::Add,
+        w as f32,
+        h as f32,
+        &segs[..300],
+    );
+    b.segments(
+        StrokeRaster::Quads,
+        LineRule::Strip,
+        Blend::SrcAlpha,
+        w as f32,
+        h as f32,
+        &segs[..301],
+    );
+    let whole = draw(&r, &b);
+    // 7 * 24 bytes: chunks of 12 vertices (6 + overlap) / 6 stroke instances, so every run straddles chunks
+    r.max_buffer_bytes = 7 * 24;
+    let split = draw(&r, &b);
+    assert!(whole == split, "split batch draws a different image");
 }
 
 /// The pixels of `segs` from the GPU rasteriser and from the CPU reference (points through the flat shader), both

@@ -172,6 +172,12 @@ impl Renderer {
             &batch.mesh,
             wgpu::BufferUsages::VERTEX,
         );
+        let stroke_buf = buffer_init(
+            &self.device,
+            "stroke",
+            &batch.strokes,
+            wgpu::BufferUsages::VERTEX,
+        );
         // `image=` textures: projectM's built-in noise textures by name, else the user texture (a 1x1 black
         // placeholder when the host had none, like projectM's `TextureManager` placeholder) with the sampler its
         // prefix asks for (no mip chain: filter only)
@@ -213,10 +219,15 @@ impl Renderer {
             ..Default::default()
         });
         for &(kind, blend, prim, start, count) in &batch.cmds[cmds] {
-            match kind {
+            // (vertex data, one instance per element)
+            let (buf, instanced) = match kind {
                 Kind::Flat => {
                     pass.set_pipeline(&self.pipes.flat[&(blend, prim, self.rules.main_alpha)]);
-                    pass.set_vertex_buffer(0, wf_buf.slice(..));
+                    (&wf_buf, false)
+                }
+                Kind::Stroke => {
+                    pass.set_pipeline(&self.pipes.stroke[&(blend, self.rules.main_alpha)]);
+                    (&stroke_buf, true)
                 }
                 // every caller binds the groups its batch kinds need; a draw without one is skipped
                 Kind::Tex => {
@@ -225,7 +236,7 @@ impl Renderer {
                     };
                     pass.set_pipeline(&self.pipes.tex[&(blend, self.rules.main_alpha)]);
                     pass.set_bind_group(0, bg, &[]);
-                    pass.set_vertex_buffer(0, mesh_buf.slice(..));
+                    (&mesh_buf, false)
                 }
                 Kind::TexLeak => {
                     let Some(bg) = leak_bg else {
@@ -233,15 +244,21 @@ impl Renderer {
                     };
                     pass.set_pipeline(&self.pipes.tex[&(blend, self.rules.main_alpha)]);
                     pass.set_bind_group(0, bg, &[]);
-                    pass.set_vertex_buffer(0, mesh_buf.slice(..));
+                    (&mesh_buf, false)
                 }
                 Kind::TexImage(i) => {
                     pass.set_pipeline(&self.pipes.tex[&(blend, self.rules.main_alpha)]);
                     pass.set_bind_group(0, &image_bgs[i as usize], &[]);
-                    pass.set_vertex_buffer(0, mesh_buf.slice(..));
+                    (&mesh_buf, false)
                 }
+            };
+            pass.set_vertex_buffer(0, buf.slice(..));
+            if instanced {
+                // four quads (one per pixel parity class) per segment, see `shaders::STROKE_SRC`
+                pass.draw(0..24, start..start + count);
+            } else {
+                pass.draw(start..start + count, 0..1);
             }
-            pass.draw(start..start + count, 0..1);
         }
     }
 

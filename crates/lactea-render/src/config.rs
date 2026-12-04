@@ -509,8 +509,9 @@ pub enum StrokeRaster {
     /// `wgpu` `LineList` / `PointList` primitives (1 px): fastest, but the rule is the driver's and can differ
     /// from projectM's GL rules for many stroke pixels.
     Native,
-    /// Exact CPU emulation of projectM's GL rules (strip / diamond exit / point floor), every lit pixel
-    /// drawn as a 1-px point at its centre: identical on every GPU.
+    /// Exact emulation of projectM's GL rules (strip / diamond exit / point floor) in integer arithmetic:
+    /// lines are decided per pixel in a fragment shader (one quad per segment), points on the CPU as 1-px
+    /// points at their pixel centre.
     #[default]
     Emulated,
     /// Thin quads (one pixel wide band covering the major axis extent): the D3D9 look MilkDrop 2 had.

@@ -15,7 +15,7 @@ use crate::rng::Rng;
 use crate::shader_ext::ShaderExt;
 use crate::shaders;
 use crate::sprite::{SpriteDraw, SpriteImage, SpritePipes};
-use crate::stroke::{self, LineRule};
+use crate::stroke::{self, LineRule, StrokeSeg};
 use crate::uniforms::{self, MilkUniformInputs, RotParams};
 use crate::warp_mesh::{self, MeshGeometry, VertexVars, WarpAnim};
 use crate::wavegen;
@@ -414,6 +414,8 @@ enum Kind {
     TexLeak,
     /// A textured draw that samples a shape's `image=` user texture (index into `Batch::images`).
     TexImage(u32),
+    /// GPU-rasterised 1-px line segments: `start` / `count` index `Batch::strokes` (one instance each).
+    Stroke,
 }
 
 /// Primitive topology of a flat-colour draw.
@@ -430,6 +432,8 @@ enum Prim {
 #[derive(Default)]
 struct Batch {
     wf: Vec<WfVertex>,
+    /// Instances of [`Kind::Stroke`] commands.
+    strokes: Vec<StrokeSeg>,
     mesh: Vec<MeshVertex>,
     cmds: Vec<(Kind, Blend, Prim, u32, u32)>,
     /// Textures of [`Kind::TexImage`] commands (one entry per command).
@@ -544,9 +548,25 @@ impl Batch {
     ) {
         match mode {
             StrokeRaster::Native => self.flat_prim(Prim::Line, blend, segs),
-            StrokeRaster::Emulated => self.flat_extend(Prim::Point, blend, |out| {
-                stroke::raster_segments(segs, w as u32, h as u32, rule, out);
-            }),
+            StrokeRaster::Emulated => {
+                let start = self.strokes.len() as u32;
+                stroke::segment_instances(segs, w as u32, h as u32, rule, &mut self.strokes);
+                let count = self.strokes.len() as u32 - start;
+                if count == 0 {
+                    return;
+                }
+                if self.cmds.len() > self.barrier
+                    && let Some(last) = self.cmds.last_mut()
+                    && last.0 == Kind::Stroke
+                    && last.1 == blend
+                    && last.3 + last.4 == start
+                {
+                    last.4 += count;
+                    return;
+                }
+                self.cmds
+                    .push((Kind::Stroke, blend, Prim::Tri, start, count));
+            }
             StrokeRaster::Quads => self.flat_extend(Prim::Tri, blend, |out| {
                 for s in segs.as_chunks::<2>().0 {
                     geom::push_line(out, s[0].pos, s[1].pos, w, h, s[0].color);
@@ -599,6 +619,8 @@ struct Pipelines {
     /// keyed by (blend, alpha): `alpha` = projectM RGBA semantics (alpha written, `tex.a` modulates)
     tex: HashMap<(Blend, bool), wgpu::RenderPipeline>,
     flat: HashMap<(Blend, Prim, bool), wgpu::RenderPipeline>,
+    /// GPU stroke rasteriser (`StrokeRaster::Emulated` lines), keyed by (blend, alpha) like `tex`
+    stroke: HashMap<(Blend, bool), wgpu::RenderPipeline>,
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
@@ -2138,6 +2160,9 @@ fn smooth_with_colors_into(
     }
     sc.push(cols[n - 1]);
 }
+
+#[cfg(test)]
+mod stroke_tests;
 
 #[cfg(test)]
 mod uv_output_tests {

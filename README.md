@@ -14,6 +14,7 @@
   <a href="https://github.com/M0Rf30/lactea/releases"><img src="https://img.shields.io/github/v/release/M0Rf30/lactea" alt="release"></a>
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange.svg" alt="MSRV 1.88">
   <a href="#contributing-security-license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="MIT OR Apache-2.0"></a>
+  <a href="https://ko-fi.com/W7W61U8IUL"><img src="https://img.shields.io/badge/Ko--fi-Support%20Me-ff5e5b?logo=ko-fi&logoColor=white" alt="Ko-fi"></a>
 </p>
 
 <p align="center">
@@ -81,5 +82,6 @@ Index of all pages: [`docs/README.md`](docs/README.md).
 
 - Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md); working on the code base: [`AGENTS.md`](AGENTS.md).
 - Changes per release: [`CHANGELOG.md`](CHANGELOG.md).
+- Support the project on [Ko-fi](https://ko-fi.com/W7W61U8IUL).
 - License: dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. MilkDrop 2
   (BSD-3-Clause, Nullsoft) parts and other attributions: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

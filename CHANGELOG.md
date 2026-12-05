@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-05
+
+### Fixed
+
+- **hlsl:** Reject include.fx sampler redeclarations under MilkDrop 2/3 ([#50](https://github.com/M0Rf30/lactea/pull/50))
+
+
 ### Fixed
 
 - **hlsl:** under MilkDrop 2 / 3 a shader that redeclares an `include.fx` sampler (`sampler sampler_noise_lq;`, `sampler sampler_fc_main;`) fails to compile and falls back to the default shader, like D3DX; projectM still accepts it. New `CompatRules::reject_include_sampler_redeclaration` / `lactea_hlsl::Options::reject_include_sampler_redeclaration`.

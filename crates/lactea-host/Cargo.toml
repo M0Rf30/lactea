@@ -1,12 +1,14 @@
 [package]
 name = "lactea-host"
-description = "Host-side helpers shared by the lactea binaries and the C API: directory texture provider, image decoding, headless GPU setup, WAV reading."
+description = "Host-side helpers for embedding lactea: directory texture provider, image decoding, headless GPU setup, non-blocking frame read-back, rendering on the host's own Vulkan device, WAV reading."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-# The engine crates never touch the filesystem; this one does, for the hosts that need it.
-publish = false
+repository.workspace = true
+homepage.workspace = true
+keywords = ["milkdrop", "projectm", "wgpu", "vulkan", "visualizer"]
+categories = ["graphics", "multimedia", "rendering"]
 
 [dependencies]
 lactea = { workspace = true }
@@ -14,3 +16,8 @@ lactea-jpeg = { workspace = true }
 image = { workspace = true, features = ["tga", "bmp"] }
 wgpu = { workspace = true }
 pollster = { workspace = true }
+
+# Vulkan interop (`vulkan`): raw handles of the host's instance/device go through
+# `wgpu::hal::vulkan`, whose API is ash types. Same ash version as wgpu-hal.
+[target.'cfg(any(windows, all(unix, not(target_vendor = "apple"))))'.dependencies]
+ash = { version = "0.38", default-features = false }

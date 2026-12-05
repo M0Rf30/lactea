@@ -442,7 +442,8 @@ LacteaStatus lactea_resize(LacteaEngine *engine, uint32_t width, uint32_t height
 LacteaStatus lactea_render(LacteaEngine *engine, double time, uint32_t frame);
 
 // Render one frame and copy it to `out` as tightly packed RGBA8 (`width * height * 4` bytes,
-// row 0 = top). `out_len` must be at least that (`lactea_width` / `lactea_height`).
+// row 0 = top). `out_len` must be at least that (`lactea_width` / `lactea_height`). Waits for the
+// GPU; `lactea_render_async` + `lactea_read_frame` do not.
 //
 // # Safety
 // `engine` valid; `out` points to `out_len` writable bytes.
@@ -451,6 +452,24 @@ LacteaStatus lactea_render_to_buffer(LacteaEngine *engine,
                                      uint32_t frame,
                                      uint8_t *out,
                                      size_t out_len);
+
+// Render one frame and queue its read-back without waiting for the GPU; `lactea_read_frame`
+// collects it once the GPU has finished, usually a frame or two later. When the GPU is that far
+// behind that every read-back buffer is still busy, the frame is rendered but not read back.
+// `time` and `frame` as in `lactea_render`.
+//
+// # Safety
+// `engine` valid.
+LacteaStatus lactea_render_async(LacteaEngine *engine, double time, uint32_t frame);
+
+// Copy the newest frame `lactea_render_async` queued and the GPU has finished to `out`, as in
+// `lactea_render_to_buffer`, without waiting. `*written` is set to whether a new frame was
+// written: older finished frames are dropped, and a frame is handed out once. A frame of a
+// previous size (before `lactea_resize`) is never returned.
+//
+// # Safety
+// `engine` valid; `out` points to `out_len` writable bytes; `written` valid.
+LacteaStatus lactea_read_frame(LacteaEngine *engine, uint8_t *out, size_t out_len, bool *written);
 
 // Current render width in pixels (0 for a NULL engine).
 //

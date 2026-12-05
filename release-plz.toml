@@ -1,4 +1,4 @@
-# release-plz: version bumps, changelog and crates.io publish for the eight publishable crates.
+# release-plz: version bumps, changelog and crates.io publish for the nine publishable crates.
 # All crates share one version (workspace lockstep). release-plz pushes the tag `vX.Y.Z`;
 # .github/workflows/release.yml then builds the binaries and creates the GitHub release.
 
@@ -66,6 +66,10 @@ version_group = "lactea"
 
 [[package]]
 name = "lactea-render"
+version_group = "lactea"
+
+[[package]]
+name = "lactea-host"
 version_group = "lactea"
 
 [[package]]

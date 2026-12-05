@@ -1277,7 +1277,6 @@ dependencies = [
 name = "lactea-capi"
 version = "0.3.1"
 dependencies = [
- "ash",
  "cbindgen",
  "lactea",
  "lactea-host",
@@ -1350,6 +1349,7 @@ dependencies = [
 name = "lactea-host"
 version = "0.3.1"
 dependencies = [
+ "ash",
  "image",
  "lactea",
  "lactea-jpeg",

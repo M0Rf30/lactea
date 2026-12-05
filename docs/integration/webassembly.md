@@ -20,7 +20,7 @@ cargo workspace; CI runs `cargo check --locked` on it and `.github/workflows/pag
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.128   # must match examples/web/Cargo.lock
+cargo install wasm-bindgen-cli --version 0.2.130   # must match examples/web/Cargo.lock
 examples/web/build.sh serve                        # http://localhost:8000/ (secure context for WebGPU)
 PRESETS=~/my-presets examples/web/build.sh         # also deploy a preset pack (dist/presets)
 ```

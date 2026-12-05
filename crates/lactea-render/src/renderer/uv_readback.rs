@@ -22,7 +22,9 @@ pub(super) struct UvReadback {
     pub(super) out: wgpu::Buffer,
     pub(super) bytes_per_row: u32,
     /// The submitted readback of the previous frame's `warp_gpu` and the texel offset it was evaluated with.
-    pub(super) pending: Option<(wgpu::SubmissionIndex, [f32; 2])>,
+    /// The submission index is `None` where the backend cannot name one (WebGPU) or the submit failed; the
+    /// wait then covers every submission.
+    pub(super) pending: Option<(Option<wgpu::SubmissionIndex>, [f32; 2])>,
 }
 
 impl UvReadback {
@@ -60,6 +62,7 @@ impl UvReadback {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bytes_per_row = padded_bytes_per_row(w * 16);
@@ -160,7 +163,7 @@ impl UvReadback {
         });
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: None,
             })
             .map_err(|e| RenderError::Readback(format!("{e:?}")))?;

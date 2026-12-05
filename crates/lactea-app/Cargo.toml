@@ -39,7 +39,7 @@ winit = "0.30"
 cpal = "0.18"
 rtrb = "0.4"
 # M0Rf30's Symphonia fork, pinned to the same revision as rmpd.
-symphonia = { git = "https://github.com/M0Rf30/Symphonia", rev = "1c2f6673688c197bffeaad47a8c4b77b8764309f", default-features = false, features = ["opt-simd", "all-meta", "mp3", "flac", "vorbis", "ogg", "wav", "pcm", "isomp4", "aac", "alac"] }
+symphonia = { git = "https://github.com/M0Rf30/Symphonia", rev = "a18ef585e830b9ce4ee9c6a78c513fe82dbc8d3f", default-features = false, features = ["opt-simd", "all-meta", "mp3", "flac", "vorbis", "ogg", "wav", "pcm", "isomp4", "aac", "alac"] }
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 fastrand = "2"

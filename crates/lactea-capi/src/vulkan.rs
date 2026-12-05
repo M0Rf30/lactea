@@ -353,6 +353,9 @@ mod imp {
                 flags,
                 wgpu::MemoryBudgetThresholds::default(),
                 false,
+                // The engine renders off-screen and never creates a swapchain.
+                wgpu::VulkanSwapchainKind::Native,
+                None,
                 // The host owns the VkInstance.
                 Some(Box::new(|| {})),
             )
@@ -493,6 +496,7 @@ mod imp {
             usage: wgpu::TextureUses::COLOR_TARGET,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
+            texture_binding_view_dimension: None,
         };
         let Some(hal_device) = (unsafe { e.device.as_hal::<Vulkan>() }) else {
             return fail(
@@ -524,8 +528,11 @@ mod imp {
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::TextureUses::UNINITIALIZED,
+                // The host's image holds defined contents: no lazy clear (wgpu 30 behaviour).
+                true,
             )
         };
         let view = texture.create_view(&Default::default());

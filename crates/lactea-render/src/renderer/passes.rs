@@ -980,7 +980,7 @@ impl Renderer {
         let mut cache = self.blit_bg.borrow_mut();
         let bg = cache.get_or_insert_with(|| {
             let (w, h) = (self.cfg.width as f32, self.cfg.height as f32);
-            let srgb = if self.cfg.output_format.is_srgb() {
+            let srgb = if self.cfg.output_format.has_srgb_suffix() {
                 1.0
             } else {
                 0.0

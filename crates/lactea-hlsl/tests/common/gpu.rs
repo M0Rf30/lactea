@@ -80,6 +80,7 @@ fn fft_tex(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
             format: wgpu::TextureFormat::R32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         bytemuck::cast_slice(&fft_texels()),
@@ -109,6 +110,7 @@ fn tex2d(
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         data,
@@ -132,6 +134,7 @@ fn tex3d(device: &wgpu::Device, queue: &wgpu::Queue, n: u32, data: &[u8]) -> wgp
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         data,
@@ -464,6 +467,7 @@ struct VOut {{ @builtin(position) position: vec4<f32>, @location(0) diffuse: vec
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,

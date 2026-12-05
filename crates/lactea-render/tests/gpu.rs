@@ -49,6 +49,7 @@ fn target(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let v = t.create_view(&wgpu::TextureViewDescriptor::default());
     (t, v)

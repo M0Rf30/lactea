@@ -118,7 +118,7 @@ impl Gfx {
         }
         log::info!(
             "surface: {format:?}{} {}x{} present={:?}",
-            if format.is_srgb() {
+            if format.has_srgb_suffix() {
                 " (sRGB, visualizer must compensate)"
             } else {
                 ""

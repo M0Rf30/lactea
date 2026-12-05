@@ -40,8 +40,8 @@ lactea = { path = "crates/lactea", version = "0.2.3" }
 lactea-host = { path = "crates/lactea-host", version = "0.2.3" }
 lactea-testutil = { path = "crates/lactea-testutil" }
 
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
-naga = "30"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+naga = "31"
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -95,6 +95,7 @@ fn corpus_presets_render_without_validation_errors() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
     // 0.5 s of a two-tone stereo signal per preset

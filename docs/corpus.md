@@ -99,7 +99,7 @@ Exit code 2 is expected for the 22 presets projectM also rejects with eel syntax
 ## Shader translation fallbacks
 
 `fdrender.json` `shader_fallbacks` lists presets whose shader fell back to the default one. No corpus preset does:
-`m0rf30/M0Rf30 - Nebula Forge.milk` uses `sampler_pw_noise_lq` without declaring it, which projectM accepts, and
+`m0rf30/M0Rf30 - Nebula Forge.milk` (before projectm-presets `bd781e0`) uses `sampler_pw_noise_lq` without declaring it, which projectM accepts, and
 `lactea-hlsl` declares such names implicitly (`wrap.rs::implicit_declarations`). No wgpu/naga validation error occurs on any
 translated shader of the corpus (716 comp and 695 warp shader presets).
 

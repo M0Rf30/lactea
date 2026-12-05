@@ -1,8 +1,8 @@
-[preset00]
 MILKDROP_PRESET_VERSION=201
-PSVERSION=2
-PSVERSION_WARP=2
-PSVERSION_COMP=2
+PSVERSION=4
+PSVERSION_WARP=4
+PSVERSION_COMP=4
+[preset00]
 fRating=4.000000
 fGammaAdj=1.000000
 fDecay=0.990000
@@ -87,11 +87,11 @@ wavecode_0_b=1.000000
 wavecode_0_a=1.000000
 wave_0_per_frame1=t1 = q3;
 wave_0_per_point1=an = sample*6.2831853;
-wave_0_per_point2=rd = 0.23 + 0.12*value1 + 0.04*sin(an*3 + q3*3);
+wave_0_per_point2=vv = value1/(0.12 + abs(value1)); rd = 0.23 + 0.14*vv + 0.04*sin(an*3 + q3*3);
 wave_0_per_point3=x = 0.5 + rd*cos(an + q3*0.7)*0.5625;
 wave_0_per_point4=y = 0.5 + rd*sin(an + q3*0.7);
 wave_0_per_point5=r = 0.8 + 0.2*sin(an+q7*6); g = 0.85; b = 1;
-wave_0_per_point6=a = 0.22 + 0.3*q1;
+wave_0_per_point6=a = 0.9;
 wavecode_1_enabled=1
 wavecode_1_samples=64
 wavecode_1_sep=0
@@ -107,13 +107,32 @@ wavecode_1_b=1.000000
 wavecode_1_a=1.000000
 wave_1_per_frame1=t1 = q3;
 wave_1_per_point1=d = (sample-0.5)*0.9;
-wave_1_per_point2=h = 0.04 + value1*0.55;
+wave_1_per_point2=h = 0.04 + value1*0.85;
 wave_1_per_point3=ca = cos(-q3*0.5); sa = sin(-q3*0.5);
 wave_1_per_point4=x = 0.5 + (d*ca - h*sa)*0.5625;
 wave_1_per_point5=y = 0.5 + (d*sa + h*ca);
 wave_1_per_point6=r = 0.7; g = 0.9; b = 1;
-wave_1_per_point7=a = 0.15;
-wavecode_2_enabled=0
+wave_1_per_point7=a = 0.7;
+wavecode_2_enabled=1
+wavecode_2_samples=256
+wavecode_2_sep=0
+wavecode_2_bSpectrum=0
+wavecode_2_bUseDots=0
+wavecode_2_bDrawThick=1
+wavecode_2_bAdditive=1
+wavecode_2_scaling=1.000000
+wavecode_2_smoothing=0.500000
+wavecode_2_r=1.000000
+wavecode_2_g=1.000000
+wavecode_2_b=1.000000
+wavecode_2_a=1.000000
+wave_2_per_point1=d = (sample-0.5)*0.8;
+wave_2_per_point2=vv = value2/(0.12 + abs(value2)); h = vv*0.20*sin(3.14159*sample);
+wave_2_per_point3=ra = q3*0.45 + 0.5;
+wave_2_per_point4=x = 0.5 + (d*cos(ra) - h*sin(ra))*0.5625;
+wave_2_per_point5=y = 0.5 + d*sin(ra) + h*cos(ra);
+wave_2_per_point6=r = 0.85; g = 0.95; b = 1;
+wave_2_per_point7=a = 0.9;
 wavecode_3_enabled=0
 shapecode_0_enabled=1
 shapecode_0_sides=40
@@ -174,31 +193,32 @@ shape_1_per_frame2=border_a = 0.8*q11;
 shape_1_per_frame3=x = 0.5; y = 0.5;
 shapecode_2_enabled=0
 shapecode_3_enabled=0
-per_frame_init_1=rotacc=0; rotsm=0; pulse=0; pprev=0; ringr=0.9; q3=0; q7=0; sm4=0; sm5=0; sm6=0;
-per_frame_1=kick = max(0, bass - bass_att*1.08);
-per_frame_2=pulse = max(pulse*0.86, min(1, kick*2.2));
+per_frame_init_1=rotacc=0; rotsm=0; pulse=0; pprev=0; ringr=0.9; q3=0; q7=0; sm4=0; sm5=0; sm6=0; bm=1; bd=0.3; tl=0;
+per_frame_1=dt = min(max(time-tl,0.004),0.1); tl = time; f60 = 60*dt; bm = bm + (bass-bm)*(1-exp(-dt/0.8)); bd = bd + (abs(bass-bm)-bd)*(1-exp(-dt/2.5));
+per_frame_2=kick = min(max(((bass-bm)/max(bd,0.1) - 0.8)/1.5, 0), 1); pulse = max(pulse*pow(0.86,f60), kick);
 per_frame_3=rise = max(0, pulse - pprev);
 per_frame_4=pprev = pulse;
 per_frame_5=rotacc = rotacc + rise*0.34;
-per_frame_6=rotsm = rotsm + (rotacc - rotsm)*0.16;
+per_frame_6=rotsm = rotsm + (rotacc - rotsm)*(1-pow(0.84,f60));
 per_frame_7=edge = above(rise, 0.2);
-per_frame_8=ringr = if(edge, 0.03, ringr + 0.011);
-per_frame_9=q3 = q3 + 0.016*(1 + 0.8*bass_att*0.5);
-per_frame_10=sm4 = sm4*0.95 + bass_att*0.05;
-per_frame_11=sm5 = sm5*0.95 + mid_att*0.05;
-per_frame_12=sm6 = sm6*0.95 + treb_att*0.05;
-per_frame_13=q7 = q7 + 0.0012 + 0.0015*sm6;
+per_frame_8=ringr = if(edge, 0.03, ringr + 0.011*f60);
+per_frame_9=q3 = q3 + 0.016*f60*(1 + 0.8*bass_att*0.5);
+per_frame_10=sm4 = sm4 + (bass_att - sm4)*(1-pow(0.95,f60));
+per_frame_11=sm5 = sm5 + (mid_att - sm5)*(1-pow(0.95,f60));
+per_frame_12=sm6 = sm6 + (treb_att - sm6)*(1-pow(0.95,f60));
+per_frame_13=q7 = q7 + (0.0012 + 0.0015*sm6)*f60;
 per_frame_14=q1 = pulse;
 per_frame_15=q2 = rotsm + time*0.045;
 per_frame_16=q4 = sm4;
 per_frame_17=q5 = sm5;
 per_frame_18=q6 = sm6;
-per_frame_19=q8 = 0.972;
+per_frame_19=q8 = pow(0.972,f60);
 per_frame_20=q10 = ringr;
 per_frame_21=q11 = max(0, 1 - ringr*1.4);
-per_frame_22=zoom = 1.002 + 0.02*pulse;
-per_frame_23=rot = 0.004*sin(time*0.31) + 0.01*rise;
-per_pixel_1=zoom = zoom + 0.03*rad*q1;
+per_frame_22=zoom = 1 + (0.002 + 0.02*pulse)*f60;
+per_frame_23=rot = 0.004*sin(time*0.31)*f60 + 0.01*rise;
+per_frame_24=q12 = f60;
+per_pixel_1=zoom = zoom + 0.03*rad*q1*q12;
 warp_1=`shader_body {
 warp_2=`  float ar = texsize.x/texsize.y;
 warp_3=`  float2 p = (uv - 0.5)*float2(ar,1);
@@ -233,11 +253,11 @@ comp_12=`  float2 us = 0.5 + (f*0.68 + c0)/float2(ar,1);
 comp_13=`  float d = 0.012;
 comp_14=`  float2 ex = float2(d,0);
 comp_15=`  float2 ey = float2(0,d*ar);
-comp_16=`  float hC = lum(GetBlur1(us))*0.6 + lum(GetBlur2(us))*0.6;
-comp_17=`  float hx1 = lum(GetBlur1(us+ex))*0.6 + lum(GetBlur2(us+ex))*0.6;
-comp_18=`  float hx2 = lum(GetBlur1(us-ex))*0.6 + lum(GetBlur2(us-ex))*0.6;
-comp_19=`  float hy1 = lum(GetBlur1(us+ey))*0.6 + lum(GetBlur2(us+ey))*0.6;
-comp_20=`  float hy2 = lum(GetBlur1(us-ey))*0.6 + lum(GetBlur2(us-ey))*0.6;
+comp_16=`  float hC = lum(GetBlur1(us))*0.6 + lum(GetBlur2(us))*0.6 + lum(tex2D(sampler_main, us))*0.7;
+comp_17=`  float hx1 = lum(GetBlur1(us+ex))*0.6 + lum(GetBlur2(us+ex))*0.6 + lum(tex2D(sampler_main, us+ex))*0.7;
+comp_18=`  float hx2 = lum(GetBlur1(us-ex))*0.6 + lum(GetBlur2(us-ex))*0.6 + lum(tex2D(sampler_main, us-ex))*0.7;
+comp_19=`  float hy1 = lum(GetBlur1(us+ey))*0.6 + lum(GetBlur2(us+ey))*0.6 + lum(tex2D(sampler_main, us+ey))*0.7;
+comp_20=`  float hy2 = lum(GetBlur1(us-ey))*0.6 + lum(GetBlur2(us-ey))*0.6 + lum(tex2D(sampler_main, us-ey))*0.7;
 comp_21=`  float2 g = float2(hx2-hx1, hy2-hy1)*3.2;
 comp_22=`  float2 fq = f*0.72;
 comp_23=`  float w1 = fq.x*9.0 + q3*1.2 + 2.0*sin(fq.y*7.0 - q3);

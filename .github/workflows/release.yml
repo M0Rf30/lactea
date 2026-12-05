@@ -7,7 +7,7 @@ name: release
 # SHA256SUMS to a GitHub release. The tag must equal the workspace version (`Cargo.toml`).
 # `workflow_dispatch` runs the builds only (artifacts, no release) as a dry run; archives are then
 # named `lactea-dev-<sha>-...`. Locally: `actionlint`, and `scripts/release_package.sh` runs the
-# Linux packaging step on an existing `cargo build --release` (see README "Releases").
+# Linux packaging step on an existing `cargo build --release` (see docs/development/releases.md).
 
 on:
   push:

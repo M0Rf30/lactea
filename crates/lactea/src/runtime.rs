@@ -70,7 +70,7 @@ pub fn compile_opt(
 /// [`compile_opt`] for one named code part of a preset load, under the compat rules' code-failure policy.
 ///
 /// A part that does not compile rejects the preset ([`EngineError::Compile`]), except with
-/// `CompatRules::md3_drop_failed_code` (MilkDrop 3): the whole part is dropped, the reason is pushed to `warnings`
+/// `CompatRules::drop_failed_code` (MilkDrop 3): the whole part is dropped, the reason is pushed to `warnings`
 /// and the load goes on without that code (`Ok(None)`, exactly like a part the preset does not have).
 pub fn compile_part(
     ctx: &mut Context,
@@ -81,7 +81,7 @@ pub fn compile_part(
 ) -> Result<Option<Program>, EngineError> {
     match compile_opt(ctx, src, rules.md2_code_join) {
         Ok(p) => Ok(p),
-        Err(e) if rules.md3_drop_failed_code => {
+        Err(e) if rules.drop_failed_code => {
             warnings.push(format!("{what} dropped: {e}"));
             Ok(None)
         }
@@ -679,13 +679,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_part_is_dropped_under_milkdrop3_and_rejects_the_preset_otherwise() {
+    fn a_failing_part_is_dropped_in_every_mode_unless_the_rule_is_off() {
         let bad = "q1 = (;\u{1}";
-        for compat in [Compat::ProjectM, Compat::MilkDrop2] {
-            let (r, warnings) = part(compat, bad);
-            assert!(matches!(r, Err(EngineError::Compile { .. })), "{compat:?}");
-            assert!(warnings.is_empty());
-        }
+        let mut strict = Compat::ProjectM.rules();
+        strict.drop_failed_code = false;
+        let mut warnings = Vec::new();
+        let mut ctx = Context::new(gm(Compat::ProjectM));
+        let r = compile_part(&mut ctx, bad, &strict, "per-frame code", &mut warnings);
+        assert!(matches!(r, Err(EngineError::Compile { .. })));
+        assert!(warnings.is_empty());
+        let (r, warnings) = part(Compat::ProjectM, bad);
+        assert!(r.unwrap().is_none() && warnings.len() == 1);
         let (r, warnings) = part(Compat::MilkDrop3, bad);
         assert!(r.unwrap().is_none());
         assert_eq!(warnings.len(), 1);

@@ -4,7 +4,7 @@
 use crate::context::Context;
 use crate::memory::{BLOCK_MASK, BLOCKS};
 use crate::ns;
-use crate::tree::{AssignOp, BinOp, Loc, Node, UnOp};
+use crate::tree::{AssignOp, BinOp, Loc, Node, Step, UnOp};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// `COMPARE_CLOSEFACTOR`
@@ -325,6 +325,29 @@ impl Context {
                 let (x, y) = self.pair(&args[0], &args[1], *defer);
                 bin(*op, x, y)
             }
+            Node::Chain { first, rest } => {
+                let mut acc = self.val(first);
+                for (step, r) in rest {
+                    acc = match *step {
+                        Step::Bin(op) => bin(op, acc, self.val(r)),
+                        Step::And(ns) => {
+                            if cond_true(ns, acc) {
+                                b2f(cond_true(ns, self.val(r)))
+                            } else {
+                                0.0
+                            }
+                        }
+                        Step::Or(ns) => {
+                            if or_lhs_false(ns, acc) {
+                                b2f(cond_true(ns, self.val(r)))
+                            } else {
+                                1.0
+                            }
+                        }
+                    };
+                }
+                acc
+            }
             Node::And(args, ns) => {
                 if cond_true(*ns, self.val(&args[0])) {
                     b2f(cond_true(*ns, self.val(&args[1])))
@@ -367,6 +390,10 @@ impl Context {
 
     /// Evaluate `n`; `out` is the cell the caller offered for plain results.  Returns where the
     /// result actually lives (a variable / memory cell for references, `out` otherwise).
+    ///
+    /// Only dispatches (the cheap arms stay inline): the heavier arms live in `place_*` helpers,
+    /// so the frame of a nesting level is the frame of the one arm running.  Optimised builds
+    /// inline them back.
     pub(crate) fn place(&mut self, n: &Node, out: Loc) -> Loc {
         match n {
             Node::Var(l) => *l,
@@ -382,107 +409,136 @@ impl Context {
                 self.discard(&args[0], *s);
                 self.place(&args[1], out)
             }
-            Node::Exec3 { s, args } => {
-                // The C code passes the same out-pointer to arg0 and arg1.
-                let mut vp = Loc::Scratch(*s);
-                vp = self.place(&args[0], vp);
-                vp = self.place(&args[1], vp);
-                let _ = vp;
-                self.place(&args[2], out)
-            }
-            Node::List { s, init, last } => {
-                for it in init {
-                    self.discard(it, *s);
-                }
-                self.place(last, Loc::Scratch(*s))
-            }
-            Node::Loop { s, args, ns } => {
-                let mut vp = Loc::Scratch(*s);
-                vp = self.place(&args[0], vp);
-                let c = self.read(vp);
-                let mut n = if *ns {
-                    i64::from(ns::fistp32(c))
-                } else {
-                    cvt_i64(c)
-                };
-                if n > MAX_LOOP {
-                    n = MAX_LOOP;
-                }
-                let mut i = 0;
-                while i < n {
-                    vp = self.place(&args[1], Loc::Scratch(*s));
-                    i += 1;
-                }
-                vp
-            }
-            Node::While { s, arg, ns } => {
-                let mut vp = Loc::Scratch(*s);
-                let mut left = MAX_LOOP;
-                loop {
-                    vp = self.place(arg, vp);
-                    let v = self.read(vp);
-                    if cond_true(*ns, v) {
-                        left -= 1;
-                        if left != 0 {
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                vp
-            }
+            Node::Exec3 { s, args } => self.place_exec3(*s, args, out),
+            Node::List { s, init, last } => self.place_list(*s, init, last),
+            Node::Loop { s, args, ns } => self.place_loop(*s, args, *ns),
+            Node::While { s, arg, ns } => self.place_while(*s, arg, *ns),
             Node::Set { args, filter, .. } => {
                 let lp = self.place(&args[0], out);
                 let v = self.val(&args[1]);
                 self.write(lp, if *filter { ns::assign_filter(v) } else { v });
                 lp
             }
-            Node::OpAssign { op, args, .. } => {
-                let lp = self.place(&args[0], out);
-                let r = self.val(&args[1]);
-                let cur = self.read(lp);
-                let v = assign_op(*op, cur, r);
-                self.write(lp, v);
-                lp
-            }
+            Node::OpAssign { op, args, .. } => self.place_op_assign(*op, args, out),
             Node::Mem {
                 global, ns, arg, ..
-            } => {
-                let x = self.val(arg);
-                if let Some(i) = resolve_mem(x, *global, *ns) {
-                    if *global { Loc::GMem(i) } else { Loc::Mem(i) }
-                } else {
-                    self.write(out, 0.0);
-                    out
-                }
-            }
+            } => self.place_mem(*global, *ns, arg, out),
             Node::FreeMbuf { arg } => self.place(arg, out),
-            Node::Memcpy { s, args, ns } => {
-                let dp = self.place(&args[0], Loc::Scratch(*s));
-                let sp = self.place(&args[1], Loc::Scratch(*s + 1));
-                let cp = self.place(&args[2], Loc::Scratch(*s + 2));
-                let dest = range_arg(self.read(dp), *ns);
-                let src = range_arg(self.read(sp), *ns);
-                let count = range_arg(self.read(cp), *ns);
-                self.mem.copy(dest, src, count);
-                dp
-            }
-            Node::Memset { s, args, ns } => {
-                let dp = self.place(&args[0], Loc::Scratch(*s));
-                let vp = self.place(&args[1], Loc::Scratch(*s + 1));
-                let cp = self.place(&args[2], Loc::Scratch(*s + 2));
-                let dest = range_arg(self.read(dp), *ns);
-                let count = range_arg(self.read(cp), *ns);
-                let v = self.read(vp);
-                self.mem.fill(dest, count, v);
-                dp
-            }
+            Node::Memcpy { s, args, ns } => self.place_memcpy(*s, args, *ns),
+            Node::Memset { s, args, ns } => self.place_memset(*s, args, *ns),
             // Plain value producers write into the caller-supplied cell.
-            Node::Const(_) | Node::Un(..) | Node::Bin { .. } | Node::And(..) | Node::Or(..) => {
+            Node::Const(_)
+            | Node::Un(..)
+            | Node::Bin { .. }
+            | Node::Chain { .. }
+            | Node::And(..)
+            | Node::Or(..) => {
                 let v = self.val(n);
                 self.write(out, v);
                 out
             }
         }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn place_exec3(&mut self, s: u32, args: &[Node; 3], out: Loc) -> Loc {
+        // The C code passes the same out-pointer to arg0 and arg1.
+        let mut vp = Loc::Scratch(s);
+        vp = self.place(&args[0], vp);
+        vp = self.place(&args[1], vp);
+        let _ = vp;
+        self.place(&args[2], out)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn place_list(&mut self, s: u32, init: &[Node], last: &Node) -> Loc {
+        for it in init {
+            self.discard(it, s);
+        }
+        self.place(last, Loc::Scratch(s))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn place_loop(&mut self, s: u32, args: &[Node; 2], ns: bool) -> Loc {
+        let mut vp = Loc::Scratch(s);
+        vp = self.place(&args[0], vp);
+        let c = self.read(vp);
+        let mut n = if ns {
+            i64::from(ns::fistp32(c))
+        } else {
+            cvt_i64(c)
+        };
+        if n > MAX_LOOP {
+            n = MAX_LOOP;
+        }
+        let mut i = 0;
+        while i < n {
+            vp = self.place(&args[1], Loc::Scratch(s));
+            i += 1;
+        }
+        vp
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn place_while(&mut self, s: u32, arg: &Node, ns: bool) -> Loc {
+        let mut vp = Loc::Scratch(s);
+        let mut left = MAX_LOOP;
+        loop {
+            vp = self.place(arg, vp);
+            let v = self.read(vp);
+            if cond_true(ns, v) {
+                left -= 1;
+                if left != 0 {
+                    continue;
+                }
+            }
+            break;
+        }
+        vp
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn place_op_assign(&mut self, op: AssignOp, args: &[Node; 2], out: Loc) -> Loc {
+        let lp = self.place(&args[0], out);
+        let r = self.val(&args[1]);
+        let cur = self.read(lp);
+        let v = assign_op(op, cur, r);
+        self.write(lp, v);
+        lp
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn place_mem(&mut self, global: bool, ns: bool, arg: &Node, out: Loc) -> Loc {
+        let x = self.val(arg);
+        if let Some(i) = resolve_mem(x, global, ns) {
+            if global { Loc::GMem(i) } else { Loc::Mem(i) }
+        } else {
+            self.write(out, 0.0);
+            out
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn place_memcpy(&mut self, s: u32, args: &[Node; 3], ns: bool) -> Loc {
+        let dp = self.place(&args[0], Loc::Scratch(s));
+        let sp = self.place(&args[1], Loc::Scratch(s + 1));
+        let cp = self.place(&args[2], Loc::Scratch(s + 2));
+        let dest = range_arg(self.read(dp), ns);
+        let src = range_arg(self.read(sp), ns);
+        let count = range_arg(self.read(cp), ns);
+        self.mem.copy(dest, src, count);
+        dp
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn place_memset(&mut self, s: u32, args: &[Node; 3], ns: bool) -> Loc {
+        let dp = self.place(&args[0], Loc::Scratch(s));
+        let vp = self.place(&args[1], Loc::Scratch(s + 1));
+        let cp = self.place(&args[2], Loc::Scratch(s + 2));
+        let dest = range_arg(self.read(dp), ns);
+        let count = range_arg(self.read(cp), ns);
+        let v = self.read(vp);
+        self.mem.fill(dest, count, v);
+        dp
     }
 }

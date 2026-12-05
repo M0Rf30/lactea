@@ -63,12 +63,15 @@ Result on `/usr/share/projectM/presets/**/*.milk`: 4189 files parse (3451 versio
 
 ## Not MD2 behaviour (ours)
 
-* `Preset::parse` (`Flavor::Md2`) returns `Err` only for empty input (`ParseError::Empty`) and a UTF-16 BOM (`Utf16`); MD2
-  would silently use all defaults, and it truncates at a NUL byte instead of failing.
+* `Preset::parse` (`Flavor::Md2`) returns `Err` only for empty input (`ParseError::Empty`), a UTF-16 BOM (`Utf16`) and input
+  over `scan::MD2_MAX_FILE_SIZE` (16 MiB, `TooLarge`; also applied to the `.wave` / `.shape` imports); MD2 has no size limit,
+  would silently use all defaults, and it truncates at a NUL byte instead of failing. A real file stays under 300 KiB and the
+  capped code blocks bound a legal one to about 2.8 MB, so the limit only stops hostile input. Name lookups go through a
+  first-occurrence index built by the scan (same result as MD2's search from the top, without a pass over all entries per key).
 * `Preset::parse_with(.., Flavor::ProjectM)` also refuses what projectM's `PresetFileParser::Read` refuses
   (`scan::PROJECTM_MAX_FILE_SIZE`): `ParseError::TooLarge` (more than 0x100000 bytes), `BinaryData` (any NUL byte) and
   `NoKeys` (no `key<space or =>value` line). Its code join (`prefixN`) stops at index 99999. Test: `projectm_flavour_rejects_unreadable_files`.
-* `extra` holds every *other* `key=value` line (sane line splitting, file order, duplicates
+* `extra` holds every *other* `key=value` line (sane line splitting: a line ends at `\r` or `\n` like the importer's, file order, duplicates
   kept, section headers dropped). Consumed keys, including duplicate copies of them and
   `PSVERSION*`, are not kept.
 * `to_milk` writes floats with Rust's shortest round-trip format (not MD2's `%.3f`), emits only

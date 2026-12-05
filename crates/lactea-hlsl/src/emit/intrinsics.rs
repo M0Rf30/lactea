@@ -89,12 +89,19 @@ impl Tr<'_> {
                 if !v.ty.is_numeric_like() {
                     return terr(format!("`{name}` on {}", v.ty.name()));
                 }
-                let s = self.conv(&v, &ty)?;
+                let mut s = self.conv(&v, &ty)?;
+                if matches!(
+                    name,
+                    "acos" | "asin" | "exp" | "exp2" | "log" | "log2" | "log10" | "rsqrt" | "sqrt"
+                ) {
+                    s = self.runtime_args(&[s], &ty).remove(0);
+                }
                 let out = match name {
                     "frac" => format!("fract({s})"),
                     // asin/acos beyond [-1,1]: projectM's GLSL generator (`GLSLGenerator.cpp`, `m_asinFunction` /
-                    // `m_acosFunction`) substitutes a polynomial that "qualitatively matches DX9"; inside it is the plain function.
-                    "asin" | "acos" if self.pm_flavor => {
+                    // `m_acosFunction`) substitutes a polynomial that "qualitatively matches DX9"; inside it is the plain
+                    // function. The D3D9 rules (MD2 / MD3) are what that polynomial approximates, so they use it too.
+                    "asin" | "acos" if self.pm_flavor || self.d3d9_float_rules => {
                         let t = self.bind(V::new(s, ty.clone())).s;
                         let one = format!("{}(1.0f)", wgsl_ty(&ty));
                         let k = "0.39269908169872415f";
@@ -142,9 +149,24 @@ impl Tr<'_> {
                 let vs = self.args_v(args)?;
                 let keep_int =
                     matches!(name, "min" | "max") && vs.iter().all(|v| v.ty.sc() == Some(Sc::I));
-                let (s, mut ty) = self.unify_all(&vs, !keep_int)?;
+                let (mut s, mut ty) = self.unify_all(&vs, !keep_int)?;
                 if keep_int {
                     ty = Ty::vec(Sc::I, ty.dim());
+                }
+                if matches!(name, "pow" | "fmod") {
+                    s = self.runtime_args(&s, &ty);
+                }
+                if name == "atan2" && self.d3d9_float_rules {
+                    // D3D9 `atan2(0, 0)` is 0 (WGSL leaves it undefined)
+                    let (y, x) = (
+                        self.bind(V::new(s[0].clone(), ty.clone())).s,
+                        self.bind(V::new(s[1].clone(), ty.clone())).s,
+                    );
+                    let z = format!("{}(0.0f)", wgsl_ty(&ty));
+                    return Ok(V::new(
+                        format!("select(atan2({y}, {x}), {z}, (({y} == {z}) & ({x} == {z})))"),
+                        ty,
+                    ));
                 }
                 let out = match name {
                     "fmod" if self.floor_mod && ty.sc() == Some(Sc::F) => {
@@ -163,9 +185,15 @@ impl Tr<'_> {
                 self.need(name, args, 3)?;
                 let vs = self.args_v(args)?;
                 let keep_int = name == "clamp" && vs.iter().all(|v| v.ty.sc() == Some(Sc::I));
-                let (s, mut ty) = self.unify_all(&vs, !keep_int)?;
+                let (mut s, mut ty) = self.unify_all(&vs, !keep_int)?;
                 if keep_int {
                     ty = Ty::vec(Sc::I, ty.dim());
+                }
+                if name == "clamp" {
+                    s = self.runtime_args(&s, &ty);
+                }
+                if name == "smoothstep" && self.d3d9_float_rules {
+                    return self.smoothstep_d3d9(&s, ty);
                 }
                 if self.d3d9_float_rules && matches!(name, "lerp" | "mad") {
                     // D3D9 `lrp` is `x + a * (y - x)` and `mad` `a * b + c`, both with the D3D9 product
@@ -193,6 +221,7 @@ impl Tr<'_> {
                 let v = self.expr(&args[0])?;
                 let ty = Ty::vec(Sc::F, v.ty.dim());
                 let s = self.conv(&v, &ty)?;
+                let s = self.runtime_args(&[s], &ty).remove(0);
                 Ok(V::new(
                     if ty.dim() == 1 {
                         format!("abs({s})")
@@ -207,6 +236,16 @@ impl Tr<'_> {
                 let v = self.expr(&args[0])?;
                 let ty = Ty::vec(Sc::F, v.ty.dim());
                 let s = self.conv(&v, &ty)?;
+                let s = self.runtime_args(&[s], &ty).remove(0);
+                if ty.dim() > 1 && self.d3d9_float_rules {
+                    // D3D9 `normalize(0)` is the zero vector, not NaN
+                    let t = self.bind(V::new(s, ty.clone())).s;
+                    let z = format!("{}(0.0f)", wgsl_ty(&ty));
+                    return Ok(V::new(
+                        format!("select(normalize({t}), {z}, (dot({t}, {t}) == 0.0f))"),
+                        ty,
+                    ));
+                }
                 Ok(V::new(
                     if ty.dim() == 1 {
                         format!("sign({s})")
@@ -220,6 +259,11 @@ impl Tr<'_> {
                 self.need(name, args, 2)?;
                 let vs = self.args_v(args)?;
                 let (s, ty) = self.unify_all(&vs, true)?;
+                let s = if name == "distance" {
+                    self.runtime_args(&s, &ty)
+                } else {
+                    s
+                };
                 if name == "dot" && self.d3d9_float_rules {
                     let [a, b] = [0, 1].map(|i| V::new(s[i].clone(), ty.clone()));
                     if ty.dim() == 1 {
@@ -257,6 +301,34 @@ impl Tr<'_> {
                 let (s, ty) = self.unify_all(&vs[..2], true)?;
                 let eta = self.conv(&vs[2], &Ty::F)?;
                 Ok(V::new(format!("refract({}, {}, {eta})", s[0], s[1]), ty))
+            }
+            "rcp" => {
+                self.need(name, args, 1)?;
+                let v = self.expr(&args[0])?;
+                let ty = Ty::vec(Sc::F, v.ty.dim());
+                let s = self.conv(&v, &ty)?;
+                self.binary(BinOp::Div, V::new("1.0f", Ty::F), V::new(s, ty))
+            }
+            "ldexp" => {
+                self.need(name, args, 2)?;
+                let vs = self.args_v(args)?;
+                let (s, ty) = self.unify_all(&vs, true)?;
+                let s = self.runtime_args(&s, &ty);
+                let p = V::new(format!("exp2({})", s[1]), ty.clone());
+                self.binary(BinOp::Mul, V::new(s[0].clone(), ty), p)
+            }
+            "faceforward" => {
+                self.need(name, args, 3)?;
+                let vs = self.args_v(args)?;
+                let (s, ty) = self.unify_all(&vs, true)?;
+                // n * sign(-dot(i, ng)), with 0 counting as "not facing" like `dot(ng, i) < 0 ? n : -n`
+                let out = if ty.dim() == 1 {
+                    let (n, i, g) = (&s[0], &s[1], &s[2]);
+                    format!("select(-({n}), {n}, (({g} * {i}) < 0.0f))")
+                } else {
+                    format!("faceForward({}, {}, {})", s[0], s[1], s[2])
+                };
+                Ok(V::new(out, ty))
             }
             "any" | "all" => {
                 self.need(name, args, 1)?;
@@ -328,6 +400,42 @@ impl Tr<'_> {
                 "unknown function or intrinsic `{name}`"
             ))),
         }
+    }
+
+    /// WGSL const-evaluation rejects an intrinsic whose literal arguments fold to inf / NaN or leave its domain
+    /// (`log(0)`, `exp(100)`, `fmod(1, 0)`, `clamp(x, 1, 0)`), while HLSL yields the IEEE value. When every argument
+    /// is a constant expression each goes through a `var`, which is read at run time; with any non-constant argument
+    /// the text is returned unchanged.
+    fn runtime_args(&mut self, s: &[String], ty: &Ty) -> Vec<String> {
+        if !s.iter().all(|a| is_const_text(a)) {
+            return s.to_vec();
+        }
+        s.iter()
+            .map(|a| {
+                let v = self.fresh("rt");
+                self.line(format!("var {v}: {} = {a};", wgsl_ty(ty)));
+                v
+            })
+            .collect()
+    }
+
+    /// D3D9 `smoothstep(e0, e1, x)`: `t = saturate((x - e0) / (e1 - e0)); t * t * (3 - 2t)`, defined for `e0 > e1`
+    /// too (WGSL leaves that undefined).
+    fn smoothstep_d3d9(&mut self, s: &[String], ty: Ty) -> R<V> {
+        let v = |i: usize| V::new(s[i].clone(), ty.clone());
+        let (e0, e1, x) = (self.bind(v(0)), self.bind(v(1)), self.bind(v(2)));
+        let num = self.binary(BinOp::Sub, x, e0.clone())?;
+        let den = self.binary(BinOp::Sub, e1, e0)?;
+        let q = self.binary(BinOp::Div, num, den)?;
+        let w = wgsl_ty(&ty);
+        let t = self.bind(V::new(
+            format!("clamp({}, {w}(0.0f), {w}(1.0f))", q.s),
+            ty.clone(),
+        ));
+        Ok(V::new(
+            format!("({0} * {0} * (3.0f - 2.0f * {0}))", t.s),
+            ty,
+        ))
     }
 
     fn mul(&mut self, a: V, b: V) -> R<V> {
@@ -437,4 +545,29 @@ fn exponent_is_one(e: &Expr) -> bool {
         Expr::Bool(b) => *b,
         _ => false,
     }
+}
+
+/// Whether an emitted operand is built from numeric literals and `vecN<f32>` constructors only.
+fn is_const_text(s: &str) -> bool {
+    let mut any = false;
+    let mut tok = String::new();
+    for c in s.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+            tok.push(c);
+            continue;
+        }
+        if !tok.is_empty() {
+            let first = tok.as_bytes()[0];
+            if first.is_ascii_digit() || first == b'.' {
+                any = true;
+            } else if !matches!(tok.as_str(), "vec2" | "vec3" | "vec4" | "f32") {
+                return false;
+            }
+            tok.clear();
+        }
+        if !matches!(c, ' ' | '(' | ')' | ',' | '<' | '>' | '-' | '+' | '*' | '/') {
+            return false;
+        }
+    }
+    any
 }

@@ -112,4 +112,6 @@ pub(crate) struct Outbox {
     pub delivering: bool,
     /// `lactea_destroy` was called from a callback; the delivery loop frees the engine when it ends.
     pub destroy_pending: bool,
+    /// A connected playlist's retry loop stopped at its per-call attempt limit: the next delivery continues it.
+    pub retry_playlist: bool,
 }

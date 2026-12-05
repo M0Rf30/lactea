@@ -219,3 +219,35 @@ pub struct Program {
     pub globals: Vec<VarDecl>,
     pub funcs: Vec<Func>,
 }
+
+impl Expr {
+    /// Whether the tree is taller than `cap`. Iterative: the tree may be as deep as the parser let it grow.
+    pub fn taller_than(&self, cap: usize) -> bool {
+        let mut stack: Vec<(&Expr, usize)> = vec![(self, 1)];
+        while let Some((e, h)) = stack.pop() {
+            if h > cap {
+                return true;
+            }
+            match e {
+                Expr::Float(_) | Expr::Int(_) | Expr::Bool(_) | Expr::Ident(_) => {}
+                Expr::Unary(_, a)
+                | Expr::Cast(_, a)
+                | Expr::Member(a, _)
+                | Expr::IncDec { e: a, .. } => stack.push((a, h + 1)),
+                Expr::Binary(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
+                    stack.push((a, h + 1));
+                    stack.push((b, h + 1));
+                }
+                Expr::Cond(a, b, c) => {
+                    stack.push((a, h + 1));
+                    stack.push((b, h + 1));
+                    stack.push((c, h + 1));
+                }
+                Expr::Comma(v) | Expr::Call(_, v) | Expr::Ctor(_, v) | Expr::InitList(v) => {
+                    stack.extend(v.iter().map(|x| (x, h + 1)));
+                }
+            }
+        }
+        false
+    }
+}

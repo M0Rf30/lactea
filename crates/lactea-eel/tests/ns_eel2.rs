@@ -488,13 +488,12 @@ fn rewriter_operator_levels() {
     }
 }
 
-/// Adversarial nesting is an error (rewriter recursion / tree depth), never a stack overflow.  The
-/// compiler recurses up to its depth limit (1000); an unoptimised build needs more than the 2 MiB
-/// of a default test thread for that, so this runs on a 32 MiB one.
+/// Adversarial nesting is an error (rewriter recursion / tree depth), never a stack overflow, on
+/// the 256 KiB stack the default limit is sized for (an unoptimised build included).
 #[test]
 fn deep_nesting_is_rejected_not_overflowed() {
     std::thread::Builder::new()
-        .stack_size(32 << 20)
+        .stack_size(256 << 10)
         .spawn(|| {
             let n = 5_000;
             for src in [
@@ -502,11 +501,81 @@ fn deep_nesting_is_rejected_not_overflowed() {
                 format!("a={}1;", "!".repeat(n)),
                 format!("{}1;", "a=".repeat(n)),
                 format!("a={}1{};", "sin(".repeat(n), ")".repeat(n)),
-                format!("a=b{};", "+b".repeat(n)),
+                format!("a=1{};", "+(1".repeat(n)),
                 format!("a={}1{};", "(".repeat(n), ")".repeat(n)),
             ] {
                 assert!(ctx().compile(&src).is_err(), "{}", &src[..20]);
             }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Programs nested right up to the default limit compile, run and drop on a 256 KiB thread, and
+/// the limit leaves room for real presets.
+#[test]
+fn programs_at_the_nesting_limit_fit_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let kinds = [
+                ("(", ")"),
+                ("-", ""),
+                ("!", ""),
+                ("sin(", ")"),
+                ("if(1,", ",2)"),
+                ("a=", ""),
+                ("a[", "]"),
+                ("loop(1,", ")"),
+                ("while(", ")"),
+                ("exec3(1,2,", ")"),
+                ("(a=1;", ")"),
+                ("1?", ":2"),
+                ("2^", ""),
+                ("1+(", ")"),
+            ];
+            for (pre, suf) in kinds {
+                let mut n = 200;
+                let (mut c, p) = loop {
+                    let mut c = ctx();
+                    let src = format!("r={}x{};", pre.repeat(n), suf.repeat(n));
+                    if let Ok(p) = c.compile(&src) {
+                        break (c, p);
+                    }
+                    n -= 1;
+                };
+                // A repetition can add several levels.
+                assert!(n >= 10, "{pre}: default limit too low ({n} repetitions)");
+                c.run(&p);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A flat `+ - * /` chain is not nesting under ns-eel2 either (the rewriter leaves those
+/// operators alone) and evaluates left to right, bit for bit.
+#[test]
+fn long_left_chains_compile_and_evaluate_left_to_right() {
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let n = 5000;
+            let mut sum = 1.0f64;
+            for _ in 0..n {
+                sum += 0.1;
+            }
+            let src = format!("x=0.1; a=1{};", "+x".repeat(n));
+            assert_eq!(var(&src, "a").to_bits(), sum.to_bits());
+            let mut mixed = 1.0f64;
+            for _ in 0..n / 2 {
+                mixed += 0.1 * 3.0;
+                mixed -= 0.1 / 7.0;
+            }
+            let src = format!("x=0.1; a=1{};", "+x*3-x/7".repeat(n / 2));
+            assert_eq!(var(&src, "a").to_bits(), mixed.to_bits());
         })
         .unwrap()
         .join()

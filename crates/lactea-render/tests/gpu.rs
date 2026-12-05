@@ -962,3 +962,25 @@ fn gl_varying_fold_reaches_fragment_stage() {
         }
     }
 }
+
+/// Projector mode passes a preset's `gamma` through unclamped: an absurd value saturates the 8-bit target after a
+/// bounded number of passes instead of recording billions of quads.
+#[test]
+fn absurd_gamma_is_bounded_and_saturates() {
+    let (device, queue) = gpu_or_skip!();
+    let (_t, view) = target(&device, 32, 24, wgpu::TextureFormat::Rgba8Unorm);
+    for echo in [0.0, 0.5] {
+        let mut r = Renderer::new(&device, &queue, cfg(32, 24)).unwrap();
+        r.inject_main(&vec![64u8; 32 * 24 * 4]).unwrap();
+        let mut f = quiet_input();
+        f.post.gamma = 1.0e9;
+        f.post.echo_alpha = echo;
+        render(&mut r, &device, &queue, &f, &view);
+        let (_, _, d) = r.read_stage(Stage::Final).unwrap();
+        assert!(
+            d.chunks_exact(4).all(|p| p[..3] == [255, 255, 255]),
+            "echo {echo}: {:?}",
+            &d[..4]
+        );
+    }
+}

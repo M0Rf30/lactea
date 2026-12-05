@@ -10,13 +10,17 @@
 //! value-semantic is kept as a `Slow` node holding the exact tree, which is evaluated by the
 //! exact interpreter, so semantics are preserved for the whole language.
 
+// The lowering helpers take the `Box`es of the node they consume by value, on purpose: moving a
+// pointer keeps the recursive dispatcher's frame small, where unboxed arrays would be copied into it.
+#![allow(clippy::boxed_local)]
+
 use crate::context::Context;
 use crate::eval::{
     CLOSE, MAX_LOOP, assign_op, b2f, bin, cond_true, cvt_i64, div, if_cond, or_lhs_false,
     resolve_mem,
 };
 use crate::ns;
-use crate::tree::{AssignOp, BinOp, Loc, Node, UnOp};
+use crate::tree::{AssignOp, BinOp, Loc, Node, Step, UnOp};
 
 /// Operand: constants and local variables are inlined (no recursive call).
 #[derive(Debug)]
@@ -49,6 +53,8 @@ pub(crate) enum FNode {
     Below(Opd, Opd),
     Equal(Opd, Opd),
     /// `a op b` where `a` is a local variable and `b` may modify it: `a` is read after `b`.
+    /// `first op0 r0 op1 r1 ...`, folded left to right (a flattened left-associative spine).
+    Chain(Opd, Box<[(Step, Opd)]>),
     BinDeferVar(BinOp, u32, Opd),
     BinDeferReg(BinOp, u8, Opd),
     /// The trailing `bool` of the control nodes is the ns-eel2 flag (see the matching `Node`).
@@ -110,9 +116,12 @@ fn merge(a: Out, b: Out) -> Out {
 /// implementation keeps one out-pointer across iterations).
 fn out_kind(n: &Node) -> Out {
     match n {
-        Node::Const(_) | Node::Un(..) | Node::Bin { .. } | Node::And(..) | Node::Or(..) => {
-            Out::Writer
-        }
+        Node::Const(_)
+        | Node::Un(..)
+        | Node::Bin { .. }
+        | Node::Chain { .. }
+        | Node::And(..)
+        | Node::Or(..) => Out::Writer,
         Node::Var(_) | Node::List { .. } | Node::Loop { .. } | Node::While { .. } => Out::Keeper,
         Node::Memcpy { .. } | Node::Memset { .. } => Out::Keeper,
         Node::If { args, .. } => merge(out_kind(&args[1]), out_kind(&args[2])),
@@ -132,6 +141,7 @@ fn lowerable(n: &Node) -> bool {
     match n {
         Node::Const(_)
         | Node::Un(..)
+        | Node::Chain { .. }
         | Node::And(..)
         | Node::Or(..)
         | Node::If { .. }
@@ -162,6 +172,9 @@ fn opd(n: Node) -> Opd {
     to_opd(lower(n))
 }
 
+// `lower` recurses once per tree level (through `opd`), so it only dispatches: each arm's work
+// lives in a helper whose frame is live only while that arm runs.  This keeps the stack cost of
+// a nesting level small, which `Context::set_max_depth` budgets for.
 pub(crate) fn lower(n: Node) -> FNode {
     if !lowerable(&n) {
         return FNode::Slow(Box::new(n));
@@ -171,114 +184,162 @@ pub(crate) fn lower(n: Node) -> FNode {
         Node::Var(Loc::Var(i)) => FNode::Var(i),
         Node::Var(Loc::Reg(i)) => FNode::Reg(i),
         Node::Var(_) => unreachable!(),
-        Node::Un(op, a) => {
-            let a = opd(*a);
-            match op {
-                UnOp::Sin => FNode::Sin(a),
-                UnOp::Cos => FNode::Cos(a),
-                UnOp::Sqr => FNode::Sqr(a),
-                UnOp::Sqrt => FNode::Sqrt(a),
-                UnOp::Abs => FNode::Abs(a),
-                UnOp::Neg => FNode::Neg(a),
-                UnOp::Bnot => FNode::Bnot(a),
-                UnOp::Floor => FNode::Floor(a),
-                op => FNode::Un(op, a),
-            }
-        }
-        Node::Bin { op, args, defer } => {
-            let [a, b] = *args;
-            if defer {
-                let b = opd(b);
-                return match a {
-                    Node::Var(Loc::Var(i)) => FNode::BinDeferVar(op, i, b),
-                    Node::Var(Loc::Reg(i)) => FNode::BinDeferReg(op, i, b),
-                    _ => unreachable!("checked by lowerable"),
-                };
-            }
-            let (a, b) = (opd(a), opd(b));
-            match op {
-                BinOp::Add => FNode::Add(a, b),
-                BinOp::Sub => FNode::Sub(a, b),
-                BinOp::Mul => FNode::Mul(a, b),
-                BinOp::Div => FNode::Div(a, b),
-                BinOp::Above => FNode::Above(a, b),
-                BinOp::Below => FNode::Below(a, b),
-                BinOp::Equal => FNode::Equal(a, b),
-                op => FNode::Bin(op, a, b),
-            }
-        }
-        Node::And(args, ns) => {
-            let [a, b] = *args;
-            FNode::And(opd(a), opd(b), ns)
-        }
-        Node::Or(args, ns) => {
-            let [a, b] = *args;
-            FNode::Or(opd(a), opd(b), ns)
-        }
-        Node::If { args, ns, .. } => {
-            let [c, t, f] = *args;
-            FNode::If(opd(c), opd(t), opd(f), ns)
-        }
-        Node::Exec2 { args, .. } => {
-            let [a, b] = *args;
-            FNode::Exec2(opd(a), opd(b))
-        }
-        Node::List { init, last, .. } => {
-            let v: Vec<FNode> = init.into_iter().map(lower).collect();
-            let last = lower(*last);
-            FNode::List(v.into_boxed_slice(), to_opd(last))
-        }
-        Node::Loop { args, ns, .. } => {
-            let [c, b] = *args;
-            FNode::Loop(opd(c), opd(b), ns)
-        }
-        Node::While { arg, ns, .. } => FNode::While(opd(*arg), ns),
-        Node::Set { args, filter, .. } => {
-            let [l, r] = *args;
-            let rhs = opd(r);
-            match l {
-                Node::Var(Loc::Var(i)) if filter => FNode::SetVarF(i, rhs),
-                Node::Var(Loc::Var(i)) => FNode::SetVar(i, rhs),
-                Node::Var(Loc::Reg(i)) => FNode::SetReg(i, rhs, filter),
-                Node::Mem {
-                    global, ns, arg, ..
-                } => FNode::SetMem {
-                    global,
-                    ns,
-                    filter,
-                    idx: opd(*arg),
-                    rhs,
-                },
-                _ => unreachable!("checked by lowerable"),
-            }
-        }
-        Node::OpAssign { op, args, .. } => {
-            let [l, r] = *args;
-            let rhs = opd(r);
-            match l {
-                Node::Var(Loc::Var(i)) => FNode::OpVar(op, i, rhs),
-                Node::Var(Loc::Reg(i)) => FNode::OpReg(op, i, rhs),
-                Node::Mem {
-                    global, ns, arg, ..
-                } => FNode::OpMem {
-                    op,
-                    global,
-                    ns,
-                    idx: opd(*arg),
-                    rhs,
-                },
-                _ => unreachable!("checked by lowerable"),
-            }
-        }
+        Node::Un(op, a) => lower_un(op, a),
+        Node::Bin { op, args, defer } => lower_bin(op, args, defer),
+        Node::Chain { first, rest } => lower_chain(first, rest),
+        Node::And(args, ns) => lower_logic(true, args, ns),
+        Node::Or(args, ns) => lower_logic(false, args, ns),
+        Node::If { args, ns, .. } => lower_if(args, ns),
+        Node::Exec2 { args, .. } => lower_exec2(args),
+        Node::List { init, last, .. } => lower_list(init, last),
+        Node::Loop { args, ns, .. } => lower_loop(args, ns),
+        Node::While { arg, ns, .. } => lower_while(arg, ns),
+        Node::Set { args, filter, .. } => lower_set(args, filter),
+        Node::OpAssign { op, args, .. } => lower_op_assign(op, args),
         Node::Mem {
             global, ns, arg, ..
-        } => FNode::MemGet {
+        } => lower_mem(global, ns, arg),
+        Node::FreeMbuf { arg } => lower(*arg),
+        Node::Exec3 { .. } | Node::Memcpy { .. } | Node::Memset { .. } => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn lower_chain(first: Box<Node>, rest: Vec<(Step, Node)>) -> FNode {
+    FNode::Chain(
+        opd(*first),
+        rest.into_iter().map(|(st, r)| (st, opd(r))).collect(),
+    )
+}
+
+#[inline(never)]
+fn lower_logic(and: bool, args: Box<[Node; 2]>, ns: bool) -> FNode {
+    let [a, b] = *args;
+    let (a, b) = (opd(a), opd(b));
+    if and {
+        FNode::And(a, b, ns)
+    } else {
+        FNode::Or(a, b, ns)
+    }
+}
+
+#[inline(never)]
+fn lower_if(args: Box<[Node; 3]>, ns: bool) -> FNode {
+    let [c, t, f] = *args;
+    FNode::If(opd(c), opd(t), opd(f), ns)
+}
+
+#[inline(never)]
+fn lower_exec2(args: Box<[Node; 2]>) -> FNode {
+    let [a, b] = *args;
+    FNode::Exec2(opd(a), opd(b))
+}
+
+#[inline(never)]
+fn lower_loop(args: Box<[Node; 2]>, ns: bool) -> FNode {
+    let [c, b] = *args;
+    FNode::Loop(opd(c), opd(b), ns)
+}
+
+#[inline(never)]
+fn lower_while(arg: Box<Node>, ns: bool) -> FNode {
+    FNode::While(opd(*arg), ns)
+}
+
+#[inline(never)]
+fn lower_mem(global: bool, ns: bool, arg: Box<Node>) -> FNode {
+    FNode::MemGet {
+        global,
+        ns,
+        idx: opd(*arg),
+    }
+}
+
+#[inline(never)]
+fn lower_un(op: UnOp, a: Box<Node>) -> FNode {
+    let a = opd(*a);
+    match op {
+        UnOp::Sin => FNode::Sin(a),
+        UnOp::Cos => FNode::Cos(a),
+        UnOp::Sqr => FNode::Sqr(a),
+        UnOp::Sqrt => FNode::Sqrt(a),
+        UnOp::Abs => FNode::Abs(a),
+        UnOp::Neg => FNode::Neg(a),
+        UnOp::Bnot => FNode::Bnot(a),
+        UnOp::Floor => FNode::Floor(a),
+        op => FNode::Un(op, a),
+    }
+}
+
+#[inline(never)]
+fn lower_bin(op: BinOp, args: Box<[Node; 2]>, defer: bool) -> FNode {
+    let [a, b] = *args;
+    if defer {
+        let b = opd(b);
+        return match a {
+            Node::Var(Loc::Var(i)) => FNode::BinDeferVar(op, i, b),
+            Node::Var(Loc::Reg(i)) => FNode::BinDeferReg(op, i, b),
+            _ => unreachable!("checked by lowerable"),
+        };
+    }
+    let (a, b) = (opd(a), opd(b));
+    match op {
+        BinOp::Add => FNode::Add(a, b),
+        BinOp::Sub => FNode::Sub(a, b),
+        BinOp::Mul => FNode::Mul(a, b),
+        BinOp::Div => FNode::Div(a, b),
+        BinOp::Above => FNode::Above(a, b),
+        BinOp::Below => FNode::Below(a, b),
+        BinOp::Equal => FNode::Equal(a, b),
+        op => FNode::Bin(op, a, b),
+    }
+}
+
+#[inline(never)]
+fn lower_list(init: Vec<Node>, last: Box<Node>) -> FNode {
+    let v: Vec<FNode> = init.into_iter().map(lower).collect();
+    let last = lower(*last);
+    FNode::List(v.into_boxed_slice(), to_opd(last))
+}
+
+#[inline(never)]
+fn lower_set(args: Box<[Node; 2]>, filter: bool) -> FNode {
+    let [l, r] = *args;
+    let rhs = opd(r);
+    match l {
+        Node::Var(Loc::Var(i)) if filter => FNode::SetVarF(i, rhs),
+        Node::Var(Loc::Var(i)) => FNode::SetVar(i, rhs),
+        Node::Var(Loc::Reg(i)) => FNode::SetReg(i, rhs, filter),
+        Node::Mem {
+            global, ns, arg, ..
+        } => FNode::SetMem {
+            global,
+            ns,
+            filter,
+            idx: opd(*arg),
+            rhs,
+        },
+        _ => unreachable!("checked by lowerable"),
+    }
+}
+
+#[inline(never)]
+fn lower_op_assign(op: AssignOp, args: Box<[Node; 2]>) -> FNode {
+    let [l, r] = *args;
+    let rhs = opd(r);
+    match l {
+        Node::Var(Loc::Var(i)) => FNode::OpVar(op, i, rhs),
+        Node::Var(Loc::Reg(i)) => FNode::OpReg(op, i, rhs),
+        Node::Mem {
+            global, ns, arg, ..
+        } => FNode::OpMem {
+            op,
             global,
             ns,
             idx: opd(*arg),
+            rhs,
         },
-        Node::FreeMbuf { arg } => lower(*arg),
-        Node::Exec3 { .. } | Node::Memcpy { .. } | Node::Memset { .. } => unreachable!(),
+        _ => unreachable!("checked by lowerable"),
     }
 }
 
@@ -291,7 +352,11 @@ pub(crate) fn lower(n: Node) -> FNode {
 // `Context::vars` never shrinks, so indexing `self.vars[i]` cannot go out of range for a
 // `Program` run by the context that compiled it (checked by the context id in `run`).
 impl Context {
-    #[inline(always)]
+    // Inlined into every operand site in optimised builds; kept out of line otherwise, where each
+    // inlined copy would get its own stack slots and multiply the frame of `fval_cold` (the
+    // stack cost per nesting level that `Context::set_max_depth` budgets for).
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn opd(&mut self, o: &Opd) -> f64 {
         match o {
             Opd::C(c) => *c,
@@ -350,8 +415,43 @@ impl Context {
         }
     }
 
+    // `fval_cold` and the `fval_*` groups below only split the arms by kind: the frame of a function
+    // is the sum of its arms' locals (unoptimised builds do not share slots), and every nesting
+    // level of a program passes through one of them, so small groups keep a level cheap.  In
+    // optimised builds the groups are free to inline back.
     #[inline(never)]
     fn fval_cold(&mut self, n: &FNode) -> f64 {
+        match n {
+            FNode::Reg(_)
+            | FNode::Sqr(_)
+            | FNode::Sqrt(_)
+            | FNode::Abs(_)
+            | FNode::Neg(_)
+            | FNode::Bnot(_)
+            | FNode::Floor(_)
+            | FNode::Un(..) => self.fval_unary(n),
+            FNode::Div(..)
+            | FNode::Above(..)
+            | FNode::Below(..)
+            | FNode::Equal(..)
+            | FNode::Bin(..)
+            | FNode::Chain(..)
+            | FNode::BinDeferVar(..)
+            | FNode::BinDeferReg(..) => self.fval_binary(n),
+            FNode::And(..)
+            | FNode::Or(..)
+            | FNode::If(..)
+            | FNode::Exec2(..)
+            | FNode::List(..)
+            | FNode::Loop(..)
+            | FNode::While(..) => self.fval_control(n),
+            FNode::Slow(n) => self.val(n),
+            _ => self.fval_store(n),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn fval_unary(&mut self, n: &FNode) -> f64 {
         match n {
             FNode::Reg(i) => self.global.reg(*i as usize),
             FNode::Sqr(a) => {
@@ -367,6 +467,13 @@ impl Context {
                 let x = self.opd(a);
                 self.un(*op, x)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn fval_binary(&mut self, n: &FNode) -> f64 {
+        match n {
             FNode::Div(a, b) => {
                 let x = self.opd(a);
                 let y = self.opd(b);
@@ -390,6 +497,32 @@ impl Context {
                 let y = self.opd(b);
                 bin(*op, x, y)
             }
+            FNode::Chain(first, rest) => {
+                let mut acc = self.opd(first);
+                for (step, r) in rest.iter() {
+                    acc = match *step {
+                        Step::Bin(op) => {
+                            let y = self.opd(r);
+                            bin(op, acc, y)
+                        }
+                        Step::And(ns) => {
+                            if cond_true(ns, acc) {
+                                b2f(cond_true(ns, self.opd(r)))
+                            } else {
+                                0.0
+                            }
+                        }
+                        Step::Or(ns) => {
+                            if or_lhs_false(ns, acc) {
+                                b2f(cond_true(ns, self.opd(r)))
+                            } else {
+                                1.0
+                            }
+                        }
+                    };
+                }
+                acc
+            }
             FNode::BinDeferVar(op, i, b) => {
                 let y = self.opd(b);
                 bin(*op, self.vars[*i as usize], y)
@@ -398,6 +531,13 @@ impl Context {
                 let y = self.opd(b);
                 bin(*op, self.global.reg(*i as usize), y)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn fval_control(&mut self, n: &FNode) -> f64 {
+        match n {
             FNode::And(a, b, ns) => {
                 if cond_true(*ns, self.opd(a)) {
                     b2f(cond_true(*ns, self.opd(b)))
@@ -460,6 +600,13 @@ impl Context {
                     return v;
                 }
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn fval_store(&mut self, n: &FNode) -> f64 {
+        match n {
             FNode::SetReg(i, rhs, filter) => {
                 let mut v = self.opd(rhs);
                 if *filter {
@@ -520,7 +667,6 @@ impl Context {
                 Some(k) => self.mem_read(*global, k),
                 None => 0.0,
             },
-            FNode::Slow(n) => self.val(n),
             _ => unreachable!(),
         }
     }

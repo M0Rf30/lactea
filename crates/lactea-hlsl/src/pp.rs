@@ -31,7 +31,7 @@ pub fn preprocess(src: &str) -> Result<Vec<Tok>, TranslateError> {
                  out: &mut Vec<Tok>|
      -> Result<(), TranslateError> {
         if !pending.is_empty() {
-            let e = expand(std::mem::take(pending), macros)?;
+            let e = expand(std::mem::take(pending), macros, 0)?;
             out.extend(e);
         }
         Ok(())
@@ -178,7 +178,21 @@ pub fn preprocess(src: &str) -> Result<Vec<Tok>, TranslateError> {
     Ok(out)
 }
 
-fn expand(input: Vec<Tok>, macros: &HashMap<String, Macro>) -> Result<Vec<Tok>, TranslateError> {
+/// Deepest macro-call nesting inside arguments (`F(F(F(..)))`) and deepest `#if` expression nesting; both recurse.
+const MAX_NEST: usize = 128;
+
+fn too_deep() -> TranslateError {
+    TranslateError::Preprocess("nesting too deep".into())
+}
+
+fn expand(
+    input: Vec<Tok>,
+    macros: &HashMap<String, Macro>,
+    level: usize,
+) -> Result<Vec<Tok>, TranslateError> {
+    if level > MAX_NEST {
+        return Err(too_deep());
+    }
     let mut todo: VecDeque<Tok> = input.into();
     let mut out = Vec::new();
     let mut budget = 2_000_000usize;
@@ -249,7 +263,7 @@ fn expand(input: Vec<Tok>, macros: &HashMap<String, Macro>) -> Result<Vec<Tok>, 
                 }
                 let mut eargs = Vec::new();
                 for a in args {
-                    eargs.push(expand(a, macros)?);
+                    eargs.push(expand(a, macros, level + 1)?);
                 }
                 let mut rep: Vec<Tok> = Vec::new();
                 for b in &m.body {
@@ -337,8 +351,12 @@ fn eval_cond(rest: &[Tok], macros: &HashMap<String, Macro>) -> Result<i64, Trans
             i += 1;
         }
     }
-    let e = expand(pre, macros)?;
-    let mut p = CondParser { t: &e, i: 0 };
+    let e = expand(pre, macros, 0)?;
+    let mut p = CondParser {
+        t: &e,
+        i: 0,
+        depth: 0,
+    };
     let v = p.ternary()?;
     if p.i != e.len() {
         return Err(TranslateError::Preprocess(
@@ -351,6 +369,7 @@ fn eval_cond(rest: &[Tok], macros: &HashMap<String, Macro>) -> Result<i64, Trans
 struct CondParser<'a> {
     t: &'a [Tok],
     i: usize,
+    depth: usize,
 }
 
 impl CondParser<'_> {
@@ -360,7 +379,22 @@ impl CondParser<'_> {
             _ => None,
         }
     }
+    fn nested(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<i64, TranslateError>,
+    ) -> Result<i64, TranslateError> {
+        if self.depth >= MAX_NEST {
+            return Err(too_deep());
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
     fn ternary(&mut self) -> Result<i64, TranslateError> {
+        self.nested(Self::ternary_inner)
+    }
+    fn ternary_inner(&mut self) -> Result<i64, TranslateError> {
         let c = self.bin(0)?;
         if self.peek() == Some("?") {
             self.i += 1;
@@ -428,6 +462,9 @@ impl CondParser<'_> {
         Ok(l)
     }
     fn unary(&mut self) -> Result<i64, TranslateError> {
+        self.nested(Self::unary_inner)
+    }
+    fn unary_inner(&mut self) -> Result<i64, TranslateError> {
         match self.t.get(self.i) {
             Some(Tok { t: T::Punct(p), .. }) => {
                 let p = *p;

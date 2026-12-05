@@ -167,13 +167,18 @@ fn garbage_and_empty_presets_are_errors() {
     )
     .unwrap();
     assert!(engine.load_preset(b"", "empty", Transition::Cut).is_err());
-    // code that cannot compile fails the load (projectM semantics), the previous preset stays
+    // code that cannot compile drops that part (projectM master, MilkDrop 2): the preset loads with a warning
     let bad = b"MILKDROP_PRESET_VERSION=100\nper_frame_1=zoom = = 3;\n";
-    assert!(matches!(
-        engine.load_preset(bad, "bad", Transition::Cut),
-        Err(lactea::EngineError::Compile { .. })
-    ));
-    assert!(engine.preset_name().is_none());
+    let report = engine.load_preset(bad, "bad", Transition::Cut).unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("per-frame code dropped")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(engine.preset_name(), Some("bad"));
 }
 
 #[test]

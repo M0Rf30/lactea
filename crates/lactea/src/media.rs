@@ -54,9 +54,13 @@ pub enum Media {
 /// Largest canvas side accepted by [`decode_gif`].
 const MAX_GIF_SIDE: u32 = 16384;
 
-/// Budget for the decoded frames of one GIF (every frame stores a full canvas). Frames past it are dropped, and a
-/// canvas that does not fit even once is an error.
+/// Budget for the decoded frames of one GIF (every frame stores a full canvas). Frames past it (or past
+/// [`MAX_GIF_FRAMES`]) are dropped, and a canvas that does not fit even once is an error.
 const MAX_GIF_BYTES: usize = 256 << 20;
+
+/// Most frames kept from one GIF: a tiny canvas passes the byte budget with millions of frames, each its own
+/// allocation and texture layer.
+const MAX_GIF_FRAMES: usize = 4096;
 
 /// Decode a GIF into full-canvas frames.
 ///
@@ -137,7 +141,7 @@ pub fn decode_gif(bytes: &[u8]) -> Result<AnimatedImage, String> {
                 canvas[d..d + 4].copy_from_slice(&buf[s..s + 4]);
             }
         }
-        if (frames.len() + 1) * canvas.len() > MAX_GIF_BYTES {
+        if frames.len() >= MAX_GIF_FRAMES || (frames.len() + 1) * canvas.len() > MAX_GIF_BYTES {
             break;
         }
         let delay = f64::from(frame.delay) / 100.0;
@@ -334,6 +338,15 @@ mod tests {
         // one canvas that cannot fit is an error
         let big = gif_sized(12000, 12000, &frames[..1]);
         assert!(decode_gif(&big).is_err());
+    }
+
+    #[test]
+    fn gif_frames_are_bounded_by_the_frame_count() {
+        let frames: Vec<TestFrame> = (0..MAX_GIF_FRAMES + 10)
+            .map(|_| (0, 0, 1, 1, vec![0], 1, 5, None))
+            .collect();
+        let img = decode_gif(&gif_sized(1, 1, &frames)).unwrap();
+        assert_eq!(img.frames.len(), MAX_GIF_FRAMES);
     }
 
     fn px(img: &AnimatedImage, frame: usize, x: u32, y: u32) -> [u8; 4] {

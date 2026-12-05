@@ -12,13 +12,13 @@ use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::audio::monitor::{AudioMonitor, AudioStatus, MonitorConfig};
+use crate::audio::monitor::{AudioMonitor, AudioStatus, MonitorConfig, StallFill};
 use crate::cli::{Args, CompatArg, VisualizerKind};
 use crate::feed::AudioFeed;
 use crate::gfx::{Acquired, Gfx};
 use crate::input::{Action, action_for_key, parse_script};
 use crate::presets::{self, Nav, PresetBrowser, PresetEntry};
-use crate::visualizer::{Change, ScopeVisualizer, Visualizer};
+use crate::visualizer::{Change, Prepared, ScopeVisualizer, Visualizer};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Redraw interval while nothing can be presented (occluded, minimised, timeouts).
@@ -30,12 +30,23 @@ struct Running {
     viz: Box<dyn Visualizer>,
 }
 
+/// The next preset being read and prepared on a worker thread ([`Visualizer::preparer`]).
+struct Prefetch {
+    idx: usize,
+    job: std::thread::JoinHandle<Result<Prepared, String>>,
+}
+
 pub struct App {
+    /// See [`Prefetch`].
+    prefetch: Option<Prefetch>,
     args: Args,
     instance: wgpu::Instance,
     run: Option<Running>,
     audio: AudioFeed,
     monitor: AudioMonitor,
+    stall_fill: StallFill,
+    /// When the last frame's audio was polled: the length of a frame, for the silence fed to a stalled capture.
+    last_audio_poll: Instant,
     static_status: Option<AudioStatus>,
     presets: PresetBrowser,
     /// `--preset` given: it is entry 0 and is shown first even with --shuffle.
@@ -267,6 +278,7 @@ impl App {
         }
         let static_status = audio.static_status();
         Self {
+            prefetch: None,
             explicit_first: args.preset.is_some(),
             fullscreen: args.fullscreen,
             args,
@@ -274,6 +286,8 @@ impl App {
             run: None,
             audio,
             monitor: AudioMonitor::new(MonitorConfig::default(), now),
+            stall_fill: StallFill::default(),
+            last_audio_poll: now,
             static_status,
             presets,
             texture_dirs,
@@ -361,6 +375,9 @@ impl App {
                         preset_duration: self.args.duration,
                         compat: self.args.compat,
                         mesh: self.args.mesh,
+                        flash_limit: self.args.flash_limit,
+                        render_scale: self.args.render_scale,
+                        keep_feedback_on_resize: self.args.keep_feedback_on_resize,
                         auto_hard_cut_mode: self.args.auto_hard_cut,
                         shader_overrides: parse_shader_overrides(&self.args)?,
                     },
@@ -474,9 +491,55 @@ impl App {
 
     /// Read + load one preset, containing GPU validation errors and panics.
     fn load_entry(run: &mut Running, entry: &PresetEntry, change: Change) -> Result<(), String> {
+        Self::load_entry_with(run, entry, change, None)
+    }
+
+    /// [`Self::load_entry`] with the preset already prepared by a worker thread (committed on this one).
+    fn load_entry_with(
+        run: &mut Running,
+        entry: &PresetEntry,
+        change: Change,
+        prepared: Option<Prepared>,
+    ) -> Result<(), String> {
+        if let Some(p) = prepared {
+            return Self::guarded(run, |viz| viz.load_prepared(p, change));
+        }
         let bytes =
             std::fs::read(&entry.path).map_err(|e| format!("{}: {e}", entry.path.display()))?;
         Self::guarded(run, |viz| viz.load_preset(&bytes, &entry.name, change))
+    }
+
+    /// Start preparing the preset a sequential switch will pick next on a worker thread.
+    fn start_prefetch(&mut self, run: &Running) {
+        self.prefetch = None;
+        let (Some(idx), Some(preparer)) = (self.presets.peek_sequential(), run.viz.preparer())
+        else {
+            return;
+        };
+        let entry = self.presets.entry(idx).clone();
+        let job = std::thread::spawn(move || {
+            let bytes =
+                std::fs::read(&entry.path).map_err(|e| format!("{}: {e}", entry.path.display()))?;
+            preparer.prepare(&bytes, &entry.name)
+        });
+        self.prefetch = Some(Prefetch { idx, job });
+    }
+
+    /// The prefetched preparation for entry `idx`, when there is one that succeeded; any failure (or a prefetch for
+    /// another entry) means a synchronous load.
+    fn take_prefetch(&mut self, idx: usize) -> Option<Prepared> {
+        let p = self.prefetch.take().filter(|p| p.idx == idx)?;
+        match p.job.join() {
+            Ok(Ok(prepared)) => Some(prepared),
+            Ok(Err(e)) => {
+                log::debug!(
+                    "preparing '{}' ahead failed, loading synchronously: {e}",
+                    self.presets.entry(idx).name
+                );
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     /// Nothing could be loaded: show the visualizer's idle preset rather than black.
@@ -537,7 +600,8 @@ impl App {
         loop {
             let entry = self.presets.entry(idx).clone();
             let t0 = Instant::now();
-            match Self::load_entry(run, &entry, change) {
+            let prepared = self.take_prefetch(idx);
+            match Self::load_entry_with(run, &entry, change, prepared) {
                 Ok(()) => {
                     self.follow_compat(run.viz.current_compat());
                     self.presets.commit(idx, nav, now);
@@ -584,6 +648,7 @@ impl App {
                 }
             }
         }
+        self.start_prefetch(run);
         self.update_title(run, true);
     }
 
@@ -840,6 +905,13 @@ impl App {
         self.pcm.clear();
         self.audio.poll(now, self.frame, &mut self.pcm);
         self.observe_audio(now);
+        if self.audio.is_capture() {
+            let no_data = matches!(self.monitor.status(), AudioStatus::NoData { .. });
+            let dt = now.saturating_duration_since(self.last_audio_poll);
+            self.stall_fill
+                .fill(no_data, dt, self.audio.sample_rate(), &mut self.pcm);
+        }
+        self.last_audio_poll = now;
         if !self.pcm.is_empty() {
             run.viz.push_pcm(&self.pcm, crate::audio::CHANNELS);
         }

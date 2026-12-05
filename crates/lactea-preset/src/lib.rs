@@ -67,7 +67,8 @@ pub enum ParseError {
     Empty,
     /// UTF-16 BOM: MD2 reads bytes and would see no keys at all.
     Utf16,
-    /// projectM flavour: input larger than `PresetFileParser::maxFileSize` (1 MiB).
+    /// Input over the size limit: `PresetFileParser::maxFileSize` (1 MiB) for the projectM flavour,
+    /// 16 MiB for the MD2 flavour and the `.wave` / `.shape` imports.
     TooLarge,
     /// projectM flavour: a NUL byte anywhere (`PresetFileParser::Read` treats it as binary).
     BinaryData,
@@ -100,7 +101,7 @@ impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ParseError::Empty => f.write_str("empty preset"),
-            ParseError::TooLarge => f.write_str("preset larger than 1 MiB"),
+            ParseError::TooLarge => f.write_str("preset larger than the size limit"),
             ParseError::BinaryData => f.write_str("preset contains a NUL byte"),
             ParseError::NoKeys => f.write_str("preset has no key/value lines"),
             ParseError::Utf16 => f.write_str("preset is UTF-16 (not supported by MilkDrop)"),
@@ -717,7 +718,12 @@ impl Preset {
             return Err(ParseError::Utf16);
         }
         let mut lk = match flavor {
-            Flavor::Md2 => Lookup::new(bytes),
+            Flavor::Md2 => {
+                if bytes.len() > scan::MD2_MAX_FILE_SIZE {
+                    return Err(ParseError::TooLarge);
+                }
+                Lookup::new(bytes)
+            }
             Flavor::ProjectM => {
                 if bytes.len() > scan::PROJECTM_MAX_FILE_SIZE {
                     return Err(ParseError::TooLarge);

@@ -125,6 +125,9 @@ host switches this on or off after each successful load, following the preset's 
 --size WxH [--pixels]  initial window size, logical (HiDPI) units unless --pixels
 --fullscreen
 --visualizer engine|scope   --seed N   --compat auto|projectm|milkdrop2|milkdrop3   --mesh WxH (both even)
+--flash-limit RATE     photosensitivity: largest change per second of any colour channel of any pixel (0.6 keeps flashes of 3 Hz or more within 10 %); off by default, no guarantee
+--render-scale F       render the feedback chain at F x the window size (0.25..=2, default 1) and upsample
+--keep-feedback-on-resize  keep the picture (resampled) when the window is resized
 --texture-dir DIR      (repeatable; searched before the defaults)
 --shader-override-warp HANDLE=FILE / --shader-override-comp HANDLE=FILE
                        (repeatable) run your own HLSL for a MilkDrop 3 MD31 (warp) / MD32 (composite) shader handle

@@ -143,6 +143,16 @@ struct Slot {
     last: LastFrame,
 }
 
+/// A preset built but not yet part of the engine ([`Engine::build_candidate`]).
+struct Candidate {
+    slot: Slot,
+    report: PresetReport,
+    /// How [`Engine::commit`] puts it in: the caller's, or a cut when building it changed the mode.
+    transition: Transition,
+    /// Restores the mode the engine had before the build, `None` when it did not change.
+    undo: Option<CompatUndo>,
+}
+
 /// What [`Engine::enter_compat`] replaced, to put back when the load that triggered the switch fails.
 struct CompatUndo {
     compat: Compat,
@@ -237,6 +247,15 @@ pub struct Engine {
     media_cache: MediaCache,
     /// Translated shaders, kept across preset loads.
     shader_cache: ShaderCache,
+    /// Auto mode's probing builds: a code part that does not compile fails the build whatever the compat rules say.
+    strict_code: bool,
+    /// Size of the host target (`cfg.width x cfg.height` is the renderers' internal size, which differs under a
+    /// render scale).
+    out_size: (u32, u32),
+    /// [`Engine::set_capture_stages`].
+    capture_stages: bool,
+    /// The engine-owned flash limiter ([`Engine::set_flash_limit`]).
+    flash: Option<EngineFlash>,
     /// The preset shown (the outgoing one during a soft cut). `None` until the first load.
     active: Option<Slot>,
     /// The preset fading in during a soft cut.
@@ -316,7 +335,15 @@ impl Engine {
             compat: cfg.compat,
             stroke: Default::default(),
         };
-        let renderer = Renderer::new(device, queue, rc)?;
+        let out_size = (cfg.width, cfg.height);
+        let mut renderer = Renderer::new(device, queue, rc)?;
+        renderer.set_keep_feedback_on_resize(cfg.keep_feedback_on_resize);
+        renderer.set_render_scale(cfg.render_scale)?;
+        (cfg.width, cfg.height) = (renderer.config().width, renderer.config().height);
+        let flash = cfg
+            .flash_limit
+            .map(|l| EngineFlash::new(device, cfg.output_format, out_size, l))
+            .transpose()?;
         let rng_owner = GlobalMemory::with_dialect(eel_dialect(&cfg.compat.rules()));
         rng_owner.set_rng_seed(eel_seed(cfg.seed));
         Ok(Self {
@@ -326,6 +353,10 @@ impl Engine {
             provider: None,
             media_cache: MediaCache::new(),
             shader_cache: ShaderCache::new(),
+            strict_code: false,
+            out_size,
+            capture_stages: false,
+            flash,
             active: None,
             incoming: None,
             spare: Some(renderer),
@@ -529,7 +560,16 @@ impl Engine {
     /// (and leaves the old size in place) when a renderer rejects the size, e.g. beyond the device's texture limit.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), EngineError> {
         let (width, height) = (width.max(1), height.max(1));
-        let old = (self.cfg.width, self.cfg.height);
+        let old = self.out_size;
+        let flash = match &self.flash {
+            Some(f) => Some(EngineFlash::new(
+                &self.device,
+                self.cfg.output_format,
+                (width, height),
+                f.limit,
+            )?),
+            None => None,
+        };
         let result = self
             .all_renderers_mut()
             .into_iter()
@@ -541,10 +581,84 @@ impl Engine {
             }
             return Err(e.into());
         }
-        self.cfg.width = width;
-        self.cfg.height = height;
-        self.md3_refresh_pattern();
+        self.out_size = (width, height);
+        self.flash = flash;
+        self.sync_render_size();
         Ok(())
+    }
+
+    /// Size of the target [`Engine::render`] draws into (what [`Engine::resize`] set). The renderers work at
+    /// `EngineConfig::render_scale` times this ([`Engine::config`] reports that internal size in `width` / `height`).
+    pub fn output_size(&self) -> (u32, u32) {
+        self.out_size
+    }
+
+    /// Take the internal size from the renderers after a resize or a scale change.
+    fn sync_render_size(&mut self) {
+        let c = self.renderer().config();
+        (self.cfg.width, self.cfg.height) = (c.width, c.height);
+        self.md3_refresh_pattern();
+    }
+
+    /// Render the feedback chain at `scale` times the output size (clamped to 0.25..=2.0) and upsample to the
+    /// target; `1.0` is the plain path. Reallocates every renderer's images like [`Engine::resize`] (the feedback
+    /// image is kept resampled with [`Engine::set_keep_feedback_on_resize`]). Fails, changing nothing, for NaN or a
+    /// size beyond the device's texture limit.
+    pub fn set_render_scale(&mut self, scale: f32) -> Result<(), EngineError> {
+        let old = self.renderer().render_scale();
+        let result = self
+            .all_renderers_mut()
+            .into_iter()
+            .try_for_each(|r| r.set_render_scale(scale));
+        if let Err(e) = result {
+            for r in self.all_renderers_mut() {
+                let _ = r.set_render_scale(old);
+            }
+            return Err(e.into());
+        }
+        self.cfg.render_scale = self.renderer().render_scale();
+        self.sync_render_size();
+        Ok(())
+    }
+
+    /// Keep the feedback image across [`Engine::resize`] and [`Engine::set_render_scale`] (resampled) instead of
+    /// starting from black; also for the renderers of presets loaded later.
+    pub fn set_keep_feedback_on_resize(&mut self, keep: bool) {
+        self.cfg.keep_feedback_on_resize = keep;
+        for r in self.all_renderers_mut() {
+            r.set_keep_feedback_on_resize(keep);
+        }
+    }
+
+    /// Photosensitivity limit ([`EngineConfig::flash_limit`]): `Some(rate)` limits the change per second of every
+    /// colour channel of every pixel of what [`Engine::render`] draws, across preset changes and soft cuts;
+    /// `None` switches it off. The picture fades in from black when the limit is switched on. Reduces the risk of a
+    /// reaction, no guarantee. Fails for a rate that is not positive and finite.
+    pub fn set_flash_limit(&mut self, limit: Option<f32>) -> Result<(), EngineError> {
+        match (limit, &mut self.flash) {
+            (None, f) => *f = None,
+            (Some(l), Some(f)) if l.is_finite() && l > 0.0 => f.limit = l,
+            (Some(l), f) => {
+                *f = Some(EngineFlash::new(
+                    &self.device,
+                    self.cfg.output_format,
+                    self.out_size,
+                    l,
+                )?)
+            }
+        }
+        self.cfg.flash_limit = limit;
+        Ok(())
+    }
+
+    /// Keep the intermediate images [`Engine::debug_image`] / [`Engine::debug_images`] read back for
+    /// `Stage::Warped` (a full-image copy per frame, off by default unless the `diagnostics` feature is on). Takes
+    /// effect on the next rendered frame; also for renderers of presets loaded later.
+    pub fn set_capture_stages(&mut self, capture: bool) {
+        self.capture_stages = capture;
+        for r in self.all_renderers_mut() {
+            r.set_capture_warped(capture);
+        }
     }
 
     /// Teacher forcing for the **next** [`Engine::render`] call only.
@@ -573,6 +687,43 @@ impl Engine {
     /// ([`EngineConfig::shader_overrides`]). Takes effect on the next load.
     pub fn set_shader_override(&mut self, handle: u64, shader: ShaderOverride) {
         self.cfg.shader_overrides.insert(handle, shader);
+    }
+
+    /// What [`Engine::prepare_preset`] needs, detached from the engine: `Send`, so a worker thread can prepare the
+    /// next preset while the render thread keeps drawing. Reflects the engine's compatibility mode and shader
+    /// overrides now; a preset prepared before the mode changes still loads correctly, it just translates again.
+    pub fn preparer(&self) -> Preparer {
+        Preparer {
+            compat: self.cfg.compat,
+            auto_compat: self.cfg.auto_compat,
+            overrides: self.cfg.shader_overrides.clone(),
+        }
+    }
+
+    /// Do the CPU work of [`Engine::load_preset`] that does not depend on the engine's running state: parse the
+    /// preset (a malformed one fails here) and translate its HLSL shaders. Same as `self.preparer().prepare(..)`.
+    ///
+    /// Expression compilation and init code stay in [`Engine::load_prepared`]: init code draws from the engine's
+    /// shared `rand()` stream, whose order must not depend on thread timing, and textures come from the engine's
+    /// (not `Send`) provider.
+    pub fn prepare_preset(&self, bytes: &[u8], name: &str) -> Result<PreparedPreset, EngineError> {
+        self.preparer().prepare(bytes, name)
+    }
+
+    /// Commit a [`PreparedPreset`]: [`Engine::load_preset`] with the translations already done. Frames are
+    /// identical to `load_preset` of the same bytes (the shader cache is keyed by source and options).
+    pub fn load_prepared(
+        &mut self,
+        prepared: PreparedPreset,
+        transition: Transition,
+    ) -> Result<PresetReport, EngineError> {
+        let PreparedPreset {
+            bytes,
+            name,
+            shaders,
+        } = prepared;
+        self.shader_cache.absorb(shaders);
+        self.load_preset(&bytes, &name, transition)
     }
 
     /// Load a preset. `transition` says how it replaces the current one: [`Transition::Cut`]
@@ -610,53 +761,143 @@ impl Engine {
             .cfg
             .auto_compat
             .then(|| crate::compat_for_preset(bytes));
-        let result = self.load_preset_resolved(bytes, name, transition, want);
-        // Auto mode: a preset that resolved to projectM and was rejected because its code does not compile may still
-        // be a MilkDrop 2 preset (the MD2 code-line glueing joins what projectM keeps apart, e.g. an identifier split
-        // over two lines). Retry once under MilkDrop 2; if that fails too, the projectM error is the one reported.
-        match result {
-            Err(rejected @ EngineError::Compile { .. }) if want == Some(Compat::ProjectM) => {
-                match self.load_preset_resolved(bytes, name, transition, Some(Compat::MilkDrop2)) {
+        if want == Some(Compat::ProjectM) {
+            return self.load_preset_auto_projectm(bytes, name, transition);
+        }
+        self.load_preset_resolved(bytes, name, transition, want)
+    }
+
+    /// Auto mode, a preset that resolved to projectM. projectM's flavour can reject what MilkDrop 2's accepts, so a
+    /// failed load or a shader translation failure may be retried under MilkDrop 2:
+    /// - an expression compile error: MilkDrop 2's code-line glueing joins what projectM keeps apart (an identifier
+    ///   split over two lines); retried once, and the projectM error is the one reported when that fails too.
+    /// - a warp / comp shader that fell back: the MilkDrop 2 build wins only when it translates every shader
+    ///   projectM failed on.
+    ///
+    /// Candidates are built without touching the engine's presets, soft-cut state or transition streams; only the
+    /// winner is committed, once, with the caller's transition (a mode change is a hard cut). A discarded
+    /// candidate's init code has still drawn from the shared `rand()` stream.
+    fn load_preset_auto_projectm(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        transition: Transition,
+    ) -> Result<PresetReport, EngineError> {
+        // Both modes are tried strictly first (a part that does not compile fails the build): the retry exists to find
+        // the mode that compiles everything. When neither does, projectM loads the preset with those parts dropped.
+        self.strict_code = true;
+        let primary = self.build_candidate(bytes, name, transition, Compat::ProjectM);
+        self.strict_code = false;
+        let primary = match primary {
+            Ok(c) => c,
+            Err(rejected @ EngineError::Compile { .. }) => {
+                self.strict_code = true;
+                let retry =
+                    self.load_preset_resolved(bytes, name, transition, Some(Compat::MilkDrop2));
+                self.strict_code = false;
+                return match retry {
                     Ok(mut report) => {
                         report
                             .warnings
                             .push(format!("fallback: projectM rejected: {rejected}"));
                         Ok(report)
                     }
-                    Err(_) => Err(rejected),
-                }
-            }
-            // A preset projectM loaded but whose warp / comp shader fell back: projectM's HLSL flavour can fail where
-            // MilkDrop 2's translates (e.g. a swizzle on a constructor call). Retry under MilkDrop 2 and keep that load
-            // only when it translates every shader projectM failed on.
-            Ok(report) if want == Some(Compat::ProjectM) && !report.shader_fallbacks.is_empty() => {
-                let failed: Vec<PassKind> =
-                    report.shader_fallbacks.iter().map(|f| f.pass).collect();
-                match self.load_preset_resolved(bytes, name, transition, Some(Compat::MilkDrop2)) {
-                    Ok(mut retry)
-                        if retry
-                            .shader_fallbacks
-                            .iter()
-                            .all(|f| !failed.contains(&f.pass)) =>
-                    {
-                        let errs: Vec<&str> = report
-                            .shader_fallbacks
-                            .iter()
-                            .map(|f| f.reason.as_str())
-                            .collect();
-                        retry.warnings.push(format!(
-                            "fallback: projectM shader translation failed: {}",
-                            errs.join("; ")
-                        ));
-                        Ok(retry)
+                    Err(_) => {
+                        self.load_preset_resolved(bytes, name, transition, Some(Compat::ProjectM))
                     }
-                    _ => {
-                        // keep projectM: reload it so the engine is back in its mode with its preset
-                        self.load_preset_resolved(bytes, name, transition, want)
-                    }
-                }
+                };
             }
-            result => result,
+            Err(e) => return Err(e),
+        };
+        if primary.report.shader_fallbacks.is_empty() {
+            return Ok(self.commit_candidate(primary));
+        }
+        let failed: Vec<PassKind> = primary
+            .report
+            .shader_fallbacks
+            .iter()
+            .map(|f| f.pass)
+            .collect();
+        match self.build_candidate(bytes, name, Transition::Cut, Compat::MilkDrop2) {
+            Ok(mut retry)
+                if retry
+                    .report
+                    .shader_fallbacks
+                    .iter()
+                    .all(|f| !failed.contains(&f.pass)) =>
+            {
+                let errs: Vec<&str> = primary
+                    .report
+                    .shader_fallbacks
+                    .iter()
+                    .map(|f| f.reason.as_str())
+                    .collect();
+                retry.report.warnings.push(format!(
+                    "fallback: projectM shader translation failed: {}",
+                    errs.join("; ")
+                ));
+                // the engine is in the retry's mode now: the projectM build is dropped without restoring its mode
+                drop(primary);
+                Ok(self.commit_candidate(retry))
+            }
+            Ok(retry) => {
+                self.discard_candidate(retry);
+                Ok(self.commit_candidate(primary))
+            }
+            Err(_) => Ok(self.commit_candidate(primary)),
+        }
+    }
+
+    /// Build `bytes` for `want` into an idle renderer without committing it. A different mode than the engine's is
+    /// entered (the engine stays in it, see [`Engine::enter_compat`]) and the load becomes a hard cut. A failed
+    /// build restores the mode; a built one is passed to [`Engine::commit_candidate`] or
+    /// [`Engine::discard_candidate`].
+    fn build_candidate(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        transition: Transition,
+        want: Compat,
+    ) -> Result<Candidate, EngineError> {
+        let undo = (want != self.cfg.compat).then(|| self.enter_compat(want));
+        let transition = if undo.is_some() {
+            Transition::Cut
+        } else {
+            transition
+        };
+        let mut renderer = self.acquire_renderer();
+        renderer.reset_images();
+        match self.build_loaded(bytes, name, &mut renderer, true) {
+            Ok((loaded, report)) => Ok(Candidate {
+                slot: Slot {
+                    renderer,
+                    loaded,
+                    last: LastFrame::default(),
+                },
+                report,
+                transition,
+                undo,
+            }),
+            Err(e) => {
+                self.spare = Some(renderer);
+                if let Some(undo) = undo {
+                    self.leave_compat(undo);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn commit_candidate(&mut self, candidate: Candidate) -> PresetReport {
+        self.commit(candidate.slot, candidate.transition);
+        candidate.report
+    }
+
+    /// Drop a built candidate and put the engine back in the mode it had before [`Engine::build_candidate`].
+    fn discard_candidate(&mut self, candidate: Candidate) {
+        self.spare = Some(candidate.slot.renderer);
+        if let Some(undo) = candidate.undo {
+            self.leave_compat(undo);
         }
     }
 
@@ -860,7 +1101,8 @@ impl Engine {
             ..Default::default()
         };
         let gm = Arc::new(GlobalMemory::sharing_rng_with(&self.rng_owner));
-        let rules = self.cfg.compat.rules();
+        let mut rules = self.cfg.compat.rules();
+        rules.drop_failed_code &= !self.strict_code;
 
         let env = self.init_env();
         let mut pf = PerFrame::new(&gm);
@@ -1113,130 +1355,13 @@ impl Engine {
         p: &Preset,
         report: &mut PresetReport,
     ) -> (Option<CompiledShader>, Option<CompiledShader>) {
-        let md2 = self.cfg.compat.md2_family();
-        // projectM lowers float `%` / `fmod` to GLSL `mod` (floor semantics); MD2/HLSL truncates. Its hlslparser also
-        // parses, emits asin/acos and prints float literals differently from the D3DX compiler (`projectm_flavor`).
-        let mut opts = HlslOptions::default();
-        opts.floor_mod = !md2;
-        opts.projectm_flavor = !md2;
-        let rules = self.cfg.compat.rules();
-        opts.d3d9_float_rules = rules.d3d9_float_rules;
-        opts.md3 = rules.md3_shader_prelude;
-        opts.beatdrop = rules.md2_shader_inputs;
-        opts.gl_varying_fold = rules.gl_varying_fold;
-        opts.rand_max_slot = rules.max_rand_slot;
-        opts.rand_strict_name = !rules.rand_filter_raw_name;
-        let to_compiled = |t: &lactea_hlsl::Translated, report: &mut PresetReport| {
-            report.warnings.extend(t.warnings.iter().cloned());
-            CompiledShader {
-                wgsl: t.wgsl.clone(),
-                interface: t.interface.clone(),
-                folds: t.folds.clone(),
-            }
-        };
-
-        // ---- warp ---------------------------------------------------------------------
-        let mut warp = None;
-        if p.warp_ps_version > 0 {
-            let text = match p
-                .md31_handle()
-                .and_then(|h| self.cfg.shader_overrides.get(&h))
-            {
-                Some(ShaderOverride { warp: Some(w), .. }) => Some(w.clone()),
-                _ => p.warp_shader.as_deref().map(code_to_source),
-            };
-            match text.filter(|t| !t.trim().is_empty()) {
-                Some(src) => match &*self.shader_cache.translate(PassKind::Warp, &src, &opts) {
-                    Ok(t) => {
-                        report.warp = ShaderOutcome::User;
-                        warp = Some(to_compiled(t, report));
-                    }
-                    Err(e) => {
-                        report.warp = ShaderOutcome::Fallback;
-                        log::warn!("warp shader fallback: {e}");
-                        report.shader_fallbacks.push(ShaderFallback {
-                            pass: PassKind::Warp,
-                            reason: e.to_string(),
-                            fallback: "default (no-shader) warp".into(),
-                        });
-                    }
-                },
-                None if md2 => {
-                    let src = default_warp_shader(p.base.decay, p.base.tex_wrap);
-                    match &*self.shader_cache.translate(PassKind::Warp, &src, &opts) {
-                        Ok(t) => {
-                            report.warp = ShaderOutcome::Default;
-                            warp = Some(to_compiled(t, report));
-                        }
-                        Err(e) => report.warnings.push(format!("default warp shader: {e}")),
-                    }
-                }
-                None => report.warp = ShaderOutcome::Default,
-            }
-        }
-
-        // ---- composite ----------------------------------------------------------------
-        let mut comp = None;
-        if p.comp_ps_version > 0 {
-            let text = match p
-                .md32_handle()
-                .and_then(|h| self.cfg.shader_overrides.get(&h))
-            {
-                Some(ShaderOverride { comp: Some(c), .. }) => Some(c.clone()),
-                _ => p.comp_shader.as_deref().map(code_to_source),
-            };
-            let default_src = if md2 {
-                default_comp_shader(
-                    p.base.gamma_adj,
-                    p.base.video_echo_alpha,
-                    p.base.video_echo_zoom,
-                    p.base.video_echo_orientation,
-                    p.base.shader,
-                    p.base.brighten,
-                    p.base.darken,
-                    p.base.solarize,
-                    p.base.invert,
-                    self.cfg.compat.rules().md3_md2_comp_effects,
-                )
-            } else {
-                PASSTHROUGH_COMP.to_string()
-            };
-            let user = text.filter(|t| !t.trim().is_empty());
-            let mut used_default = user.is_none();
-            if let Some(src) = &user {
-                match &*self.shader_cache.translate(PassKind::Comp, src, &opts) {
-                    Ok(t) => {
-                        report.comp = ShaderOutcome::User;
-                        comp = Some(to_compiled(t, report));
-                    }
-                    Err(e) => {
-                        report.comp = ShaderOutcome::Fallback;
-                        log::warn!("composite shader fallback: {e}");
-                        report.shader_fallbacks.push(ShaderFallback {
-                            pass: PassKind::Comp,
-                            reason: e.to_string(),
-                            fallback: "default composite shader".into(),
-                        });
-                        used_default = true;
-                    }
-                }
-            }
-            if used_default {
-                if report.comp != ShaderOutcome::Fallback {
-                    report.comp = ShaderOutcome::Default;
-                }
-                match &*self
-                    .shader_cache
-                    .translate(PassKind::Comp, &default_src, &opts)
-                {
-                    Ok(t) => comp = Some(to_compiled(t, report)),
-                    Err(e) => report
-                        .warnings
-                        .push(format!("default composite shader: {e}")),
-                }
-            }
-        }
-        (warp, comp)
+        translate_shaders(
+            p,
+            self.cfg.compat,
+            &self.cfg.shader_overrides,
+            &mut self.shader_cache,
+            report,
+        )
     }
 
     /// Hand the shaders to the renderer; wgpu rejecting a translated module is handled like a
@@ -1365,11 +1490,7 @@ impl Engine {
                 }
             });
             let set = match media.as_deref() {
-                Some(Media::Still(img))
-                    if img.width > 0
-                        && img.height > 0
-                        && img.rgba8.len() == (img.width * img.height * 4) as usize =>
-                {
+                Some(Media::Still(img)) if img.is_well_formed() => {
                     Some(renderer.set_user_texture(&name, img.width, img.height, &img.rgba8))
                 }
                 Some(Media::Animated(a)) => {
@@ -1402,7 +1523,8 @@ impl Engine {
 
     /// Render one frame into `target` (a view of a `width x height` texture of the configured
     /// `output_format`). `clock.time` is the frame time in seconds; the audio analysis advances by
-    /// `time - previous time` (0 for the first frame, like projectM).
+    /// `time - previous time` (0 for the first frame, like projectM). A non-finite `clock.time` counts as the previous
+    /// frame's time.
     ///
     /// While a soft cut is in progress both presets are rendered (the incoming one first, like
     /// projectM's `ProjectM::RenderFrame`) and a transition shader blends their images into
@@ -1413,6 +1535,30 @@ impl Engine {
         target: &wgpu::TextureView,
         clock: FrameClock,
     ) {
+        let Some(mut flash) = self.flash.take() else {
+            return self.render_unlimited(encoder, target, clock);
+        };
+        self.render_unlimited(encoder, &flash.src_view, clock);
+        flash.present(encoder, target, clock.time);
+        self.flash = Some(flash);
+    }
+
+    fn render_unlimited(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        clock: FrameClock,
+    ) {
+        // a NaN / infinite time would stall the soft-cut clock and turn `progress` into NaN for every later frame:
+        // such a frame repeats the previous time (a zero step)
+        let clock = if clock.time.is_finite() {
+            clock
+        } else {
+            FrameClock {
+                time: self.last_time.unwrap_or(0.0),
+                ..clock
+            }
+        };
         self.auto_cut_step(clock.time);
         let dt = self.last_time.map_or(0.0, |t| (clock.time - t).max(0.0));
         self.last_time = Some(clock.time);
@@ -1652,6 +1798,7 @@ impl Engine {
         );
         tr.last_draw = now;
         let size = (self.cfg.width, self.cfg.height);
+        let out = self.out_size;
         match forced {
             Some((old, new)) => {
                 let mk = |data: &[u8]| {
@@ -1678,14 +1825,14 @@ impl Engine {
                     t.create_view(&Default::default())
                 };
                 let (o, n) = (mk(&old), mk(&new));
-                blender.draw(encoder, &o, &n, target, size, &params);
+                blender.draw(encoder, &o, &n, target, out, &params);
             }
             None => blender.draw(
                 encoder,
                 act.renderer.output_view(),
                 inc.renderer.output_view(),
                 target,
-                size,
+                out,
                 &params,
             ),
         }
@@ -2575,3 +2722,333 @@ mod shape_images;
 #[path = "user_sprites.rs"]
 mod user_sprites;
 pub use extras::{DebugImage, TouchType};
+
+/// Translate a preset's shaders following the PSVERSION rules of projectM (MilkDrop 2 with
+/// [`crate::Compat::md2_family`]). Needs no engine, so a worker thread can warm a [`ShaderCache`].
+fn translate_shaders(
+    p: &Preset,
+    compat: Compat,
+    overrides: &HashMap<u64, ShaderOverride>,
+    shader_cache: &mut ShaderCache,
+    report: &mut PresetReport,
+) -> (Option<CompiledShader>, Option<CompiledShader>) {
+    let md2 = compat.md2_family();
+    // projectM lowers float `%` / `fmod` to GLSL `mod` (floor semantics); MD2/HLSL truncates. Its hlslparser also
+    // parses, emits asin/acos and prints float literals differently from the D3DX compiler (`projectm_flavor`).
+    let mut opts = HlslOptions::default();
+    opts.floor_mod = !md2;
+    opts.projectm_flavor = !md2;
+    let rules = compat.rules();
+    opts.d3d9_float_rules = rules.d3d9_float_rules;
+    opts.md3 = rules.md3_shader_prelude;
+    opts.beatdrop = rules.md2_shader_inputs;
+    opts.gl_varying_fold = rules.gl_varying_fold;
+    opts.rand_max_slot = rules.max_rand_slot;
+    opts.rand_strict_name = !rules.rand_filter_raw_name;
+    let to_compiled = |t: &lactea_hlsl::Translated, report: &mut PresetReport| {
+        report.warnings.extend(t.warnings.iter().cloned());
+        CompiledShader {
+            wgsl: t.wgsl.clone(),
+            interface: t.interface.clone(),
+            folds: t.folds.clone(),
+        }
+    };
+
+    // ---- warp ---------------------------------------------------------------------
+    let mut warp = None;
+    if p.warp_ps_version > 0 {
+        let text = match p.md31_handle().and_then(|h| overrides.get(&h)) {
+            Some(ShaderOverride { warp: Some(w), .. }) => Some(w.clone()),
+            _ => p.warp_shader.as_deref().map(code_to_source),
+        };
+        match text.filter(|t| !t.trim().is_empty()) {
+            Some(src) => match &*shader_cache.translate(PassKind::Warp, &src, &opts) {
+                Ok(t) => {
+                    report.warp = ShaderOutcome::User;
+                    warp = Some(to_compiled(t, report));
+                }
+                Err(e) => {
+                    report.warp = ShaderOutcome::Fallback;
+                    log::warn!("warp shader fallback: {e}");
+                    report.shader_fallbacks.push(ShaderFallback {
+                        pass: PassKind::Warp,
+                        reason: e.to_string(),
+                        fallback: "default (no-shader) warp".into(),
+                    });
+                }
+            },
+            None if md2 => {
+                let src = default_warp_shader(p.base.decay, p.base.tex_wrap);
+                match &*shader_cache.translate(PassKind::Warp, &src, &opts) {
+                    Ok(t) => {
+                        report.warp = ShaderOutcome::Default;
+                        warp = Some(to_compiled(t, report));
+                    }
+                    Err(e) => report.warnings.push(format!("default warp shader: {e}")),
+                }
+            }
+            None => report.warp = ShaderOutcome::Default,
+        }
+    }
+
+    // ---- composite ----------------------------------------------------------------
+    let mut comp = None;
+    if p.comp_ps_version > 0 {
+        let text = match p.md32_handle().and_then(|h| overrides.get(&h)) {
+            Some(ShaderOverride { comp: Some(c), .. }) => Some(c.clone()),
+            _ => p.comp_shader.as_deref().map(code_to_source),
+        };
+        let default_src = if md2 {
+            default_comp_shader(
+                p.base.gamma_adj,
+                p.base.video_echo_alpha,
+                p.base.video_echo_zoom,
+                p.base.video_echo_orientation,
+                p.base.shader,
+                p.base.brighten,
+                p.base.darken,
+                p.base.solarize,
+                p.base.invert,
+                compat.rules().md3_md2_comp_effects,
+            )
+        } else {
+            PASSTHROUGH_COMP.to_string()
+        };
+        let user = text.filter(|t| !t.trim().is_empty());
+        let mut used_default = user.is_none();
+        if let Some(src) = &user {
+            match &*shader_cache.translate(PassKind::Comp, src, &opts) {
+                Ok(t) => {
+                    report.comp = ShaderOutcome::User;
+                    comp = Some(to_compiled(t, report));
+                }
+                Err(e) => {
+                    report.comp = ShaderOutcome::Fallback;
+                    log::warn!("composite shader fallback: {e}");
+                    report.shader_fallbacks.push(ShaderFallback {
+                        pass: PassKind::Comp,
+                        reason: e.to_string(),
+                        fallback: "default composite shader".into(),
+                    });
+                    used_default = true;
+                }
+            }
+        }
+        if used_default {
+            if report.comp != ShaderOutcome::Fallback {
+                report.comp = ShaderOutcome::Default;
+            }
+            match &*shader_cache.translate(PassKind::Comp, &default_src, &opts) {
+                Ok(t) => comp = Some(to_compiled(t, report)),
+                Err(e) => report
+                    .warnings
+                    .push(format!("default composite shader: {e}")),
+            }
+        }
+    }
+    (warp, comp)
+}
+
+/// The engine settings preset preparation depends on ([`Engine::preparer`]); cheap to clone, `Send`.
+#[derive(Clone)]
+pub struct Preparer {
+    compat: Compat,
+    auto_compat: bool,
+    overrides: HashMap<u64, ShaderOverride>,
+}
+
+impl Preparer {
+    /// See [`Engine::prepare_preset`].
+    pub fn prepare(&self, bytes: &[u8], name: &str) -> Result<PreparedPreset, EngineError> {
+        let compat = if self.auto_compat {
+            crate::compat_for_preset(bytes)
+        } else {
+            self.compat
+        };
+        let mut shaders = ShaderCache::new();
+        // `.milk2` double presets are split at load time: nothing to prepare, the load does it all
+        let double = lactea_preset::milk2::is_double_preset(bytes)
+            && (compat.rules().md3_double_preset || lactea_preset::milk2::is_milk2_path(name));
+        if !double {
+            let flavor = if compat.md2_family() {
+                Flavor::Md2
+            } else {
+                Flavor::ProjectM
+            };
+            let preset = Preset::parse_with(bytes, flavor)?;
+            let mut report = PresetReport::default();
+            translate_shaders(&preset, compat, &self.overrides, &mut shaders, &mut report);
+        }
+        Ok(PreparedPreset {
+            bytes: bytes.to_vec(),
+            name: name.to_string(),
+            shaders,
+        })
+    }
+}
+
+/// A preset whose parse and shader translation are done ([`Engine::prepare_preset`]); commit it with
+/// [`Engine::load_prepared`]. `Send`.
+pub struct PreparedPreset {
+    bytes: Vec<u8>,
+    name: String,
+    shaders: ShaderCache,
+}
+
+impl PreparedPreset {
+    /// The name the preset will be loaded under.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// The engine's flash limiter: the frame is drawn into `src`, limited against the frame shown before, and blitted
+/// to the host target. One per engine, so the limit holds across preset changes and soft cuts.
+struct EngineFlash {
+    limit: f32,
+    limiter: lactea_render::FlashLimiter,
+    _src: wgpu::Texture,
+    src_view: wgpu::TextureView,
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    device: wgpu::Device,
+    last_time: Option<f64>,
+}
+
+const FLASH_BLIT: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src, vec2<i32>(pos.xy), 0);
+}
+"#;
+
+impl EngineFlash {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        limit: f32,
+    ) -> Result<Self, EngineError> {
+        if !(limit.is_finite() && limit > 0.0) {
+            return Err(EngineError::Unsupported(format!(
+                "flash limit must be a positive finite number, got {limit}"
+            )));
+        }
+        let limiter = lactea_render::FlashLimiter::new(device, size.0, size.1)?;
+        let src = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("flash limit source"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let src_view = src.create_view(&Default::default());
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("flash blit"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("flash blit"),
+            source: wgpu::ShaderSource::Wgsl(FLASH_BLIT.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flash blit"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("flash blit"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Ok(Self {
+            limit,
+            limiter,
+            _src: src,
+            src_view,
+            pipeline,
+            bgl,
+            device: device.clone(),
+            last_time: None,
+        })
+    }
+
+    /// Limit the frame drawn into `src` and write it to `target`.
+    fn present(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        time: f64,
+    ) {
+        // a time that does not advance counts as one 60 Hz frame (the renderer's own rule)
+        let dt = match self.last_time {
+            Some(t) if time.is_finite() && time > t => (time - t) as f32,
+            _ => 1.0 / 60.0,
+        };
+        if time.is_finite() {
+            self.last_time = Some(time);
+        }
+        let limited = self.limiter.apply(encoder, &self.src_view, self.limit * dt);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flash blit"),
+            layout: &self.bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(limited),
+            }],
+        });
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("flash blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        rp.set_pipeline(&self.pipeline);
+        rp.set_bind_group(0, &bg, &[]);
+        rp.draw(0..3, 0..1);
+    }
+}

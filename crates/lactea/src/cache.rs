@@ -86,6 +86,15 @@ impl<K: Hash + Eq + Clone, V: Clone> LruCache<K, V> {
         self.entries.clear();
         self.bytes = 0;
     }
+
+    /// Move every entry of `other` in (as the most recently used ones, in `other`'s own recency order).
+    fn absorb(&mut self, other: Self) {
+        let mut entries: Vec<_> = other.entries.into_iter().collect();
+        entries.sort_by_key(|(_, e)| e.used);
+        for (k, e) in entries {
+            self.insert(k, e.value, e.bytes);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -232,6 +241,11 @@ impl ShaderCache {
         let bytes = src.len() + result.as_ref().as_ref().map_or(0, |t| t.wgsl.len());
         self.entries.insert(key, Arc::clone(&result), bytes);
         result
+    }
+
+    /// Take over the translations a [`ShaderCache`] warmed elsewhere (a worker thread).
+    pub(crate) fn absorb(&mut self, other: ShaderCache) {
+        self.entries.absorb(other.entries);
     }
 
     #[cfg(test)]

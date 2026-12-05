@@ -119,12 +119,289 @@ pub(crate) fn preprocess(src: &[u8], max_depth: u32) -> Result<Vec<u8>, ()> {
     rewrite(src, 0, max_depth)
 }
 
+/// The C code reads a NUL terminated string; indices past the end read 0.
+#[inline(always)]
+fn byte(src: &[u8], i: usize) -> u8 {
+    src.get(i).copied().unwrap_or(0)
+}
+
+/// `$` constants (`$xFF`, `$'a'`, `$PI`, `$E`, `$PHI`): the replacement text is appended to `buf`
+/// and the index after the constant returned; `None` if `p` does not start one.
+#[inline(never)]
+fn dollar_constant(src: &[u8], p: usize, buf: &mut Vec<u8>) -> Option<usize> {
+    let at = |i: usize| byte(src, i);
+    let c1 = at(p + 1).to_ascii_uppercase();
+    if c1 == b'X' {
+        let (v, used) = strtoul16(&src[(p + 2).min(src.len())..]);
+        buf.extend_from_slice(v.to_string().as_bytes());
+        return Some(p + 2 + used);
+    }
+    if at(p + 1) == b'\'' && at(p + 2) != 0 && at(p + 3) == b'\'' {
+        buf.extend_from_slice(at(p + 2).to_string().as_bytes());
+        return Some(p + 4);
+    }
+    if c1 == b'P' && at(p + 2).eq_ignore_ascii_case(&b'I') {
+        buf.extend_from_slice(b"3.141592653589793");
+        return Some(p + 3);
+    }
+    if c1 == b'E' {
+        buf.extend_from_slice(b"2.71828183");
+        return Some(p + 2);
+    }
+    if c1 == b'P' && at(p + 2).eq_ignore_ascii_case(&b'H') && at(p + 3).eq_ignore_ascii_case(&b'I')
+    {
+        buf.extend_from_slice(b"1.61803399");
+        return Some(p + 4);
+    }
+    None
+}
+
+/// `;` inside parentheses (`p` is the index after it): `%` (sequencing) when the next code
+/// character starts an operand, otherwise a blank.
+#[inline(never)]
+fn paren_semicolon(src: &[u8], p: usize) -> u8 {
+    let at = |i: usize| byte(src, i);
+    let mut q = 0usize;
+    let mut comment = 0u8;
+    let mut nc;
+    loop {
+        nc = at(p + q);
+        if nc == 0 {
+            break;
+        }
+        if comment == 0 && nc == b'/' {
+            if at(p + q + 1) == b'/' {
+                comment = 1;
+            } else if at(p + q + 1) == b'*' {
+                comment = 2;
+            }
+        }
+        if comment == 1 && nc == b'\n' {
+            comment = 0;
+        } else if comment == 2 && nc == b'*' && at(p + q + 1) == b'/' {
+            q += 1;
+            comment = 0;
+        } else if comment == 0 && !is_space(nc) {
+            break;
+        }
+        q += 1;
+    }
+    if nc != 0 && (is_alnum(nc) || matches!(nc, b'(' | b'_' | b'!' | b'$')) {
+        b'%'
+    } else {
+        b' '
+    }
+}
+
+/// Left operand of the operator `sy`: scans back over what has been written to `buf` and
+/// splits it off.  `Err` when the operand nests deeper than `max_depth`.
+#[inline(never)]
+fn split_left(buf: &mut Vec<u8>, sy: &Sym, max_depth: u32) -> Result<Option<Vec<u8>>, ()> {
+    if sy.lscan < 0 {
+        return Ok(None);
+    }
+    let scan = LISTS[sy.lscan as usize];
+    let mut lsem = 0i32;
+    let mut lp = buf.len() as isize - 1;
+    while lp >= 0 {
+        let ch = buf[lp as usize];
+        if ch == b')' {
+            lsem += 1;
+            // A left operand nested deeper than the limit is rejected by the parser
+            // anyway; stopping here keeps long `^` / `%` chains linear.
+            if lsem > max_depth as i32 {
+                return Err(());
+            }
+        } else if ch == b'(' {
+            lsem -= 1;
+            if lsem < 0 {
+                break;
+            }
+        } else if lsem == 0 {
+            if scan.is_empty() {
+                if !is_space(ch) && !is_alnum(ch) && ch != b'_' && ch != b'.' {
+                    break;
+                }
+            } else if scan.contains(&ch) {
+                break;
+            }
+        }
+        lp -= 1;
+    }
+    let start = (lp + 1) as usize;
+    Ok(Some(buf.split_off(start)))
+}
+
+/// End of the right operand that starts at `p`: scans forward over the source with the scan set
+/// `rscan` of the operator.
+#[inline(never)]
+fn right_end(src: &[u8], p: usize, rscan: u8) -> usize {
+    let at = |i: usize| byte(src, i);
+    let mut rp = p;
+    let scan = LISTS[rscan as usize];
+    let mut rsem = 0i32;
+    let mut rq = 0i32;
+    let mut comment = 0u8;
+    let mut hashadch = false;
+    let mut bracket = 0i32;
+    while at(rp) != 0 {
+        let ch = at(rp);
+        if comment == 0 && ch == b'/' {
+            if at(rp + 1) == b'/' {
+                comment = 1;
+            } else if at(rp + 1) == b'*' {
+                comment = 2;
+            }
+        }
+        if comment == 1 && ch == b'\n' {
+            comment = 0;
+        } else if comment == 2 && ch == b'*' && at(rp + 1) == b'/' {
+            rp += 1;
+            comment = 0;
+        } else if comment == 0 {
+            if ch == b'(' {
+                hashadch = true;
+                rsem += 1;
+            } else if ch == b')' {
+                rsem -= 1;
+                if rsem < 0 {
+                    break;
+                }
+            } else if rsem == 0 {
+                if ch == b';' || ch == b',' {
+                    break;
+                }
+                if rscan == 0 {
+                    if ch == b':' {
+                        break;
+                    }
+                    if !is_space(ch) && !is_alnum(ch) && ch != b'_' && ch != b'.' && hashadch {
+                        break;
+                    }
+                    if is_alnum(ch) || ch == b'_' {
+                        hashadch = true;
+                    }
+                } else if rscan == 2
+                    && ((ch == b'|' && at(rp + 1) == b'|') || (ch == b'&' && at(rp + 1) == b'&'))
+                {
+                    break;
+                } else if rscan == 3 || rscan == 4 {
+                    if ch == b':' {
+                        rq -= 1;
+                    } else if ch == b'?' {
+                        rq += 1;
+                    }
+                    if rq < 3 - i32::from(rscan) {
+                        break;
+                    }
+                } else if rscan == 5 {
+                    if ch == b'[' {
+                        bracket += 1;
+                    } else if ch == b']' {
+                        bracket -= 1;
+                    }
+                    if bracket < 0 {
+                        break;
+                    }
+                }
+                if scan.contains(&ch) {
+                    break;
+                }
+            }
+        }
+        rp += 1;
+    }
+    rp
+}
+
+/// Writes the call that replaces `l op r` (the closing `)` is added by the caller).
+#[inline(never)]
+fn emit_call(n: usize, sy: &Sym, buf: &mut Vec<u8>, l_text: Option<Vec<u8>>, mut r_text: Vec<u8>) {
+    match n {
+        SYM_BRACKET => {
+            let l = l_text.unwrap_or_default();
+            let lt = trim_start(&l);
+            let rt = trim_start(&r_text);
+            let is_gmem = lt.len() >= 4
+                && lt[..4].eq_ignore_ascii_case(b"gmem")
+                && (lt.len() == 4 || is_space(lt[4]));
+            if is_gmem {
+                buf.extend_from_slice(b"_gmem(");
+                if r_text.is_empty() {
+                    buf.push(b'0');
+                } else {
+                    buf.extend_from_slice(&r_text);
+                }
+            } else if !rt.is_empty() && rt != b"0" {
+                buf.extend_from_slice(b"_mem((");
+                buf.extend_from_slice(lt);
+                buf.extend_from_slice(b")+(");
+                buf.extend_from_slice(rt);
+                buf.push(b')');
+            } else {
+                buf.extend_from_slice(b"_mem(");
+                buf.extend_from_slice(lt);
+            }
+        }
+        SYM_NOT => {
+            buf.extend_from_slice(b"_not(");
+            buf.extend_from_slice(&r_text);
+        }
+        SYM_QUESTION => {
+            // Split the branches at the `:` that balances the `?`.
+            let mut qcnt = 1i32;
+            let mut par = 0i32;
+            let mut i = 0usize;
+            while i < r_text.len() {
+                match r_text[i] {
+                    b'?' => qcnt += 1,
+                    b':' => qcnt -= 1,
+                    b'(' => par += 1,
+                    b')' => par -= 1,
+                    _ => {}
+                }
+                if par < 0 {
+                    break;
+                }
+                if par == 0 && qcnt == 0 && r_text[i] == b':' {
+                    break;
+                }
+                i += 1;
+            }
+            let (t_part, f_part) = if i < r_text.len() {
+                let f = r_text.split_off(i + 1);
+                r_text.truncate(i);
+                (r_text, f)
+            } else {
+                (r_text, Vec::new())
+            };
+            let t_part = trim_start(&t_part);
+            let f_part = trim_start(&f_part);
+            buf.extend_from_slice(b"_if(");
+            buf.extend_from_slice(&l_text.unwrap_or_default());
+            buf.push(b',');
+            buf.extend_from_slice(if t_part.is_empty() { b"0" } else { t_part });
+            buf.push(b',');
+            buf.extend_from_slice(if f_part.is_empty() { b"0" } else { f_part });
+        }
+        _ => {
+            buf.extend_from_slice(sy.func.as_bytes());
+            buf.push(b'(');
+            buf.extend_from_slice(&l_text.unwrap_or_default());
+            buf.push(b',');
+            buf.extend_from_slice(&r_text);
+        }
+    }
+}
+
+// `rewrite` is the recursive function (the right operand of an operator is rewritten by a nested
+// call), so every scan that does not recurse lives in a helper of its own: they keep the frame of
+// a nesting level small, which matters for the stack budget of `Context::set_max_depth`.
 fn rewrite(src: &[u8], depth: u32, max_depth: u32) -> Result<Vec<u8>, ()> {
     if depth > max_depth {
         return Err(());
     }
-    // The C code reads a NUL terminated string; indices past the end read 0.
-    let at = |i: usize| src.get(i).copied().unwrap_or(0);
+    let at = |i: usize| byte(src, i);
     let mut buf: Vec<u8> = Vec::with_capacity(src.len() + 64);
     let mut p = 0usize;
     let mut semicnt = 0i32;
@@ -149,37 +426,11 @@ fn rewrite(src: &[u8], depth: u32, max_depth: u32) -> Result<Vec<u8>, ()> {
             }
         }
 
-        if at(p) == b'$' {
-            let c1 = at(p + 1).to_ascii_uppercase();
-            if c1 == b'X' {
-                let (v, used) = strtoul16(&src[(p + 2).min(src.len())..]);
-                p += 2 + used;
-                buf.extend_from_slice(v.to_string().as_bytes());
-                continue;
-            }
-            if at(p + 1) == b'\'' && at(p + 2) != 0 && at(p + 3) == b'\'' {
-                buf.extend_from_slice(at(p + 2).to_string().as_bytes());
-                p += 4;
-                continue;
-            }
-            if c1 == b'P' && at(p + 2).eq_ignore_ascii_case(&b'I') {
-                buf.extend_from_slice(b"3.141592653589793");
-                p += 3;
-                continue;
-            }
-            if c1 == b'E' {
-                buf.extend_from_slice(b"2.71828183");
-                p += 2;
-                continue;
-            }
-            if c1 == b'P'
-                && at(p + 2).eq_ignore_ascii_case(&b'H')
-                && at(p + 3).eq_ignore_ascii_case(&b'I')
-            {
-                buf.extend_from_slice(b"1.61803399");
-                p += 4;
-                continue;
-            }
+        if at(p) == b'$'
+            && let Some(next) = dollar_constant(src, p, &mut buf)
+        {
+            p = next;
+            continue;
         }
 
         let mut c = at(p);
@@ -193,250 +444,24 @@ fn rewrite(src: &[u8], depth: u32, max_depth: u32) -> Result<Vec<u8>, ()> {
         } else if c == b')' {
             semicnt = (semicnt - 1).max(0);
         } else if c == b';' && semicnt > 0 {
-            // `;` inside parentheses: `%` (sequencing) when the next code character starts an
-            // operand, otherwise a blank.
-            let mut q = 0usize;
-            let mut comment = 0u8;
-            let mut nc;
-            loop {
-                nc = at(p + q);
-                if nc == 0 {
-                    break;
-                }
-                if comment == 0 && nc == b'/' {
-                    if at(p + q + 1) == b'/' {
-                        comment = 1;
-                    } else if at(p + q + 1) == b'*' {
-                        comment = 2;
-                    }
-                }
-                if comment == 1 && nc == b'\n' {
-                    comment = 0;
-                } else if comment == 2 && nc == b'*' && at(p + q + 1) == b'/' {
-                    q += 1;
-                    comment = 0;
-                } else if comment == 0 && !is_space(nc) {
-                    break;
-                }
-                q += 1;
-            }
-            c = if nc != 0 && (is_alnum(nc) || matches!(nc, b'(' | b'_' | b'!' | b'$')) {
-                b'%'
-            } else {
-                b' '
-            };
+            c = paren_semicolon(src, p);
         } else if !is_space(c) && !is_alnum(c) {
             let found = SYMBOLS
                 .iter()
                 .position(|s| c == s.op[0] && (s.op[1] == 0 || at(p) == s.op[1]));
             if let Some(n) = found {
                 let sy = &SYMBOLS[n];
-
-                // Left operand: scan back over what has been written so far.
-                let l_text: Option<Vec<u8>> = if sy.lscan >= 0 {
-                    let scan = LISTS[sy.lscan as usize];
-                    let mut lsem = 0i32;
-                    let mut lp = buf.len() as isize - 1;
-                    while lp >= 0 {
-                        let ch = buf[lp as usize];
-                        if ch == b')' {
-                            lsem += 1;
-                            // A left operand nested deeper than the limit is rejected by the parser
-                            // anyway; stopping here keeps long `^` / `%` chains linear.
-                            if lsem > max_depth as i32 {
-                                return Err(());
-                            }
-                        } else if ch == b'(' {
-                            lsem -= 1;
-                            if lsem < 0 {
-                                break;
-                            }
-                        } else if lsem == 0 {
-                            if scan.is_empty() {
-                                if !is_space(ch) && !is_alnum(ch) && ch != b'_' && ch != b'.' {
-                                    break;
-                                }
-                            } else if scan.contains(&ch) {
-                                break;
-                            }
-                        }
-                        lp -= 1;
-                    }
-                    let start = (lp + 1) as usize;
-                    let text = buf.split_off(start);
-                    Some(text)
-                } else {
-                    None
-                };
+                let l_text = split_left(&mut buf, sy, max_depth)?;
                 if sy.op[1] != 0 {
                     p += 1;
                 }
-
-                // Right operand: scan forward over the source.
                 let r_begin = p;
-                let mut rp = p;
-                {
-                    let rscan = sy.rscan;
-                    let scan = LISTS[rscan as usize];
-                    let mut rsem = 0i32;
-                    let mut rq = 0i32;
-                    let mut comment = 0u8;
-                    let mut hashadch = false;
-                    let mut bracket = 0i32;
-                    while at(rp) != 0 {
-                        let ch = at(rp);
-                        if comment == 0 && ch == b'/' {
-                            if at(rp + 1) == b'/' {
-                                comment = 1;
-                            } else if at(rp + 1) == b'*' {
-                                comment = 2;
-                            }
-                        }
-                        if comment == 1 && ch == b'\n' {
-                            comment = 0;
-                        } else if comment == 2 && ch == b'*' && at(rp + 1) == b'/' {
-                            rp += 1;
-                            comment = 0;
-                        } else if comment == 0 {
-                            if ch == b'(' {
-                                hashadch = true;
-                                rsem += 1;
-                            } else if ch == b')' {
-                                rsem -= 1;
-                                if rsem < 0 {
-                                    break;
-                                }
-                            } else if rsem == 0 {
-                                if ch == b';' || ch == b',' {
-                                    break;
-                                }
-                                if rscan == 0 {
-                                    if ch == b':' {
-                                        break;
-                                    }
-                                    if !is_space(ch)
-                                        && !is_alnum(ch)
-                                        && ch != b'_'
-                                        && ch != b'.'
-                                        && hashadch
-                                    {
-                                        break;
-                                    }
-                                    if is_alnum(ch) || ch == b'_' {
-                                        hashadch = true;
-                                    }
-                                } else if rscan == 2
-                                    && ((ch == b'|' && at(rp + 1) == b'|')
-                                        || (ch == b'&' && at(rp + 1) == b'&'))
-                                {
-                                    break;
-                                } else if rscan == 3 || rscan == 4 {
-                                    if ch == b':' {
-                                        rq -= 1;
-                                    } else if ch == b'?' {
-                                        rq += 1;
-                                    }
-                                    if rq < 3 - i32::from(rscan) {
-                                        break;
-                                    }
-                                } else if rscan == 5 {
-                                    if ch == b'[' {
-                                        bracket += 1;
-                                    } else if ch == b']' {
-                                        bracket -= 1;
-                                    }
-                                    if bracket < 0 {
-                                        break;
-                                    }
-                                }
-                                if scan.contains(&ch) {
-                                    break;
-                                }
-                            }
-                        }
-                        rp += 1;
-                    }
-                }
-                let mut r_text = rewrite(&src[r_begin..rp.min(src.len())], depth + 1, max_depth)?;
+                let rp = right_end(src, p, sy.rscan);
+                let r_text = rewrite(&src[r_begin..rp.min(src.len())], depth + 1, max_depth)?;
                 p = rp;
-
-                match n {
-                    SYM_BRACKET => {
-                        let l = l_text.unwrap_or_default();
-                        let lt = trim_start(&l);
-                        let rt = trim_start(&r_text);
-                        let is_gmem = lt.len() >= 4
-                            && lt[..4].eq_ignore_ascii_case(b"gmem")
-                            && (lt.len() == 4 || is_space(lt[4]));
-                        if is_gmem {
-                            buf.extend_from_slice(b"_gmem(");
-                            if r_text.is_empty() {
-                                buf.push(b'0');
-                            } else {
-                                buf.extend_from_slice(&r_text);
-                            }
-                        } else if !rt.is_empty() && rt != b"0" {
-                            buf.extend_from_slice(b"_mem((");
-                            buf.extend_from_slice(lt);
-                            buf.extend_from_slice(b")+(");
-                            buf.extend_from_slice(rt);
-                            buf.push(b')');
-                        } else {
-                            buf.extend_from_slice(b"_mem(");
-                            buf.extend_from_slice(lt);
-                        }
-                        if at(p) == b']' {
-                            p += 1;
-                        }
-                    }
-                    SYM_NOT => {
-                        buf.extend_from_slice(b"_not(");
-                        buf.extend_from_slice(&r_text);
-                    }
-                    SYM_QUESTION => {
-                        // Split the branches at the `:` that balances the `?`.
-                        let mut qcnt = 1i32;
-                        let mut par = 0i32;
-                        let mut i = 0usize;
-                        while i < r_text.len() {
-                            match r_text[i] {
-                                b'?' => qcnt += 1,
-                                b':' => qcnt -= 1,
-                                b'(' => par += 1,
-                                b')' => par -= 1,
-                                _ => {}
-                            }
-                            if par < 0 {
-                                break;
-                            }
-                            if par == 0 && qcnt == 0 && r_text[i] == b':' {
-                                break;
-                            }
-                            i += 1;
-                        }
-                        let (t_part, f_part) = if i < r_text.len() {
-                            let f = r_text.split_off(i + 1);
-                            r_text.truncate(i);
-                            (r_text, f)
-                        } else {
-                            (r_text, Vec::new())
-                        };
-                        let t_part = trim_start(&t_part);
-                        let f_part = trim_start(&f_part);
-                        buf.extend_from_slice(b"_if(");
-                        buf.extend_from_slice(&l_text.unwrap_or_default());
-                        buf.push(b',');
-                        buf.extend_from_slice(if t_part.is_empty() { b"0" } else { t_part });
-                        buf.push(b',');
-                        buf.extend_from_slice(if f_part.is_empty() { b"0" } else { f_part });
-                    }
-                    _ => {
-                        buf.extend_from_slice(sy.func.as_bytes());
-                        buf.push(b'(');
-                        buf.extend_from_slice(&l_text.unwrap_or_default());
-                        buf.push(b',');
-                        buf.extend_from_slice(&r_text);
-                    }
+                emit_call(n, sy, &mut buf, l_text, r_text);
+                if n == SYM_BRACKET && at(p) == b']' {
+                    p += 1;
                 }
                 c = b')';
             }

@@ -16,7 +16,24 @@ pub enum Change {
     Soft { seconds: f64 },
 }
 
+/// The result of [`PresetPreparer::prepare`], handed back to [`Visualizer::load_prepared`] of the visualizer it came
+/// from.
+pub type Prepared = Box<dyn std::any::Any + Send>;
+
+/// The CPU part of loading a preset, detached from the visualizer so a worker thread can run it.
+pub trait PresetPreparer: Send {
+    fn prepare(&self, bytes: &[u8], name: &str) -> Result<Prepared, String>;
+}
+
 pub trait Visualizer {
+    /// A detached preparer for [`Visualizer::load_prepared`]; `None` when the visualizer has nothing to prepare.
+    fn preparer(&self) -> Option<Box<dyn PresetPreparer>> {
+        None
+    }
+    /// Commit what a preparer of this visualizer returned, like [`Visualizer::load_preset`] of the same bytes.
+    fn load_prepared(&mut self, _prepared: Prepared, _change: Change) -> Result<(), String> {
+        Err("this visualizer prepares nothing".into())
+    }
     /// Load a `.milk` preset (raw bytes, `name` = display name). An `Err` means "skip this one".
     fn load_preset(&mut self, bytes: &[u8], name: &str, change: Change) -> Result<(), String>;
     /// Show something alive although no preset could be loaded (the engine's built-in idle preset);

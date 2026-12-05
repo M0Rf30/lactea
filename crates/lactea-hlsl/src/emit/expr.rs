@@ -82,10 +82,11 @@ impl Tr<'_> {
 
     pub fn expr(&mut self, e: &Expr) -> R<V> {
         let v = self.expr_value(e)?;
-        match self.fold_roots.get(&(e as *const Expr as usize)).cloned() {
-            Some(spec) => Ok(self.read_folds(v, &spec)),
-            None => Ok(v),
-        }
+        let v = match self.fold_roots.get(&(e as *const Expr as usize)).cloned() {
+            Some(spec) => self.read_folds(v, &spec),
+            None => v,
+        };
+        Ok(self.limit_paren_depth(v))
     }
 
     /// `v` with the components `spec` lists replaced by their interpolated fold (see `fold.rs`).
@@ -138,11 +139,10 @@ impl Tr<'_> {
                 self.unary(*op, v)
             }
             Expr::Binary(op, a, b) => {
-                if matches!(op, BinOp::And | BinOp::Or) && self.has_se(b) {
+                if self.is_short_circuit(*op, b) {
                     return self.short_circuit(*op, a, b);
                 }
-                let vs = self.eval_args(&[a, b])?;
-                self.binary(*op, vs[0].clone(), vs[1].clone())
+                self.binary_chain(e)
             }
             Expr::Assign(op, l, r) => self.assign(e, *op, l, r),
             Expr::IncDec { inc, prefix, e } => {
@@ -218,6 +218,70 @@ impl Tr<'_> {
             }
             Expr::InitList(_) => terr("initializer list in expression context"),
         }
+    }
+
+    fn is_short_circuit(&self, op: BinOp, rhs: &Expr) -> bool {
+        matches!(op, BinOp::And | BinOp::Or) && self.has_se(rhs)
+    }
+
+    /// Emit a left-nested `Binary` tree (`a + b + c + ...`) without recursing along its spine: its depth is only
+    /// bounded by the parser's expression height cap, far deeper than a native call stack should follow.
+    /// Operand order and freezing match [`Self::eval_args`] applied node by node.
+    fn binary_chain(&mut self, top: &Expr) -> R<V> {
+        let mut spine: Vec<(&Expr, BinOp, &Expr)> = Vec::new();
+        let mut cur = top;
+        while let Expr::Binary(op, a, b) = cur
+            && (spine.is_empty() || !self.is_short_circuit(*op, b))
+        {
+            spine.push((cur, *op, b));
+            cur = a;
+        }
+        let mut acc = self.expr(cur)?;
+        let last = spine.len() - 1;
+        for (k, (node, op, b)) in spine.into_iter().rev().enumerate() {
+            if self.has_se(b) {
+                acc = self.freeze(acc);
+            }
+            let bv = self.expr(b)?;
+            acc = self.binary(op, acc, bv)?;
+            if k < last {
+                // `expr` does this for the outermost node
+                if let Some(spec) = self
+                    .fold_roots
+                    .get(&(node as *const Expr as usize))
+                    .cloned()
+                {
+                    acc = self.read_folds(acc, &spec);
+                }
+                acc = self.limit_paren_depth(acc);
+            }
+        }
+        Ok(acc)
+    }
+
+    /// Bind `v` to a `let` once its text nests parentheses deeper than naga's WGSL front end follows
+    /// (about 190 chained operators fail); shallower values are left inline.
+    pub fn limit_paren_depth(&mut self, v: V) -> V {
+        const MAX_INLINE_DEPTH: usize = 32;
+        // cheap pre-filter: a string this short cannot nest that deep
+        if v.s.len() <= MAX_INLINE_DEPTH * 2 {
+            return v;
+        }
+        let (mut depth, mut max) = (0usize, 0usize);
+        for c in v.s.bytes() {
+            match c {
+                b'(' | b'[' => {
+                    depth += 1;
+                    max = max.max(depth);
+                }
+                b')' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if max > MAX_INLINE_DEPTH {
+            return self.bind(v);
+        }
+        v
     }
 
     fn index_str(&mut self, i: &Expr) -> R<String> {
@@ -390,8 +454,16 @@ impl Tr<'_> {
                     }
                 };
                 let (ta, tb) = (target(&a.ty), target(&b.ty));
-                let sa = self.conv(&a, &ta)?;
+                let mut sa = self.conv(&a, &ta)?;
                 let mut sb = self.conv(&b, &tb)?;
+                // WGSL const-evaluation rejects a literal operation that overflows `f32` (`1e30 * 1e30`); HLSL gives inf
+                if rt.dim() == 1 && rt.sc() == Some(Sc::F) && literal_overflows(op, &sa, &sb) {
+                    let w = wgsl_ty(&rt);
+                    let (x, y) = (self.fresh("ovf"), self.fresh("ovf"));
+                    self.line(format!("var {x}: {w} = {sa};"));
+                    self.line(format!("var {y}: {w} = {sb};"));
+                    (sa, sb) = (x, y);
+                }
                 let zero_div = matches!(op, Div | Rem)
                     && (sb == "0.0f" || (sb.starts_with("vec") && sb.ends_with("(0.0f)")));
                 // projectM: the GL compiler folds `0 * x` first and then evaluates the literal `0 / 0` to NaN, while the
@@ -985,4 +1057,25 @@ fn literal_has_zero(s: &str) -> bool {
     } else {
         lit(s) == Some(0.0)
     }
+}
+
+/// Whether `sa op sb`, both plain float literals, overflows `f32` to infinity.
+fn literal_overflows(op: BinOp, sa: &str, sb: &str) -> bool {
+    let lit = |a: &str| -> Option<f32> {
+        let mut a = a.trim();
+        while a.starts_with('(') && a.ends_with(')') {
+            a = a[1..a.len() - 1].trim();
+        }
+        a.strip_suffix('f').unwrap_or(a).parse::<f32>().ok()
+    };
+    let (Some(a), Some(b)) = (lit(sa), lit(sb)) else {
+        return false;
+    };
+    let r = match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        _ => return false,
+    };
+    r.is_infinite() && a.is_finite() && b.is_finite()
 }

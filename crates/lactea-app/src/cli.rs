@@ -93,6 +93,26 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
+/// `--flash-limit RATE`: a positive finite rate.
+fn parse_flash_limit(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err("must be a positive number".into())
+    }
+}
+
+/// `--render-scale F`: a number the engine clamps to 0.25..=2.
+fn parse_render_scale(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err("must be a positive number".into())
+    }
+}
+
 /// `--mesh WxH`: the engine's warp mesh needs even cell counts of at least 2 each.
 fn parse_mesh(s: &str) -> Result<(u32, u32), String> {
     let (w, h) = parse_size(s)?;
@@ -190,6 +210,19 @@ pub struct Args {
     /// Engine: warp mesh cells (both even, at least 2).
     #[arg(long, default_value = "48x36", value_parser = parse_mesh, value_name = "WxH")]
     pub mesh: (u32, u32),
+
+    /// Engine: photosensitivity limit, the largest change per second of any colour channel of any pixel (full range
+    /// per second; 0.6 keeps flashes of 3 Hz or more within 10 %). Off by default. Reduces the risk, no guarantee.
+    #[arg(long, value_name = "RATE", value_parser = parse_flash_limit)]
+    pub flash_limit: Option<f32>,
+
+    /// Engine: render the feedback chain at this multiple of the window size (0.25..=2, default 1) and upsample.
+    #[arg(long, default_value_t = 1.0, value_parser = parse_render_scale, value_name = "F")]
+    pub render_scale: f32,
+
+    /// Engine: keep the picture (resampled) when the window is resized instead of restarting from black.
+    #[arg(long)]
+    pub keep_feedback_on_resize: bool,
 
     /// Audio capture backend. auto: PipeWire (the default sink's monitor) on Linux when it is
     /// available, otherwise cpal; with cpal, auto records what plays on the default output

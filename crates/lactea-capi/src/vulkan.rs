@@ -478,6 +478,9 @@ mod imp {
         frame: u32,
         wait: bool,
     ) -> LacteaStatus {
+        if let Err(status) = crate::check_finite(&[("time", time)]) {
+            return status;
+        }
         let Some(format) = e.vulkan.as_ref().map(|v| v.format) else {
             return fail(LacteaStatus::InvalidArgument, "not a Vulkan engine");
         };

@@ -94,6 +94,16 @@ pub(crate) enum BinOp {
     BitAndNs,
 }
 
+/// One link of a `Node::Chain`: the operator applied to the running value and the next operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Bin(BinOp),
+    /// `&&` (`ns`: ns-eel2 truthiness); the operand is only evaluated when the value is true.
+    And(bool),
+    /// `||`; the operand is only evaluated when the value is false.
+    Or(bool),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AssignOp {
     Add,
@@ -123,6 +133,14 @@ pub(crate) enum Node {
         op: BinOp,
         args: Box<[Node; 2]>,
         defer: bool,
+    },
+    /// `first op0 r0 op1 r1 ...` evaluated left to right: the flattened left spine of
+    /// non-deferred `Bin` / `And` / `Or` nodes, so a long `a+b-c+...` is a loop, not a deep tree.
+    /// `first` is never a spine node (it would be absorbed), and no step defers: only a
+    /// place-returning first operand can, and the spine operands are plain values.
+    Chain {
+        first: Box<Node>,
+        rest: Vec<(Step, Node)>,
     },
     /// `ns`: ns-eel2 truthiness (`|x| >= 1e-5`) instead of projectm-eval's.
     And(Box<[Node; 2]>, bool),
@@ -196,7 +214,12 @@ impl Node {
     pub(crate) fn is_place(&self) -> bool {
         !matches!(
             self,
-            Node::Const(_) | Node::Un(..) | Node::Bin { .. } | Node::And(..) | Node::Or(..)
+            Node::Const(_)
+                | Node::Un(..)
+                | Node::Bin { .. }
+                | Node::Chain { .. }
+                | Node::And(..)
+                | Node::Or(..)
         )
     }
 

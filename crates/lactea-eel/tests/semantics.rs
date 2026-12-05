@@ -255,19 +255,168 @@ fn programs_are_bound_to_their_context() {
     assert_eq!(a.try_run(&p), Some(1.0));
 }
 
-#[test]
-fn deep_nesting_is_rejected_not_overflowed() {
-    // The parser recurses up to `max_depth` (1000) levels; an unoptimised (debug) build needs more
-    // than the 2 MiB default stack of a test thread for that, so run on an explicit 32 MiB one.
+/// Runs `f` on a 256 KiB thread, the stack the default nesting limit is sized for (an unoptimised
+/// build included): an overflow aborts the whole test process.
+fn on_small_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
-        .stack_size(32 << 20)
-        .spawn(|| {
-            let src = format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000));
-            assert!(ctx().compile(&src).is_err());
-            let chain = (0..1500).map(|_| "a").collect::<Vec<_>>().join("+");
-            assert!(ctx().compile(&chain).is_err());
-        })
+        .stack_size(256 << 10)
+        .spawn(f)
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Source of `n` levels of one nesting construct around `x`.
+fn nested(pre: &str, suf: &str, n: usize) -> String {
+    format!("y={}x{};", pre.repeat(n), suf.repeat(n))
+}
+
+#[test]
+fn deep_nesting_is_rejected_not_overflowed() {
+    on_small_stack(|| {
+        let n = 100_000;
+        for src in [
+            format!("y={}1{};", "(".repeat(n), ")".repeat(n)),
+            format!("y={}1;", "-".repeat(n)),
+            format!("y={}1;", "x=".repeat(n)),
+            format!("y={}1{};", "sin(".repeat(n), ")".repeat(n)),
+            format!("y={}1{};", "x[".repeat(n), "]".repeat(n)),
+            format!("y={}1{};", "1?".repeat(n), ":2".repeat(n)),
+            format!("y=1{};", "+(1".repeat(n)),
+        ] {
+            assert!(ctx().compile(&src).is_err(), "{}", &src[..20]);
+        }
+    });
+}
+
+/// A program nested right up to the default limit compiles, runs and drops on a 256 KiB thread
+/// (every recursive pass: parser, lowering, interpreter, drop), and the limit is not so low that
+/// real presets (10-30 levels) would hit it.
+#[test]
+fn programs_at_the_nesting_limit_fit_a_small_stack() {
+    on_small_stack(|| {
+        let kinds = [
+            ("(", ")"),
+            ("-", ""),
+            ("!", ""),
+            ("sin(", ")"),
+            ("sqr(", ")"),
+            ("if(1,", ",2)"),
+            ("if(1,x=", ",2)"),
+            ("x=", ""),
+            ("x[", "]"),
+            ("x[1+", "]"),
+            ("loop(1,", ")"),
+            ("while(", ")"),
+            ("exec3(1,2,", ")"),
+            ("exec2(1,", ")"),
+            ("(x=1;", ")"),
+            ("sin(x=1;", ")"),
+            ("2^(", ")"),
+            ("1+(", ")"),
+            ("1?", ":2"),
+            ("-sin(x+(", "))"),
+        ];
+        for (pre, suf) in kinds {
+            let mut n = 200;
+            let (mut c, p) = loop {
+                let mut c = ctx();
+                if let Ok(p) = c.compile(&nested(pre, suf, n)) {
+                    break (c, p);
+                }
+                n -= 1;
+            };
+            // A repetition can add several levels (`-sin(x+(` is four).
+            assert!(n >= 10, "{pre}: default limit too low ({n} repetitions)");
+            c.run(&p);
+        }
+    });
+}
+
+/// Source of a program setting up a few variables and assigning `y = first <n x term>`.
+fn chain(first: &str, term: &str, n: usize) -> String {
+    format!("x=0.1; z=0; t=1; c=0; y={first}{};", term.repeat(n))
+}
+
+fn run_var(src: &str, name: &str) -> f64 {
+    let mut c = ctx();
+    let p = c.compile(src).unwrap_or_else(|e| panic!("{e}"));
+    c.run(&p);
+    let v = c.var(name);
+    c.get(v)
+}
+
+/// A flat left-associative chain is not nesting, and it evaluates left to right in plain f64
+/// arithmetic, bit for bit.
+#[test]
+fn long_left_chains_compile_and_evaluate_left_to_right() {
+    on_small_stack(|| {
+        let n = 5000;
+        let mut sum = 1.0f64;
+        for _ in 0..n {
+            sum += 0.1;
+        }
+        assert_eq!(run_var(&chain("1", "+x", n), "y").to_bits(), sum.to_bits());
+
+        // Two precedence levels: the multiplicative terms are operands of the additive spine.
+        let mut mixed = 1.0f64;
+        for _ in 0..n / 2 {
+            mixed += 0.1 * 3.0;
+            mixed -= 0.1 / 7.0;
+        }
+        assert_eq!(
+            run_var(&chain("1", "+x*3-x/7", n / 2), "y").to_bits(),
+            mixed.to_bits()
+        );
+
+        // Comparison and bitwise operators take the generic step: `|` binds below `+`, so this
+        // is 1 | 2 | 2 | ... | 1 = 3.
+        assert_eq!(run_var(&chain("0", "+below(x,1)|1", n), "y"), 3.0);
+
+        // A spine in the slow-path interpreter (`exec3` is never lowered) and as an operand of
+        // another chain.
+        let slow = format!("x=0.1; y=exec3(1,2,1{});", "+x".repeat(n));
+        assert_eq!(run_var(&slow, "y").to_bits(), sum.to_bits());
+        let nested = format!("x=0.1; y=1{}+(1{});", "+x".repeat(n), "+x".repeat(n));
+        assert_eq!(run_var(&nested, "y").to_bits(), (sum + sum).to_bits());
+    });
+}
+
+/// `&&` / `||` chains flatten too and keep short-circuiting: operands after the decisive one
+/// are not evaluated.
+#[test]
+fn long_logic_chains_short_circuit() {
+    on_small_stack(|| {
+        let n = 3000;
+        assert_eq!(run_var(&chain("t", "&&t", n), "y"), 1.0);
+        assert_eq!(run_var(&chain("z", "||z", n), "y"), 0.0);
+        assert_eq!(run_var(&chain("z", "||t", n), "y"), 1.0);
+        // The first operand decides, so no `c=c+1` runs.
+        assert_eq!(run_var(&chain("z&&(c=c+1)", "&&(c=c+1)", n), "c"), 0.0);
+        // The first true operand stops the `||` chain after exactly one increment.
+        assert_eq!(run_var(&chain("z||(c=c+1)", "||(c=c+1)", n), "c"), 1.0);
+        // Mixed with a bitwise spine below.
+        assert_eq!(run_var(&chain("t", "&&t||z&&t", n), "y"), 1.0);
+    });
+}
+
+/// The first operand of a chain keeps the deferred read of projectm-eval (`x + (x = 2)` reads `x`
+/// after the assignment), and the spine continues from its value.
+#[test]
+fn chain_keeps_a_deferred_first_operand() {
+    on_small_stack(|| {
+        let src = format!("x=1; y=x+(x=2){};", "+x".repeat(40));
+        assert_eq!(run_var(&src, "y"), 4.0 + 40.0 * 2.0);
+    });
+}
+
+/// Nesting that is not a left spine still counts: a right-nested sum of the same length is
+/// rejected, not recursed into.
+#[test]
+fn right_nested_sums_are_still_nesting() {
+    on_small_stack(|| {
+        let n = 5000;
+        let src = format!("y=1{};", "+(1+x".repeat(n)) + &")".repeat(n);
+        assert!(ctx().compile(&src).is_err());
+    });
 }

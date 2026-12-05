@@ -35,7 +35,7 @@ every column below headed "MilkDrop 2" applies to it too, and its own difference
 | Custom-wave point position | `static_cast<float>((x*2-1) * invAspectX)`: the product in double, one rounding (`wave_point_f64_aspect`) | `(float)(x*2-1) * invAspectX`: rounded before the float product |
 | Motion vectors (geometry) | mirrored, half-float prev-UV lookup, stale vertex slots draw from bottom-left | MD2 `ReversePropagatePoint` |
 | No-shader composite quad diagonal | TR–BL (strip TL,TR,BL,BR) | triangles (0,1,2),(2,1,3) |
-| Main waveform | `Waveforms/*.cpp` (240/÷3 samples, per-mode channels, 512-slot smoothing, modes 0–15) | `DrawWave` port (modes 0–8) |
+| Main waveform | `Waveforms/*.cpp` (240/÷3 samples, per-mode channels, 512-slot smoothing, modes 0–15) | `DrawWave` port (modes 0–8; 9–17 under `md2_wave_modes_9_17`, see the row "Main waveform modes") |
 | Per-pixel `ang` on the centre row | `-π` (`-atan2f`) | `+π` (seam-patched) |
 | Comp mesh UV | `+0.5/size` | exact |
 | Warp-shader `VsOut.diffuse` | `(decay, decay, decay, 1)` | `(1, 1, 1, 1)` |
@@ -53,6 +53,8 @@ every column below headed "MilkDrop 2" applies to it too, and its own difference
 | `shapecode_N_image` (`custom_shape_image`) | read (projectM addition) | not a key; the line stays in `Preset::extra` |
 | Linear ops on interpolated shader inputs (`gl_varying_fold`) | Mesa moves `input ± uniform/const` (and a few other linear ops) of the warp / comp fragment shader into the vertex stage and interpolates the result; the translator emits those values (`CompiledShader::folds`) and the renderer delivers them as extra varyings `fold{j}` (mesh and GPU-warp vertex stages) | added per pixel from the interpolated input (about 1 ulp apart) |
 | Shader products and division (`d3d9_float_rules`) | binary `*` is hlslparser's `mult()` (0 when a factor is 0); `*=`, `mul()`, `dot`, `lerp`, `mad` and `/` are IEEE, so `0 / 0` is NaN and the pixel turns black | D3D9 `mul` / `mad` / `dp*` / `lrp` give 0 when a factor is 0, also against Inf / NaN, and `a / b` is `a * rcp(b)`: `0 / 0` is 0 (`MilkDrop2077 - 02_MW_new01B`, `Rainbow Attack NEON`: `3*q22/cross` with unset `q22..q24`). Matrix products and the other intrinsics stay IEEE |
+| `asin` / `acos` outside `[-1, 1]` | DX9-like polynomial (hlslparser's GLSL generator, `projectm_flavor`) | the same polynomial under `d3d9_float_rules`: it approximates D3D9 SM3, which MD2 / MD3 run on (no separate rule field) |
+| Shader edge cases under D3D9 rules (`d3d9_float_rules`) | `normalize(0)` NaN, `atan2(0, 0)` and `smoothstep` with `e0 > e1` are whatever the GPU gives | `normalize(0)` is the zero vector, `atan2(0, 0)` is 0, `smoothstep(e0, e1, x)` is `t = saturate((x - e0) / (e1 - e0)); t * t * (3 - 2t)` |
 | Final shader output alpha (`wrapped_hlsl` projectM flavour) | the generated shader ends with `float4(ret.xyz, 1.0)` (`MilkdropShader.cpp:468`): alpha 1 | `float4(ret.xyz, _vDiffuse.w)`, the interpolated vertex alpha |
 | `noisevol_*` texture content (`noisevol_row_stride`) | the cubic smoothing addresses slice `z` with `z * size` (projectM bug, `MilkdropNoise.cpp:199,225,252-261`) | `z * size * size` (`plugin.cpp:3031-3072`) |
 | Shader `time` (`_c2.x`) wrap (`shader_time_wrap`) | wrapped modulo 10000 (`MilkdropShader.cpp:168`) | the raw time (`milkdropfs.cpp:5289`); MilkDrop 3 wraps like projectM |
@@ -96,7 +98,7 @@ Details and verification in [`md3.md`](md3.md).
 
 | Item | projectM (default) | MilkDrop 2 | MilkDrop 3 |
 |---|---|---|---|
-| Main waveform modes (`md3_wave_modes`) | projectM's 16 `WaveformMode`s (`% 16`, preset's initial value) | `wavegen::main_wave_geometry` port: modes 0..8 (`% 18`), left+right averaged in most modes; 9..17 draw nothing | 17 modes `0..=16` selected by the C remainder `(int)wave_mode % 17`; one channel per formula (`wavegen_md3`); mode 9 has a zero second strip, 13 reads the spectrum past the right channel, 14 halves `rad` / `ang`, 16 is the triangle spinning with `-0.2 t`; BeatDrop's mode 17 is mode 0; a negative remainder draws 480 zero vertices |
+| Main waveform modes (`md3_wave_modes`) | projectM's 16 `WaveformMode`s (`% 16`, preset's initial value) | `wavegen::main_wave_geometry` port of `DrawWave` (`% 18`), left+right averaged in most modes: modes 0..8, and 9..17 under `md2_wave_modes_9_17` (BeatDrop's list: mode 9 has a zero second strip, 13 and 14 read the spectrum / right channel past the end of the arrays, 14 does not halve `rad` / `ang` (the source compares `ang == ang/2`), 16 is the triangle, 17 fireworks whose fade compounds per particle); `Compat::ProjectM` draws nothing for 9..17 | 17 modes `0..=16` selected by the C remainder `(int)wave_mode % 17`; one channel per formula (`wavegen_md3`); mode 9 has a zero second strip, 13 reads the spectrum past the right channel, 14 halves `rad` / `ang`, 16 is the triangle spinning with `-0.2 t`; BeatDrop's mode 17 is mode 0; a negative remainder draws 480 zero vertices |
 | Custom-shape `sides` (`max_shape_sides`) | `3..=100` | `3..=100` | `3..=500` (`sides + 2` fan vertices) |
 | Warp `sin` / `cos` terms (`md3_warp_skip_tiny`) | always added (GPU vertex shader) | always added | added only if `\|warp\| > 0.0001` |
 | Borders during a preset blend (`md3_border_gate`, `EngineConfig::md3_disable_box`) | drawn | drawn | not drawn while blending when `DisableBox` is on (default), and never while a `.milk2` is on screen (also with `DisableBox` off) |
@@ -142,7 +144,7 @@ Details and verification in [`md3.md`](md3.md).
 | `gmegabuf`, `reg00..reg99` | per preset, 8M entries, out of range reads 0 | one 1,048,576-entry array that wraps, shared by all presets and never cleared; registers shared by all presets |
 | `memcpy`, `memset` | `trunc(x + 0.0001)` | `trunc(x)` |
 | Callable functions | table plus `_add _sub _mul _div _neg`, bare `gmem` is a keyword | the 53-entry table only; a bare `gmem` is a variable |
-| Code that fails to compile (`md3_drop_failed_code`) | the preset is rejected (`EngineError::Compile`; BeatDrop itself drops the part) | the part is dropped with a warning and the preset loads; a failed init leaves `q` at 0. Sprite code and both halves of a `.milk2` follow the same rule (and the same dialect) |
+| Code that fails to compile (`drop_failed_code`) | the part is dropped with a warning and the preset loads (MilkDrop 2 `RecompileExpressions` and projectM master 5661e7b do the same; the pinned oracle 7b6b04d still rejects the preset, so such presets are outside the comparable set); a failed init leaves `q` (wave / shape: `t`) at 0 | the same in every mode. Sprite code and both halves of a `.milk2` follow the same rule (and the same dialect). Under `--compat auto` a preset projectM would drop parts of is first tried under MilkDrop 2 (an identifier split over two lines compiles there); only when neither mode compiles everything is it loaded under projectM with the parts dropped |
 
 ### Double presets (`.milk2`) and blend patterns
 
@@ -167,6 +169,6 @@ Details and verification in [`md3.md`](md3.md).
 | Preset sprite (`md3_preset_sprites`): `[SPRITE1_BEGIN]` block, one image, 11 blend modes, layers 0..4 | the block is ignored (projectM, MD2: no preset sprites) | the sprite is loaded with the preset and drawn every frame ([`md3.md`](md3.md#sprites)) |
 | Sprite burn in layers 1..4 (`md3_sprite_burn_twice`) | n/a | a burning sprite is drawn twice into the feedback image: `SpriteBurn=1` (every pack preset) makes additive / alpha sprites twice as strong as `SpriteBurn=0`. Measured against MD3 under Wine (spec open question 1) |
 | Sprite `progress` variable | n/a | the blend's progress (`m_pState->m_fBlendProgress`: `blending_progress` in a steady `.milk2`), 1 when no blend runs (inferred: MD3 leaves the value just above 1); not the preset progress |
-| Sprite code that does not compile | n/a | the code is not executed (MD3 is silent), the sprite is still drawn: the same rule as `md3_drop_failed_code`; a warning is reported |
+| Sprite code that does not compile | n/a | the code is not executed (MD3 is silent), the sprite is still drawn: the same rule as `drop_failed_code`; a warning is reported |
 | Shader textures from GIF / `sprites` / `gifs` (`md3_gif_textures`) | `sampler_<name>` searched in the texture folders with `jpg jpeg dds png tga bmp dib`; a still image | also `.jfif` / `.gif`, folders `textures`, `sprites`, `gifs`; an animated GIF shows frame `fmod(time, total)` of its delays |
 | Animated image provider API | `TextureProvider::load` returns one still image | `load_md3_texture` / `load_sprite` may return `Media::Animated` (frames + delays); hosts decode GIFs with `lactea::decode_gif` (GIF89a disposal) |

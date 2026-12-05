@@ -350,3 +350,63 @@ fn projectm_flavour_rejects_unreadable_files() {
     // MD2 truncates at NUL instead of failing
     assert!(Preset::parse(b"zoom=1.0\nbad\0\n").is_ok());
 }
+
+#[test]
+fn md2_flavour_and_md3_imports_cap_the_input_size() {
+    const LIMIT: usize = 16 << 20;
+    let mut big = b"zoom=1.5\n".to_vec();
+    big.resize(LIMIT, b'\n');
+    assert_eq!(Preset::parse(&big).unwrap().base.zoom, 1.5);
+    big.push(b'\n');
+    assert_eq!(Preset::parse(&big), Err(ParseError::TooLarge));
+    let mut preset = Preset::default();
+    assert_eq!(
+        import_wave_file(&mut preset, 0, &big),
+        Err(ParseError::TooLarge)
+    );
+    assert_eq!(
+        import_shape_file(&mut preset, 0, &big),
+        Err(ParseError::TooLarge)
+    );
+}
+
+#[test]
+fn many_lines_parse_in_linear_time() {
+    use std::fmt::Write as _;
+    // 200k entries before the keys the importer looks up: every lookup falls back to the search
+    // from the top, which must not be a scan of all entries.
+    let mut text = String::new();
+    for i in 0..200_000 {
+        let _ = writeln!(text, "junk{i}=1");
+    }
+    text.push_str("zoom=1.5\nrot=0.25\nzoom=9\n");
+    let start = std::time::Instant::now();
+    let d = p(&text);
+    assert_eq!(d.base.zoom, 1.5, "first duplicate wins");
+    assert_eq!(d.base.rot, 0.25);
+    assert_eq!(d.extra.len(), 200_000);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn extra_splits_lines_like_the_importer() {
+    // A bare CR ends a line for the importer, so `extra` must see the same lines: the old
+    // split on `\n` alone saw one line and dropped `my_key`.
+    let d = Preset::parse(b"fDecay=0.5\rmy_key=7\rzoom=1.25\r").unwrap();
+    assert_eq!(d.base.decay, 0.5);
+    assert_eq!(d.extra, vec![("my_key".to_string(), "7".to_string())]);
+    // CRLF and mixed endings give the same keys.
+    let d = Preset::parse(b"my_key=7\r\nother 8\n\rlast=9\r\n").unwrap();
+    assert_eq!(
+        d.extra,
+        vec![
+            ("my_key".to_string(), "7".to_string()),
+            ("other".to_string(), "8".to_string()),
+            ("last".to_string(), "9".to_string()),
+        ]
+    );
+}

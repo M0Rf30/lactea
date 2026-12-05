@@ -13,7 +13,19 @@ pub struct Parser {
     /// Parse like projectM's hlslparser (see [`Parser::bin_expr`]): `(float2(..) ..)` priority reset, casts swallow the
     /// rest of the expression, `?:` arms are binary expressions. Off = textbook HLSL precedence.
     pub pm_flavor: bool,
+    /// Current recursion depth of the nesting constructs (see [`MAX_NEST`]).
+    depth: usize,
 }
+
+/// Deepest nesting the parser follows (parentheses, calls, prefix operators, blocks, initializer lists, `?:` arms).
+/// Real shaders nest about 10-30 levels; the cap keeps the recursive descent, drop glue and every later AST walk
+/// inside a small thread stack.
+const MAX_NEST: usize = 128;
+/// Tallest expression tree accepted. Left-associative chains (`a+b+c+...`) are built by a loop, not by recursion, so
+/// they need their own bound: later passes walk the tree recursively.
+const MAX_EXPR_HEIGHT: usize = 512;
+/// Largest array extent; MilkDrop shaders use arrays of a few elements.
+const MAX_ARRAY_LEN: i64 = 4096;
 
 type R<X> = Result<X, TranslateError>;
 
@@ -58,6 +70,7 @@ impl Parser {
             typedefs: HashMap::new(),
             prog: Program::default(),
             pm_flavor: false,
+            depth: 0,
         }
     }
 
@@ -111,6 +124,17 @@ impl Parser {
             }
             None => perr(format!("expected identifier, found {}", self.describe())),
         }
+    }
+
+    /// Run `f` one nesting level deeper, failing instead of recursing past [`MAX_NEST`].
+    fn nested<X>(&mut self, f: impl FnOnce(&mut Self) -> R<X>) -> R<X> {
+        if self.depth >= MAX_NEST {
+            return perr("nesting too deep");
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     fn type_of_name(&self, n: &str) -> Option<Ty> {
@@ -168,25 +192,34 @@ impl Parser {
             let sc = self.ident()?;
             let sc = builtin_type(&sc).and_then(|t| t.sc()).unwrap_or(Sc::F);
             self.expect(",")?;
-            let n = self.int_lit()?;
+            let n = self.dim_lit()?;
             self.expect(">")?;
-            return Ok(Some(Ty::vec(sc, n as u8)));
+            return Ok(Some(Ty::vec(sc, n)));
         }
         if name == "matrix" && self.is_p_at(1, "<") {
             self.i += 2;
             self.ident()?;
             self.expect(",")?;
-            let r = self.int_lit()?;
+            let r = self.dim_lit()?;
             self.expect(",")?;
-            let c = self.int_lit()?;
+            let c = self.dim_lit()?;
             self.expect(">")?;
-            return Ok(Some(Ty::Mat(r as u8, c as u8)));
+            return Ok(Some(Ty::Mat(r, c)));
         }
         if let Some(t) = self.type_of_name(&name) {
             self.i += 1;
             return Ok(Some(t));
         }
         Ok(None)
+    }
+
+    /// Vector/matrix extent: HLSL has 1 to 4 components per axis.
+    fn dim_lit(&mut self) -> R<u8> {
+        let v = self.int_lit()?;
+        match u8::try_from(v) {
+            Ok(n @ 1..=4) => Ok(n),
+            _ => perr(format!("vector/matrix dimension {v} out of range 1..=4")),
+        }
     }
 
     fn int_lit(&mut self) -> R<i64> {
@@ -352,10 +385,13 @@ impl Parser {
             let n = if self.is_p("]") {
                 0
             } else {
-                self.const_int_expr()?
+                match self.const_int_expr()? {
+                    n @ 1..=MAX_ARRAY_LEN => n,
+                    n => return perr(format!("array size {n} outside 1..={MAX_ARRAY_LEN}")),
+                }
             };
             self.expect("]")?;
-            dims.push(n.max(0) as usize);
+            dims.push(n as usize);
         }
         let mut t = ty;
         for d in dims.into_iter().rev() {
@@ -373,14 +409,14 @@ impl Parser {
                 Expr::Binary(op, a, b) => {
                     let (a, b) = (ev(a)?, ev(b)?);
                     match op {
-                        BinOp::Add => a + b,
-                        BinOp::Sub => a - b,
-                        BinOp::Mul => a * b,
-                        BinOp::Div if b != 0 => a / b,
+                        BinOp::Add => a.checked_add(b)?,
+                        BinOp::Sub => a.checked_sub(b)?,
+                        BinOp::Mul => a.checked_mul(b)?,
+                        BinOp::Div if b != 0 => a.checked_div(b)?,
                         _ => return None,
                     }
                 }
-                Expr::Unary(UnOp::Neg, a) => -ev(a)?,
+                Expr::Unary(UnOp::Neg, a) => ev(a)?.checked_neg()?,
                 _ => return None,
             })
         }
@@ -415,6 +451,10 @@ impl Parser {
     }
 
     fn init_list(&mut self) -> R<Expr> {
+        self.nested(Self::init_list_inner)
+    }
+
+    fn init_list_inner(&mut self) -> R<Expr> {
         self.expect("{")?;
         let mut v = Vec::new();
         while !self.is_p("}") {
@@ -450,7 +490,20 @@ impl Parser {
             None => return false,
         };
         if MODIFIERS.contains(&n) {
-            return true;
+            // Words like `sample` or `linear` are ordinary identifiers in hlslparser / D3DX
+            // (`sample.y = 1;`): a modifier run starts a declaration only when a type follows it.
+            let mut j = 1;
+            while self
+                .peek_at(j)
+                .and_then(|t| t.ident())
+                .is_some_and(|w| MODIFIERS.contains(&w))
+            {
+                j += 1;
+            }
+            return self
+                .peek_at(j)
+                .and_then(|t| t.ident())
+                .is_some_and(|w| self.type_of_name(w).is_some() || w == "vector" || w == "matrix");
         }
         if self.type_of_name(n).is_some()
             || ((n == "vector" || n == "matrix") && self.is_p_at(1, "<"))
@@ -490,6 +543,10 @@ impl Parser {
     }
 
     fn stmt(&mut self) -> R<Stmt> {
+        self.nested(Self::stmt_inner)
+    }
+
+    fn stmt_inner(&mut self) -> R<Stmt> {
         self.skip_attrs();
         if self.eat(";") {
             return Ok(Stmt::Empty);
@@ -602,16 +659,29 @@ impl Parser {
     pub fn expr(&mut self) -> R<Expr> {
         let e = self.assign_expr()?;
         if self.is_p(",") {
-            let mut v = vec![e];
-            while self.eat(",") {
-                v.push(self.assign_expr()?);
-            }
-            return Ok(Expr::Comma(v));
+            return self.comma_rest(e);
         }
         Ok(e)
     }
 
+    #[inline(never)]
+    fn comma_rest(&mut self, first: Expr) -> R<Expr> {
+        let mut v = vec![first];
+        while self.eat(",") {
+            v.push(self.assign_expr()?);
+        }
+        Ok(Expr::Comma(v))
+    }
+
     fn assign_expr(&mut self) -> R<Expr> {
+        let e = self.nested(Self::assign_expr_inner)?;
+        if e.taller_than(MAX_EXPR_HEIGHT) {
+            return perr("nesting too deep");
+        }
+        Ok(e)
+    }
+
+    fn assign_expr_inner(&mut self) -> R<Expr> {
         let l = self.bin_expr(0)?;
         let op = match self.peek() {
             Some(Tok { t: T::Punct(p), .. }) => match *p {
@@ -685,26 +755,26 @@ impl Parser {
             priority = 0;
         }
         let mut pending_op: Option<(BinOp, u8)> = None;
+        // each wrap below grows the left spine by one node
+        let mut wraps = 0usize;
         loop {
             let op = match pending_op.take() {
                 Some(o) => Some(o),
                 None => self.accept_binop(priority),
             };
+            if op.is_some() || (priority < 1 && self.is_p("?")) {
+                wraps += 1;
+                if wraps > MAX_EXPR_HEIGHT {
+                    return perr("nesting too deep");
+                }
+            }
             if let Some((op, prec)) = op {
                 let r = self.bin_expr(prec)?;
                 e = Expr::Binary(op, Box::new(e), Box::new(r));
             } else if priority < 1 && self.eat("?") {
                 // hlslparser parses both arms with `ParseBinaryExpression(1)` (no nested `?:`, no assignment), so
                 // `a ? b : c ? d : e` is `(a ? b : c) ? d : e`; textbook HLSL takes assignment expressions
-                let (a, b) = if self.pm_flavor {
-                    let a = self.bin_expr(1)?;
-                    self.expect(":")?;
-                    (a, self.bin_expr(1)?)
-                } else {
-                    let a = self.assign_expr()?;
-                    self.expect(":")?;
-                    (a, self.assign_expr()?)
-                };
+                let (a, b) = self.cond_arms()?;
                 e = Expr::Cond(Box::new(e), Box::new(a), Box::new(b));
             } else {
                 if pending_end {
@@ -729,79 +799,34 @@ impl Parser {
         Ok(e)
     }
 
+    /// The two arms of `?:`.
+    #[inline(never)]
+    fn cond_arms(&mut self) -> R<(Expr, Expr)> {
+        if self.pm_flavor {
+            let a = self.bin_expr(1)?;
+            self.expect(":")?;
+            Ok((a, self.bin_expr(1)?))
+        } else {
+            let a = self.assign_expr()?;
+            self.expect(":")?;
+            Ok((a, self.assign_expr()?))
+        }
+    }
+
     /// `ParseTerminalExpression`: prefix operators, casts, `(float2(...` (returns with `true` = the closing `)` is
     /// still to be consumed by [`Self::bin_expr`]) and postfix chains.
     fn terminal(&mut self) -> R<(Expr, bool)> {
         if let Some(Tok { t: T::Punct(p), .. }) = self.peek() {
             let p = *p;
             match p {
-                "-" => {
+                "-" | "+" | "!" | "~" | "++" | "--" => {
                     self.i += 1;
-                    let (e, end) = self.terminal()?;
-                    // fold negative literals
-                    return Ok((
-                        match e {
-                            Expr::Float(v) => Expr::Float(-v),
-                            Expr::Int(v) => Expr::Int(-v),
-                            e => Expr::Unary(UnOp::Neg, Box::new(e)),
-                        },
-                        end,
-                    ));
-                }
-                "+" => {
-                    self.i += 1;
-                    let (e, end) = self.terminal()?;
-                    return Ok((Expr::Unary(UnOp::Plus, Box::new(e)), end));
-                }
-                "!" => {
-                    self.i += 1;
-                    let (e, end) = self.terminal()?;
-                    return Ok((Expr::Unary(UnOp::Not, Box::new(e)), end));
-                }
-                "~" => {
-                    self.i += 1;
-                    let (e, end) = self.terminal()?;
-                    return Ok((Expr::Unary(UnOp::BitNot, Box::new(e)), end));
-                }
-                "++" | "--" => {
-                    self.i += 1;
-                    let (e, end) = self.terminal()?;
-                    return Ok((
-                        Expr::IncDec {
-                            inc: p == "++",
-                            prefix: true,
-                            e: Box::new(e),
-                        },
-                        end,
-                    ));
+                    let (e, end) = self.nested(Self::terminal)?;
+                    return Ok((prefix_expr(p, e), end));
                 }
                 "(" => {
-                    if let Some(name) = self.peek_at(1).and_then(|t| t.ident())
-                        && (self.type_of_name(name).is_some()
-                            || name == "vector"
-                            || name == "matrix")
-                        && !MODIFIERS.contains(&name)
-                    {
-                        let save = self.i;
-                        self.i += 1;
-                        if let Some(ty) = self.try_type()? {
-                            if self.pm_flavor && self.eat("(") {
-                                // `(float2(...` : the constructor is the whole terminal, the `)` stays pending
-                                let args = self.args()?;
-                                return Ok((Expr::Ctor(ty, args), true));
-                            }
-                            if self.eat(")") {
-                                // hlslparser: a cast takes the whole rest of the expression (`ParseExpression`), so
-                                // `(int)a + b` is `(int)(a + b)`; textbook HLSL casts the unary operand only
-                                let e = if self.pm_flavor {
-                                    self.assign_expr()?
-                                } else {
-                                    self.terminal()?.0
-                                };
-                                return Ok((Expr::Cast(ty, Box::new(e)), false));
-                            }
-                        }
-                        self.i = save;
+                    if let Some(r) = self.paren_prefix()? {
+                        return Ok(r);
                     }
                 }
                 _ => {}
@@ -810,9 +835,45 @@ impl Parser {
         Ok((self.postfix()?, false))
     }
 
+    /// `(` of a cast or of `(float2(...`; `None` when it opens a plain parenthesised expression.
+    fn paren_prefix(&mut self) -> R<Option<(Expr, bool)>> {
+        if let Some(name) = self.peek_at(1).and_then(|t| t.ident())
+            && (self.type_of_name(name).is_some() || name == "vector" || name == "matrix")
+            && !MODIFIERS.contains(&name)
+        {
+            let save = self.i;
+            self.i += 1;
+            if let Some(ty) = self.try_type()? {
+                if self.pm_flavor && self.eat("(") {
+                    // `(float2(...` : the constructor is the whole terminal, the `)` stays pending
+                    let args = self.args()?;
+                    return Ok(Some((Expr::Ctor(ty, args), true)));
+                }
+                if self.eat(")") {
+                    // hlslparser: a cast takes the whole rest of the expression (`ParseExpression`), so
+                    // `(int)a + b` is `(int)(a + b)`; textbook HLSL casts the unary operand only
+                    let e = if self.pm_flavor {
+                        self.assign_expr()?
+                    } else {
+                        self.nested(Self::terminal)?.0
+                    };
+                    return Ok(Some((Expr::Cast(ty, Box::new(e)), false)));
+                }
+            }
+            self.i = save;
+        }
+        Ok(None)
+    }
+
     fn postfix(&mut self) -> R<Expr> {
         let mut e = self.primary()?;
+        // each suffix wraps `e` once more; a loop builds them, so bound it like a binary chain
+        let mut wraps = 0usize;
         loop {
+            wraps += 1;
+            if wraps > MAX_EXPR_HEIGHT {
+                return perr("nesting too deep");
+            }
             if self.eat(".") {
                 let m = self.ident()?;
                 e = Expr::Member(Box::new(e), m);
@@ -856,30 +917,33 @@ impl Parser {
                 Ok(e)
             }
             T::Punct("{") => self.init_list(),
-            T::Ident(name) => {
-                if name == "true" || name == "false" {
-                    self.i += 1;
-                    return Ok(Expr::Bool(name == "true"));
-                }
-                // constructor?
-                if ((name == "vector" || name == "matrix") && self.is_p_at(1, "<")
-                    || (self.type_of_name(&name).is_some() && self.is_p_at(1, "(")))
-                    && let Some(ty) = self.try_type()?
-                {
-                    self.expect("(")?;
-                    let args = self.args()?;
-                    return Ok(Expr::Ctor(ty, args));
-                }
-                self.i += 1;
-                if self.is_p("(") {
-                    self.i += 1;
-                    let args = self.args()?;
-                    return Ok(Expr::Call(name, args));
-                }
-                Ok(Expr::Ident(name))
-            }
+            T::Ident(name) => self.primary_ident(name),
             _ => perr(format!("unexpected {} in expression", self.describe())),
         }
+    }
+
+    #[inline(never)]
+    fn primary_ident(&mut self, name: String) -> R<Expr> {
+        if name == "true" || name == "false" {
+            self.i += 1;
+            return Ok(Expr::Bool(name == "true"));
+        }
+        // constructor?
+        if ((name == "vector" || name == "matrix") && self.is_p_at(1, "<")
+            || (self.type_of_name(&name).is_some() && self.is_p_at(1, "(")))
+            && let Some(ty) = self.try_type()?
+        {
+            self.expect("(")?;
+            let args = self.args()?;
+            return Ok(Expr::Ctor(ty, args));
+        }
+        self.i += 1;
+        if self.is_p("(") {
+            self.i += 1;
+            let args = self.args()?;
+            return Ok(Expr::Call(name, args));
+        }
+        Ok(Expr::Ident(name))
     }
 
     fn args(&mut self) -> R<Vec<Expr>> {
@@ -896,5 +960,26 @@ impl Parser {
             break;
         }
         Ok(v)
+    }
+}
+
+/// Prefix operator `op` applied to `e`; negative literals fold into the literal. Kept out of the recursive parse
+/// path so the recursion's frames stay small.
+#[inline(never)]
+fn prefix_expr(op: &str, e: Expr) -> Expr {
+    match op {
+        "-" => match e {
+            Expr::Float(v) => Expr::Float(-v),
+            Expr::Int(v) => Expr::Int(-v),
+            e => Expr::Unary(UnOp::Neg, Box::new(e)),
+        },
+        "+" => Expr::Unary(UnOp::Plus, Box::new(e)),
+        "!" => Expr::Unary(UnOp::Not, Box::new(e)),
+        "~" => Expr::Unary(UnOp::BitNot, Box::new(e)),
+        _ => Expr::IncDec {
+            inc: op == "++",
+            prefix: true,
+            e: Box::new(e),
+        },
     }
 }

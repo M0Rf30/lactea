@@ -353,6 +353,10 @@ impl Analyzer {
                 }
             }
         }
+        // finite but huge samples overflow the transform to inf / NaN; a bin like that carries no level
+        for v in spec.iter_mut().flatten().filter(|v| !v.is_finite()) {
+            *v = 0.0;
+        }
         // 3. band energies
         let dt_f = dt as f32;
         match self.mode {
@@ -406,6 +410,20 @@ impl Analyzer {
             } else {
                 bd.imm_rel = bd.imm / bd.long_avg;
                 bd.avg_rel = bd.avg / bd.long_avg;
+            }
+            // A sum of huge bins, or a ratio against a tiny long average, can still overflow, and one non-finite value
+            // would stay in the running averages for good: the band starts over, as silence.
+            if !(bd.imm.is_finite()
+                && bd.avg.is_finite()
+                && bd.long_avg.is_finite()
+                && bd.imm_rel.is_finite()
+                && bd.avg_rel.is_finite())
+            {
+                *bd = Band {
+                    imm_rel: silent_rel,
+                    avg_rel: silent_rel,
+                    ..Band::default()
+                };
             }
         }
         // 5. waveform alignment (modifies `wave` in place); Md3 already did it in step 1

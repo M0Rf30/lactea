@@ -408,12 +408,68 @@ impl Pipelines {
             blur_h,
             blur_v,
             blit,
+            blit_linear: Default::default(),
+            resample: Default::default(),
+            output_format,
             mesh_vs,
             samplers,
             sprite: Default::default(),
             burn: Default::default(),
             sprite_out: Default::default(),
         }
+    }
+
+    /// The bilinear variant of the blit shader writing `format`, built on first use.
+    fn linear_pipeline<'a>(
+        &self,
+        cell: &'a std::sync::OnceLock<wgpu::RenderPipeline>,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &'a wgpu::RenderPipeline {
+        cell.get_or_init(|| {
+            let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("blit linear"),
+                source: wgpu::ShaderSource::Wgsl(shaders::BLIT_SRC.into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("blit linear"),
+                bind_group_layouts: &[Some(&self.bgl_blit)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("blit linear"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &sm,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &sm,
+                    entry_point: Some("fs_linear"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    pub(super) fn blit_linear(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.linear_pipeline(&self.blit_linear, device, self.output_format)
+    }
+
+    pub(super) fn resample(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.linear_pipeline(&self.resample, device, INTERNAL_FORMAT)
     }
 
     pub(super) fn sampler(&self, f: Filter, a: Address, level0_only: bool) -> &wgpu::Sampler {

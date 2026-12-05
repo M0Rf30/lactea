@@ -245,25 +245,28 @@ impl Renderer {
         }
 
         // ---- 3. snapshot after warp ----------------------------------------------------
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.main[next_i].texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.warped.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        // only `Stage::Warped` reads it back
+        if self.capture_warped {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.main[next_i].texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.warped.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
 
         // ---- 4. blur chain (from the previous image, like MD2 / projectM) ---------------
         // `native_blur`: a shader of the preset samples blur (projectM's `BlurTexture::m_blurLevel > 0`). The blur chain
@@ -399,7 +402,22 @@ impl Renderer {
 
         // ---- 7. blit to the host target ------------------------------------------------
         if let Some(target) = target {
-            self.blit(encoder, target);
+            let slot = match &mut self.flash {
+                None => 0,
+                Some(f) => {
+                    // frame times that do not advance (first frame, repeats, a rewind) count as one 60 Hz frame
+                    let dt = f.last_time.map_or(f64::NAN, |t| input.time - t);
+                    let dt = if dt > 0.0 && dt.is_finite() {
+                        dt as f32
+                    } else {
+                        FALLBACK_FRAME_SECONDS
+                    };
+                    f.last_time = Some(input.time);
+                    f.limiter.apply(encoder, &self.final_tex.view, f.limit * dt);
+                    1 + f.limiter.shown_index()
+                }
+            };
+            self.blit(encoder, target, slot);
         }
         #[cfg(feature = "diagnostics")]
         {

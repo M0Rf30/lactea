@@ -144,9 +144,10 @@ fn render_wave(compat: Compat, mode: i32, extra: &str) -> Option<Vec<u8>> {
     Some(rig.run_to(12, &pcm))
 }
 
-/// The modes MD2 does not have (9..=16) draw under MD3 and nothing under MD2.
+/// Modes 9..=16 draw under MD3 (its own list) and under MD2 (BeatDrop's `DrawWave`, `md2_wave_modes_9_17`), with
+/// different pictures: the MD3 formulas use one channel each, BeatDrop's average the two.
 #[test]
-fn modes_9_to_16_draw_under_md3_only() {
+fn modes_9_to_16_draw_under_md3_and_md2() {
     for mode in [9, 10, 11, 12, 13, 14, 15, 16] {
         let Some(md3) = render_wave(Compat::MilkDrop3, mode, "") else {
             eprintln!("SKIP: no wgpu adapter");
@@ -154,7 +155,8 @@ fn modes_9_to_16_draw_under_md3_only() {
         };
         let md2 = render_wave(Compat::MilkDrop2, mode, "").unwrap();
         assert!(lit(&md3) > 0, "MD3 mode {mode} draws a wave");
-        assert_eq!(lit(&md2), 0, "MD2 draws nothing for mode {mode}");
+        assert!(lit(&md2) > 0, "MD2 mode {mode} draws a wave");
+        assert_ne!(md2, md3, "MD2 mode {mode} is not the MD3 picture");
     }
 }
 

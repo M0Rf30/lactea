@@ -18,8 +18,11 @@ pub const NUM_WAVEFORM_SAMPLES: usize = 480;
 pub const NUM_WAVE_INPUT: usize = 576;
 /// Length of the spectrum arrays (`fSpecLeft`/`fSpecRight`).
 pub const NUM_FREQ_SAMPLES: usize = 512;
-/// Number of wave modes this port draws (0..=7 are MD2 classic; 8 is the spectrum line).
+/// Number of wave modes the classic MD2 port draws (0..=7 are MD2 classic; 8 is the spectrum line).
 pub const NUM_WAVES_DRAWN: i32 = 9;
+/// `NUM_WAVES` of the MilkDrop 2 sources in `third_party/md2` (`md_defines.h`): modes `0..=17`, the ones from 9 on being
+/// the BeatDrop / MilkDrop2077 additions, drawn when [`CompatRules::md2_wave_modes_9_17`](crate::CompatRules) is on.
+pub const NUM_WAVES_MD2: i32 = 18;
 
 /// Result of [`main_wave_geometry`].
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +109,36 @@ pub(crate) fn line_strip(
                 ex[0] + x_off + dx * i as f32 + perp_dx * a,
                 ey[0] + dy * i as f32 + perp_dy * a,
             ]
+        })
+        .collect()
+}
+
+/// [`line_strip`] for the BeatDrop modes 9..11, which write `perp * k * sample` with the factors in C's order (so the
+/// float roundings match): `disp(i, p)` gets the perpendicular component `p` (`perp_dx` for x, `perp_dy` for y).
+/// `x_off` is a *double* constant added to the edge before the other terms (`edge_x[0] - 0.45 + ...` is
+/// evaluated in double, then rounded once).
+fn line_strip_c(
+    ex: [f32; 2],
+    ey: [f32; 2],
+    n: usize,
+    x_off: Option<f64>,
+    disp: impl Fn(usize, f32) -> f32,
+) -> Vec<[f32; 2]> {
+    let dx = (ex[1] - ex[0]) / n as f32;
+    let dy = (ey[1] - ey[0]) / n as f32;
+    let ang2 = dy.atan2(dx);
+    let perp_dx = (ang2 + 1.57).cos();
+    let perp_dy = (ang2 + 1.57).sin();
+    (0..n)
+        .map(|i| {
+            let fi = i as f32;
+            let x = match x_off {
+                None => ex[0] + dx * fi + disp(i, perp_dx),
+                Some(off) => {
+                    ((ex[0] as f64 + off) + (dx * fi) as f64 + disp(i, perp_dx) as f64) as f32
+                }
+            };
+            [x, ey[0] + dy * fi + disp(i, perp_dy)]
         })
         .collect()
 }
@@ -221,7 +254,7 @@ pub fn main_wave_geometry(
     aspect: (f32, f32),
 ) -> Option<WaveGeom> {
     main_wave_geometry_raw(
-        mw, wl, wr, spec_l, spec_r, time, imm_rel, imm_abs, tex_w, aspect, false,
+        mw, wl, wr, spec_l, spec_r, time, imm_rel, imm_abs, tex_w, aspect, false, false,
     )
     .filter(|g| g.alpha >= 0.004)
 }
@@ -229,7 +262,8 @@ pub fn main_wave_geometry(
 /// The per-wave part of `DrawWave`'s loop (`for it in 0..its`): the vertices and the alpha of one wave *before*
 /// MD2's "don't draw wave if alpha < 0.004" test, which only applies to the (possibly blended) final alpha.
 /// `blending` is `m_pState->m_bBlending`: the wave modes that close their loop by duplicating the first vertex
-/// do not while blending. `None` for an unsupported mode.
+/// do not while blending. `extended` enables modes `9..NUM_WAVES_MD2` ([`NUM_WAVES_MD2`]); without it they are
+/// unsupported. `None` for an unsupported mode.
 pub fn main_wave_geometry_raw(
     mw: &MainWave,
     wl: &[f32],
@@ -242,6 +276,7 @@ pub fn main_wave_geometry_raw(
     tex_w: u32,
     aspect: (f32, f32),
     blending: bool,
+    extended: bool,
 ) -> Option<WaveGeom> {
     let (asp_x, asp_y) = aspect;
     if wl.len() < NUM_WAVE_INPUT || wr.len() < NUM_WAVE_INPUT {
@@ -249,6 +284,15 @@ pub fn main_wave_geometry_raw(
     }
     let fl = wl;
     let fr = wr;
+    // `mysound.fWave[0]`, `[1]` and `fSpecLeft` are one run of floats: an index past a channel reads the next array
+    let ext_l = |k: usize| match fl.get(k) {
+        Some(&x) if k < NUM_WAVE_INPUT => x,
+        _ => fr.get(k - NUM_WAVE_INPUT).copied().unwrap_or(0.0),
+    };
+    let ext_r = |k: usize| match fr.get(k) {
+        Some(&x) if k < NUM_WAVE_INPUT => x,
+        _ => spec_l.get(k - NUM_WAVE_INPUT).copied().unwrap_or(0.0),
+    };
 
     let [cr, cg, cb] = wave_rgb(mw);
 
@@ -256,7 +300,12 @@ pub fn main_wave_geometry_raw(
     let pos_y = mw.y * 2.0 - 1.0;
     let treble_rel = imm_abs[2];
 
-    if mw.mode >= NUM_WAVES_DRAWN || mw.mode < 0 {
+    let n_modes = if extended {
+        NUM_WAVES_MD2
+    } else {
+        NUM_WAVES_DRAWN
+    };
+    if mw.mode >= n_modes || mw.mode < 0 {
         return None;
     }
     let wave = mw.mode;
@@ -416,6 +465,206 @@ pub fn main_wave_geometry_raw(
                     a
                 }
             };
+        }
+        9..=11 => {
+            // 9: one strip of the averaged channels at full amplitude, the second half of the buffer stays zero;
+            // 10: two strips at fixed angles around `-0.75 / 0.75 + 3.15 * param`; 11: two vertical strips 0.45 apart
+            n_verts /= 2;
+            let cap = (tex_w / 3) as usize;
+            if n_verts > cap {
+                n_verts = cap;
+            }
+            sample_offset = (NUM_WAVEFORM_SAMPLES - n_verts) / 2;
+            alpha = finish(alpha);
+            let so = sample_offset;
+            let n = n_verts;
+            match wave {
+                9 => {
+                    let (ex, ey) = line_edges(pos_x, 1.57 * param2);
+                    v = line_strip_c(ex, ey, n, None, |i, p| {
+                        p * 1.0 * (fl[i + so] + fr[i + so]) * 0.5
+                    });
+                    v.resize(2 * n, [0.0; 2]);
+                }
+                10 => {
+                    // `float ang = -0.75 + fWaveParam2*3.15;` is evaluated in double
+                    let a1 = (-0.75f64 + param2 as f64 * 3.15) as f32;
+                    let a2 = (0.75f64 + param2 as f64 * 3.15) as f32;
+                    let (ex, ey) = line_edges(pos_x, a1);
+                    v = line_strip_c(ex, ey, n, None, |i, p| p * 0.35 * fl[i + so]);
+                    let (ex, ey) = line_edges(pos_x, a2);
+                    v.extend(line_strip_c(ex, ey, n, None, |i, p| p * 0.35 * fr[i + so]));
+                }
+                _ => {
+                    let (ex, ey) = line_edges(pos_x, 1.57);
+                    v = line_strip_c(ex, ey, n, Some(-0.45), |i, p| p * 0.35 * fl[i + so]);
+                    v.extend(line_strip_c(ex, ey, n, Some(0.45), |i, p| {
+                        p * 0.35 * fr[i + so]
+                    }));
+                }
+            }
+            brk = Some(n);
+        }
+        12 => {
+            // skewed x-y spiral: the final alpha is added to the angle of x
+            alpha = finish(alpha * 1.25);
+            v = (0..NUM_WAVEFORM_SAMPLES / 2)
+                .map(|i| {
+                    let rad = 0.63 + 0.23 * fr[i] + param2;
+                    let ang = fl[i + 32] * 0.9 + time * 3.3;
+                    [
+                        rad * (ang + alpha).cos() * asp_y + pos_x,
+                        rad * ang.sin() * asp_x + pos_y,
+                    ]
+                })
+                .collect();
+        }
+        13 | 14 => {
+            // star (13) / flower (14): circle wave whose first samples cross-fade into the next `n_verts` ones.
+            // `ang == ang / 2` and `rad == rad / 2` of mode 14 are comparisons in the source: nothing is halved
+            n_verts /= 2;
+            sample_offset = (NUM_WAVEFORM_SAMPLES - n_verts) / 2;
+            alpha = finish(alpha);
+            let inv = 1.0 / (n_verts as f32 - 1.0);
+            let nv = n_verts as f32;
+            let so = sample_offset;
+            let pos_cos = pos_x * 3.1416f32.cos();
+            let pos_cos_y = pos_y * 3.1416f32.cos();
+            v = (0..n_verts)
+                .map(|i| {
+                    let fi = i as f32;
+                    let ang = fi * inv * 6.28 + time * 0.2;
+                    if wave == 13 {
+                        let mut rad = 0.7 + 0.4 * (ext_l(i + so) + ext_r(i + so)) * 0.5 + param2;
+                        if fi < nv / rad {
+                            let mut mix = fi / (nv * 0.1);
+                            mix = 0.5 - 0.5 * (mix * 3.1416).cos();
+                            let rad2 = 0.5
+                                + 0.4 * (ext_l(i + n_verts + so) + ext_r(i + n_verts + so)) * 0.5
+                                + param2;
+                            rad = rad2 * (1.0 - mix) + rad * mix;
+                        }
+                        [
+                            rad * ang.cos() * asp_y + pos_x,
+                            rad * ang.sin() * asp_x + pos_y,
+                        ]
+                    } else {
+                        let mut rad = 0.7 + 0.7 * (ext_l(i + so) + ext_r(i + so)) * 0.5 + param2;
+                        if fi < nv / rad {
+                            let mut mix = fi / (nv * 0.1);
+                            mix = 0.7 - 0.7 * (mix * 3.1416).cos();
+                            let rad2 = 0.7
+                                + 0.7 * (ext_l(i + n_verts + so) + ext_r(i + n_verts + so)) * 0.5
+                                + param2;
+                            rad = rad2 * (1.0 - mix) + rad * (mix * 2.0) / 8.0;
+                        }
+                        // `/ 1.5` and the sum are double arithmetic in the source
+                        let x = (rad * (ang * 3.1416).cos() * asp_y) as f64 / 1.5 + pos_cos as f64;
+                        let y = (rad * (ang - time / 3.0).sin() * asp_x) as f64 / 1.5
+                            + pos_cos_y as f64;
+                        [x as f32, y as f32]
+                    }
+                })
+                .collect();
+            if !blending {
+                let first = v[0];
+                v.push(first);
+            }
+        }
+        15 => {
+            // lasso: no `wave_x` / aspect in x, an angle near zero is pushed to +-0.001 so `tan` stays finite
+            alpha = finish(alpha * 1.25);
+            v = (0..NUM_WAVEFORM_SAMPLES / 2)
+                .map(|i| {
+                    let mut ang = 0.5 * (fl[i + 32] + fr[i + 32]) * 1.57 + time * 2.0;
+                    if ang.abs() < 0.001 {
+                        ang = if ang < 0.0 { -0.001 } else { 0.001 };
+                    }
+                    let t = time / ang;
+                    let x = time.cos() / 2.0 + (ang * 2.0 + t.tan()).cos();
+                    let y = (time.sin() * 2.0 * ((ang as f64 * 3.14) as f32).sin() * asp_x) as f64
+                        / 2.8
+                        + pos_y as f64;
+                    [x, y as f32]
+                })
+                .collect();
+        }
+        16 => {
+            // triangle: radius to the edge of a three-sided polygon, floored at |cos| 0.02 and clamped to +-2
+            alpha = finish(alpha);
+            n_verts /= 2;
+            let inv = 1.0 / n_verts as f32;
+            let offset = time * 0.2;
+            v = (0..n_verts)
+                .map(|i| {
+                    let progress = i as f32 * inv;
+                    let phi0 = ((progress * 3.0).floor() + 0.5) / 3.0 * 6.28 + offset;
+                    let angle = progress * 6.28 + offset;
+                    let mut edge = (angle - phi0).cos();
+                    if edge.abs() < 0.02 {
+                        edge = if edge < 0.0 { -0.02 } else { 0.02 };
+                    }
+                    let radius = ((0.7 + (edge * (fl[i] + fr[i]) * 0.5) + param2) / (2.0 * edge))
+                        .clamp(-2.0, 2.0);
+                    [
+                        radius * angle.cos() * asp_y + pos_x,
+                        radius * angle.sin() * asp_x + pos_y,
+                    ]
+                })
+                .collect();
+            if !blending {
+                let first = v[0];
+                v.push(first);
+            }
+        }
+        17 => {
+            // fireworks: 256 particles of a burst that restarts every `1.001 - param` seconds
+            alpha = finish(alpha);
+            let n = 256usize;
+            let burst_freq = ((1.0f32 - param2) as f64 + 0.001) as f32;
+            let burst_phase = (time % burst_freq) / burst_freq;
+            // `(int)(time / burst_freq)` is `cvttss2si`: NaN and out-of-range give `INT_MIN`
+            let q = (time / burst_freq).trunc();
+            let burst_num = if q.is_nan() || !(-2147483648.0..2147483648.0).contains(&q) {
+                i32::MIN
+            } else {
+                q as i32
+            };
+            let rand_seed = burst_num as f32 * 10.0;
+            let mut base_x = (rand_seed * 0.1345 - (rand_seed * 0.1345).floor()) * 2.0 - 1.0;
+            let mut base_y = (rand_seed * 0.2783 - (rand_seed * 0.2783).floor()) * 2.0 - 1.0;
+            if rand_seed % 1.0 > 0.3 {
+                base_x *= 0.3;
+                base_y *= 0.3;
+            }
+            // the `min` macro: `(a < b) ? a : b`, so a NaN phase stays NaN
+            let burst_size = if 1.0 < burst_phase * 4.0 {
+                1.0
+            } else {
+                burst_phase * 4.0
+            };
+            let burst_fade = 1.0 - burst_phase.powf(3.0);
+            let audio_boost = 1.0 + 2.0 * (imm_rel[0] + imm_rel[1]) * 0.5;
+            v = Vec::with_capacity(n + 1);
+            for i in 0..n {
+                let ang = (i as f32 / n as f32) * 6.283185;
+                let dist_var = 0.7 + 0.3 * ((rand_seed + i as f32 * 0.1) % 1.0);
+                let k = (i * 3) % NUM_WAVEFORM_SAMPLES;
+                let dist =
+                    burst_size * dist_var * (0.5 + 0.5 * (fl[k] + fr[k]) * 0.5) * audio_boost;
+                let mut x = base_x + ang.cos() * dist;
+                let mut y = base_y + ang.sin() * dist;
+                let swirl = time * 3.0 + ang;
+                x += swirl.cos() * burst_size * 0.1;
+                y += swirl.sin() * burst_size * 0.1;
+                v.push([x * asp_y + pos_x, y * asp_x + pos_y]);
+                // inside the source's particle loop: the fade compounds once per particle
+                alpha *= burst_fade;
+            }
+            if !blending {
+                let first = v[0];
+                v.push(first);
+            }
         }
         _ => return None,
     }
@@ -1461,5 +1710,319 @@ mod tests {
         // momentum extrapolation of a straight line stays a straight line (i > 1), x grows by 2/160 per sample
         let dx = s[2][0] - s[0][0]; // s[2] is the second input vertex (s[1] is its smoothing midpoint)
         assert!((dx - 2.0 / 160.0).abs() < 1e-4, "{dx}");
+    }
+
+    /// `DrawWave` modes 9..17 (BeatDrop / MilkDrop2077): constant channels make every vertex a closed form.
+    mod beatdrop_modes {
+        use super::*;
+
+        const TOL: f32 = 2e-4;
+        /// `(asp_x, asp_y)` of a 4:3 target.
+        const ASPECT: (f32, f32) = (1.0, 0.75);
+
+        fn run(
+            mode: i32,
+            time: f32,
+            blending: bool,
+            tweak: impl FnOnce(&mut MainWave),
+            left: f32,
+            right: f32,
+        ) -> Option<WaveGeom> {
+            let mut mw = MainWave::default();
+            mw.mode = mode;
+            mw.rgba = [1.0, 1.0, 1.0, 0.8];
+            mw.x = 0.5;
+            mw.y = 0.5;
+            mw.mystery = 0.0;
+            mw.mod_alpha_by_volume = false;
+            tweak(&mut mw);
+            let l = [left; NUM_WAVE_INPUT];
+            let r = [right; NUM_WAVE_INPUT];
+            main_wave_geometry_raw(
+                &mw,
+                &l,
+                &r,
+                &[0.0; NUM_FREQ_SAMPLES],
+                &[0.0; NUM_FREQ_SAMPLES],
+                time,
+                [1.0; 3],
+                [1.0; 3],
+                1024,
+                ASPECT,
+                blending,
+                true,
+            )
+        }
+
+        fn at(g: &WaveGeom, i: usize, want: [f64; 2]) {
+            let p = g.verts[i];
+            assert!(
+                (p[0] as f64 - want[0]).abs() < TOL as f64
+                    && (p[1] as f64 - want[1]).abs() < TOL as f64,
+                "v{i} = {p:?}, want {want:?}"
+            );
+        }
+
+        #[test]
+        fn modes_9_to_17_are_off_without_the_rule() {
+            let mut mw = MainWave::default();
+            mw.rgba[3] = 1.0;
+            let (l, r) = prepare_main_waveform(&mw);
+            for mode in 9..NUM_WAVES_MD2 {
+                mw.mode = mode;
+                let g = |extended| {
+                    main_wave_geometry_raw(
+                        &mw,
+                        &l,
+                        &r,
+                        &[0.0; NUM_FREQ_SAMPLES],
+                        &[0.0; NUM_FREQ_SAMPLES],
+                        0.0,
+                        [1.0; 3],
+                        [1.0; 3],
+                        640,
+                        ASPECT,
+                        false,
+                        extended,
+                    )
+                };
+                assert!(g(false).is_none(), "mode {mode} drawn by the classic port");
+                assert!(g(true).is_some(), "mode {mode} missing");
+            }
+            mw.mode = NUM_WAVES_MD2;
+            let none = main_wave_geometry_raw(
+                &mw,
+                &l,
+                &r,
+                &[],
+                &[],
+                0.0,
+                [1.0; 3],
+                [1.0; 3],
+                640,
+                ASPECT,
+                false,
+                true,
+            );
+            assert!(none.is_none());
+        }
+
+        #[test]
+        fn mode_9_large_wave_has_a_zero_second_strip() {
+            // both channels 0.2: displacement `1.0 * 0.2` along the perpendicular of the horizontal line
+            let g = run(9, 0.0, false, |_| {}, 0.2, 0.2).unwrap();
+            assert_eq!((g.verts.len(), g.brk), (480, Some(240)));
+            let dx = 2.2f64 / 240.0;
+            at(&g, 0, [-1.1, 0.2]);
+            at(&g, 239, [-1.1 + dx * 239.0, 0.2]);
+            assert!(g.verts[240..].iter().all(|p| *p == [0.0, 0.0]));
+            // `wave_mystery` tilts the line: -1 wraps nothing in mode 9 and gives a vertical strip
+            let g = run(9, 0.0, false, |m| m.mystery = 1.0, 0.0, 0.0).unwrap();
+            assert!((g.verts[0][1] + 1.1).abs() < 1e-3 && g.verts[0][0].abs() < 2e-3);
+            // a narrow texture caps the strip at `W / 3`
+            let mut mw = MainWave::default();
+            mw.mode = 9;
+            let w = [0.0; NUM_WAVE_INPUT];
+            let g = main_wave_geometry_raw(
+                &mw,
+                &w,
+                &w,
+                &[],
+                &[],
+                0.0,
+                [1.0; 3],
+                [1.0; 3],
+                300,
+                ASPECT,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!((g.verts.len(), g.brk), (200, Some(100)));
+        }
+
+        #[test]
+        fn mode_10_x_follows_wave_mystery_and_uses_one_channel_per_strip() {
+            // mystery 0: the strips lie on the lines at -0.75 and +0.75 rad through the centre
+            let g = run(10, 0.0, false, |_| {}, 0.0, 0.0).unwrap();
+            assert_eq!((g.verts.len(), g.brk), (480, Some(240)));
+            let y = 1.1 * 0.75f64.tan();
+            at(&g, 0, [-1.1, y]);
+            at(&g, 240, [-1.1, -y]);
+            // the angle is `-0.75 + 3.15 * mystery`: 0.25 gives 0.0375 rad
+            let g = run(10, 0.0, false, |m| m.mystery = 0.25, 0.0, 0.0).unwrap();
+            at(&g, 0, [-1.1, -1.1 * (-0.75f64 + 0.25 * 3.15).tan()]);
+            // left channel on strip 1, right on strip 2, each scaled by 0.35 along the perpendicular
+            let g = run(10, 0.0, false, |_| {}, 0.4, -0.4).unwrap();
+            // strip 1 runs along (cos -0.75, sin -0.75): perpendicular (sin 0.75, cos 0.75) up to the 1.57 offset
+            let (px, py) = ((-0.75f64 + 1.57).cos(), (-0.75f64 + 1.57).sin());
+            at(&g, 0, [-1.1 + px * 0.35 * 0.4, y + py * 0.35 * 0.4]);
+            let (qx, qy) = ((0.75f64 + 1.57).cos(), (0.75f64 + 1.57).sin());
+            at(&g, 240, [-1.1 - qx * 0.35 * 0.4, -y - qy * 0.35 * 0.4]);
+        }
+
+        #[test]
+        fn mode_11_vertical_pair_is_0_45_apart() {
+            let g = run(11, 0.0, false, |_| {}, 0.0, 0.0).unwrap();
+            assert_eq!((g.verts.len(), g.brk), (480, Some(240)));
+            // line at ang = 1.57 through the centre: start at y = -1.1, x almost 0
+            let sx = 1.1 / 1.57f64.tan();
+            at(&g, 0, [-0.45 - sx, -1.1]);
+            at(&g, 240, [0.45 - sx, -1.1]);
+            let dy = 2.2f64 / 240.0;
+            at(
+                &g,
+                239,
+                [-0.45 - sx + 2.0 * sx * 239.0 / 240.0, -1.1 + dy * 239.0],
+            );
+        }
+
+        #[test]
+        fn mode_12_skewed_spiral_adds_alpha_to_the_angle() {
+            let g = run(12, 0.0, false, |_| {}, 0.0, 0.0).unwrap();
+            assert_eq!((g.verts.len(), g.brk), (240, None));
+            // alpha 0.8 * 1.25 = 1.0; rad 0.63, ang 0
+            assert!((g.alpha - 1.0).abs() < 1e-6);
+            at(&g, 7, [0.63 * 1.0f64.cos() * 0.75, 0.0]);
+            let g = run(12, 1.0, false, |m| m.mystery = 0.1, 0.0, 0.0).unwrap();
+            let ang = 3.3f64;
+            at(&g, 0, [0.73 * (ang + 1.0).cos() * 0.75, 0.73 * ang.sin()]);
+        }
+
+        #[test]
+        fn modes_13_and_14_average_the_channels_and_14_does_not_halve() {
+            // star: channels 0.1 / 0.3 average to 0.2; vertex 0 is not cross-faded (mix 0), vertex 24 is fully mixed
+            let g = run(13, 0.0, false, |_| {}, 0.1, 0.3).unwrap();
+            assert_eq!(g.verts.len(), 241);
+            assert_eq!(g.verts[240], g.verts[0]);
+            // i = 0: rad = rad2 = 0.5 + 0.4 * 0.2
+            at(&g, 0, [(0.5 + 0.08) * 0.75, 0.0]);
+            // i = 24: mix = 1: rad = 0.7 + 0.4 * 0.2, ang = 24 / 239 * 6.28
+            let ang = 24.0 / 239.0 * 6.28;
+            at(&g, 24, [0.78 * f64::cos(ang) * 0.75, 0.78 * f64::sin(ang)]);
+            assert_eq!(
+                run(13, 0.0, true, |_| {}, 0.1, 0.3).unwrap().verts.len(),
+                240
+            );
+            // the cross-fade reads `fL[i + 240 + 120]`, past the end of the arrays for the last samples: no panic
+            // and the tail comes from the next array (right channel, then the left spectrum)
+            let mut mw = MainWave::default();
+            mw.mode = 13;
+            mw.rgba[3] = 1.0;
+            let l = [0.0; NUM_WAVE_INPUT];
+            let r = [0.0; NUM_WAVE_INPUT];
+            let mut spec = [0.0f32; NUM_FREQ_SAMPLES];
+            spec[23] = 5.0;
+            // i = 239: rad2 reads left index 599 = right[23] (0) and right index 599 = spec_l[23] (5.0)
+            let g = main_wave_geometry_raw(
+                &mw, &l, &r, &spec, &spec, 0.0, [1.0; 3], [1.0; 3], 1024, ASPECT, true, true,
+            )
+            .unwrap();
+            let i = 239usize;
+            let ang = i as f64 / 239.0 * 6.28;
+            let mix = 0.5 - 0.5 * (i as f64 / 24.0 * 3.1416).cos();
+            let rad2 = 0.5 + 0.4 * (0.0 + 5.0) * 0.5;
+            let rad = rad2 * (1.0 - mix) + 0.7 * mix;
+            at(&g, i, [rad * ang.cos() * 0.75, rad * ang.sin()]);
+
+            // flower: rad = 0.7 stays, x is divided by 1.5 and shifted by -wave_x (cos(3.1416) = -1)
+            let g = run(14, 0.0, false, |m| m.x = 0.75, 0.0, 0.0).unwrap();
+            assert_eq!(g.verts.len(), 241);
+            at(&g, 0, [0.7 * 0.75 / 1.5 - 0.5, 0.0]);
+            // time 3: y = rad * sin(ang - 1) / 1.5 + wave_y * -1
+            let g = run(14, 3.0, false, |m| m.y = 0.75, 0.0, 0.0).unwrap();
+            at(
+                &g,
+                0,
+                [
+                    0.7 * (0.6f64 * 3.1416).cos() * 0.75 / 1.5 - 0.0,
+                    0.7 * (0.6f64 - 1.0).sin() / 1.5 - 0.5,
+                ],
+            );
+        }
+
+        #[test]
+        fn mode_15_lasso_keeps_the_tangent_finite_near_zero() {
+            // time 0 and silent input: ang is 0 -> pushed to 0.001 (tan(0) = 0)
+            let g = run(15, 0.0, false, |_| {}, 0.0, 0.0).unwrap();
+            assert_eq!((g.verts.len(), g.brk), (240, None));
+            assert!((g.alpha - 1.0).abs() < 1e-6);
+            at(&g, 0, [0.5 + (0.002f64).cos(), 0.0]);
+            assert!(g.verts.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+            // time 1: ang = 2, t = 0.5; y keeps wave_y (no aspect-Y / wave_x in x)
+            let g = run(15, 1.0, false, |m| m.y = 0.75, 0.0, 0.0).unwrap();
+            let x = 1.0f64.cos() / 2.0 + (4.0 + 0.5f64.tan()).cos();
+            let y = 1.0f64.sin() * 2.0 * (2.0f64 * 3.14).sin() / 2.8 + 0.5;
+            at(&g, 100, [x, y]);
+        }
+
+        #[test]
+        fn mode_16_triangle_spins_forward_and_clamps() {
+            let g = run(16, 0.0, false, |_| {}, 0.0, 0.0).unwrap();
+            assert_eq!(g.verts.len(), 241);
+            assert_eq!(g.verts[240], g.verts[0]);
+            // edge distance at the first vertex: cos(0.5 / 3 * 6.28) (the source's 6.28, not 2 pi)
+            let e = (0.5f64 / 3.0 * 6.28).cos();
+            let r0 = 0.7 / (2.0 * e);
+            at(&g, 0, [r0 * 0.75, 0.0]);
+            // the spin term is +0.2 t (MilkDrop 3 reverses it)
+            let g = run(16, 1.0, true, |_| {}, 0.0, 0.0).unwrap();
+            assert_eq!(g.verts.len(), 240);
+            at(&g, 0, [r0 * 0.2f64.cos() * 0.75, r0 * 0.2f64.sin()]);
+            // radius is clamped to +-2
+            let g = run(16, 0.0, false, |m| m.mystery = 5.0, 0.0, 0.0).unwrap();
+            at(&g, 0, [2.0 * 0.75, 0.0]);
+            // the channels are averaged
+            let g = run(16, 0.0, false, |_| {}, 0.4, 0.0).unwrap();
+            at(&g, 0, [(0.7 + e * 0.2) / (2.0 * e) * 0.75, 0.0]);
+        }
+
+        #[test]
+        fn mode_17_fireworks_compounds_the_fade_per_particle() {
+            // time 0: burst phase 0, size 0: every particle sits on the burst base (-1, -1)
+            let g = run(17, 0.0, false, |_| {}, 0.0, 0.0).unwrap();
+            assert_eq!((g.verts.len(), g.brk), (257, None));
+            assert!((g.alpha - 0.8).abs() < 1e-6);
+            assert!(
+                g.verts
+                    .iter()
+                    .all(|p| (p[0] + 0.75).abs() < 1e-6 && (p[1] + 1.0).abs() < 1e-6)
+            );
+            // time 0.5: full size, boost 1 + 2 * (1 + 1) / 2 = 3, fade (1 - phase^3) applied 256 times
+            let g = run(17, 0.5, true, |_| {}, 0.0, 0.0).unwrap();
+            assert_eq!(g.verts.len(), 256);
+            let phase = 0.5f64 / 1.001;
+            let fade = 1.0 - phase.powi(3);
+            assert!(
+                (g.alpha as f64 - 0.8 * fade.powi(256)).abs() < 1e-9,
+                "alpha {}",
+                g.alpha
+            );
+            let (dist, swirl) = (0.7 * 0.5 * 3.0, 0.5f64 * 3.0);
+            at(
+                &g,
+                0,
+                [
+                    (-1.0 + dist + swirl.cos() * 0.1) * 0.75,
+                    -1.0 + swirl.sin() * 0.1,
+                ],
+            );
+            // the second burst starts from another base: time 1.5 is burst 1, seed 10
+            let g = run(17, 1.5, true, |_| {}, 0.0, 0.0).unwrap();
+            let bx = (10.0f64 * 0.1345).fract() * 2.0 - 1.0;
+            let by = (10.0f64 * 0.2783).fract() * 2.0 - 1.0;
+            let (dist, swirl) = (0.7 * 0.5 * 3.0, 1.5f64 * 3.0);
+            at(
+                &g,
+                0,
+                [
+                    (bx + dist + swirl.cos() * 0.1) * 0.75,
+                    by + swirl.sin() * 0.1,
+                ],
+            );
+            // wave_mystery 1.001 gives a zero burst period: NaN geometry like the C code, no panic
+            let g = run(17, 0.5, true, |m| m.mystery = 1.001, 0.0, 0.0);
+            assert!(g.is_some());
+        }
     }
 }

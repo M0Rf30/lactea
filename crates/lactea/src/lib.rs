@@ -50,7 +50,8 @@ pub use callbacks::{Hook, SwitchFailure};
 pub use control::{HARD_CUT_MIN_FRAMES, PresetControl, SwitchRequest};
 pub use engine::{
     DebugImage, DoubleMode, DoublePresetInfo, Engine, Md3Locks, Md3Pattern, Md3PatternInstance,
-    TouchType, default_enabled_patterns, md3_draw_progress, md3_fill_vertinfo, md3_random_instance,
+    PreparedPreset, Preparer, TouchType, default_enabled_patterns, md3_draw_progress,
+    md3_fill_vertinfo, md3_random_instance,
 };
 pub use idle::{IDLE_PRESET, IDLE_PRESET_NAME};
 pub use lactea_abi::PassKind;
@@ -156,6 +157,17 @@ pub struct EngineConfig {
     /// A matching entry replaces the preset's shader text (the placeholder stub). Override text is plain
     /// `\n`-separated HLSL, not the `\x01` form of preset text. Default: empty.
     pub shader_overrides: HashMap<u64, ShaderOverride>,
+    /// Photosensitivity: the largest change per second of any colour channel of any pixel of the picture written to
+    /// the `render` target (full 0..1 range per second; a channel flashing at `f` Hz swings by at most
+    /// `limit / (2 f)`). `None` (default): off. Applied to the final picture, soft cuts and sprites included, and
+    /// kept across preset changes. See [`Engine::set_flash_limit`].
+    pub flash_limit: Option<f32>,
+    /// Render the feedback chain at this multiple of `width x height` (clamped to 0.25..=2.0) and upsample to the
+    /// target. Default `1.0`. See [`Engine::set_render_scale`].
+    pub render_scale: f32,
+    /// Resample the feedback image on [`Engine::resize`] / [`Engine::set_render_scale`] instead of clearing it.
+    /// Default `false`.
+    pub keep_feedback_on_resize: bool,
 }
 
 impl Default for EngineConfig {
@@ -179,6 +191,9 @@ impl Default for EngineConfig {
             blend_milk2: true,
             blend_time_user: 1.7,
             shader_overrides: HashMap::new(),
+            flash_limit: None,
+            render_scale: 1.0,
+            keep_feedback_on_resize: false,
             md3_transition_patterns: engine::default_enabled_patterns(),
         }
     }

@@ -153,6 +153,11 @@ impl AudioFeed {
         matches!(self, AudioFeed::Live { .. })
     }
 
+    /// A live capture of what is playing, not file playback (see [`AudioSource::is_capture`]).
+    pub fn is_capture(&self) -> bool {
+        matches!(self, AudioFeed::Live { source, .. } if source.is_capture())
+    }
+
     /// Audible position of file playback.
     pub fn position_secs(&self, now: Instant) -> Option<f64> {
         match self {

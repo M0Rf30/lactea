@@ -227,11 +227,8 @@ fn bad_preset_exits_2_and_bad_args_exit_nonzero() {
     let audio = dir.join("a.wav");
     wav(&audio);
     let preset = dir.join("bad.milk");
-    std::fs::write(
-        &preset,
-        "MILKDROP_PRESET_VERSION=100\nper_frame_1=x = = 1;\n",
-    )
-    .unwrap();
+    // not a preset at all (code that does not compile only drops that part)
+    std::fs::write(&preset, "").unwrap();
     let out = dir.join("out");
     let (code, err) = run(&[
         "--preset",

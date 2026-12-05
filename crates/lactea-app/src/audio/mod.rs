@@ -76,6 +76,11 @@ pub trait AudioSource {
     /// Append the interleaved-stereo PCM that became available/audible since the last call.
     fn poll(&mut self, now: Instant, out: &mut Vec<f32>);
     fn shared(&self) -> &SourceShared;
+    /// A live capture of what is playing (as opposed to file playback): when it stops delivering, the visualizer is
+    /// fed silence ([`monitor::StallFill`]).
+    fn is_capture(&self) -> bool {
+        true
+    }
     /// Audible playback position in seconds (file playback only).
     fn position_secs(&self, _now: Instant) -> Option<f64> {
         None

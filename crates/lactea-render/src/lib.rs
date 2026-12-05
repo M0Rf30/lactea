@@ -46,6 +46,7 @@
 mod blend;
 mod blur;
 mod config;
+mod flash_limit;
 mod frame;
 mod geom;
 mod motion;
@@ -64,6 +65,7 @@ pub mod wavegen_md3;
 
 pub use blend::{Md2Blend, Md2OldPass, cosine_interp};
 pub use config::{Compat, CompatRules, CompiledShader, RenderConfig, RenderError, StrokeRaster};
+pub use flash_limit::{FLASH_STATE_FORMAT, FlashLimiter};
 pub use frame::{
     BlurParams, Borders, CustomWave, FrameInput, MainWave, MotionVectors, PassRandom, PostParams,
     ShapeImage, ShapeInstance, WarpGpu, WavePoint,

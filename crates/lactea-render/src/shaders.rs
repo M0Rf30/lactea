@@ -275,7 +275,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 "#;
 
 /// Blur passes (milkdropfs.cpp `BlurPasses`, blur1_ps.fx / blur2_ps.fx). One uniform block:
-/// `c0` = source texsize + inverse, `c1` = w1..w4, `c2` = d1..d4, `c3` = (scale, bias, w_div, 0),
+/// `c0` = source texsize + inverse, `c1` = w1..w4, `c2` = d1..d4, `c3` = (scale, bias, w_div, source offset),
 /// `c5` = (w1, w2, d1, d2), `c6` = (w_div, edge_darken_c1, c2, c3).
 pub const BLUR_SRC: &str = concat!(
     fullscreen_tri_fn!(),
@@ -309,7 +309,9 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {
 @fragment
 fn fs_blur_h(in: VOut) -> @location(0) vec4<f32> {
     // LONG HORIZ. PASS 1 (blur1_ps.fx). "+ moves blur UP, LEFT by 1-pixel increments".
-    let uv2 = in.uv + bp.c0.zw * vec2<f32>(1.0, bp.c3.w);
+    // c3.w is the source offset in texels along y, its magnitude is the offset along x: 0 = none
+    // (`CompatRules::blur_halfpixel_bias` off), +-1 = MD2's bias (sign: see `run_blur`).
+    let uv2 = in.uv + bp.c0.zw * vec2<f32>(abs(bp.c3.w), bp.c3.w);
     let dx = bp.c0.z;
     var blur =
         (textureSampleLevel(tex, samp, uv2 + vec2<f32>( bp.c2.x * dx, 0.0), 0.0).xyz +

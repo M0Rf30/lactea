@@ -315,7 +315,7 @@ per-frame / per-point, one shape's init / per-frame) is dropped and a warning is
 `q`, `t` and `monitor` at 0. Lactea pushes `"<part> dropped: <error>"` to `PresetReport::warnings` and goes on; the
 other parts run (`runtime::compile_part`, the single place). ProjectM and MilkDrop 2 follow the same rule: BeatDrop
 (`state.cpp`, `RecompileExpressions`) and projectM master 5661e7b also drop the failed part (a failed init zeroes the
-`q` / `t` variables). Only the pinned oracle 7b6b04d rejects such a preset.
+`q` / `t` variables). The oracle pin (9e26f5b5) contains 5661e7b; the earlier pin 7b6b04d rejected such presets.
 
 ### Verification
 

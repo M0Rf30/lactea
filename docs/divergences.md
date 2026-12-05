@@ -23,7 +23,8 @@ every column below headed "MilkDrop 2" applies to it too, and its own difference
 | Warp mesh `ang` seam | no fix | patched to -π / +π |
 | Warp mesh cell diagonal | mirrored (projectM mesh row 0 = top) | MD2 orientation |
 | Warp animation terms' `y` | opposite sign fed to the four sin/cos terms | MD2 sign |
-| Blur pass 0 source | sampled with `uv.y` flipped (+1 texel bias goes the other way) | MD2 bias |
+| Blur source offset (`blur_halfpixel_bias`, all three levels' horizontal pass) | none: the source is sampled at the pixel centre (projectM a2c56d2, oracle pin 9e26f5b5) | `+1` source texel right and below (`blur1_ps`: `uv2 = uv + srctexsize.zw*(1,1)`; the `milkdropfs.cpp` `BlurPasses` constants are unchanged). On Direct3D 9, which samples a target pixel at its top-left corner, this centres the blur; on wgpu's pixel centres it shifts it by one source texel (1, 5 and 13 pixels of the main image at 1280x720 for blur1..3). The rule keeps MD2's arithmetic and so inherits that shift; the D3D9-net-effect alternative is `false` (not verified: there is no MD2 oracle) |
+| Blur pass 0 source (only with the offset above) | sampled with `uv.y` flipped (+1 texel bias goes the other way) | MD2 bias |
 | No-shader composite hue corners (`shade_top_first`) | `shade[0..1]` are the top corners | MD2's `v3[0..1]` have `y = +1 + 1/H`, which `support.cpp:179` (`D3DXMatrixOrthoLH(2, -2)`, a y flip) puts at the **bottom** corners |
 | Border / MV / main-wave / shape-outline colours | raw values (clamped by GL) | `Color::Modulo`-style wrap |
 | First frame after preset load (the frame that allocates the blur textures) | presets whose shaders sample `GetBlur1..3`: no shapes/waves/main wave/darken-centre/borders (`BlurTexture::Update` restores FBO 0, projectM bug); all other presets draw them normally | overlays always drawn |
@@ -144,7 +145,7 @@ Details and verification in [`md3.md`](md3.md).
 | `gmegabuf`, `reg00..reg99` | per preset, 8M entries, out of range reads 0 | one 1,048,576-entry array that wraps, shared by all presets and never cleared; registers shared by all presets |
 | `memcpy`, `memset` | `trunc(x + 0.0001)` | `trunc(x)` |
 | Callable functions | table plus `_add _sub _mul _div _neg`, bare `gmem` is a keyword | the 53-entry table only; a bare `gmem` is a variable |
-| Code that fails to compile (`drop_failed_code`) | the part is dropped with a warning and the preset loads (MilkDrop 2 `RecompileExpressions` and projectM master 5661e7b do the same; the pinned oracle 7b6b04d still rejects the preset, so such presets are outside the comparable set); a failed init leaves `q` (wave / shape: `t`) at 0 | the same in every mode. Sprite code and both halves of a `.milk2` follow the same rule (and the same dialect). Under `--compat auto` a preset projectM would drop parts of is first tried under MilkDrop 2 (an identifier split over two lines compiles there); only when neither mode compiles everything is it loaded under projectM with the parts dropped |
+| Code that fails to compile (`drop_failed_code`) | the part is dropped with a warning and the preset loads (MilkDrop 2 `RecompileExpressions` and projectM master 5661e7b do the same; the oracle pin 9e26f5b5 contains 5661e7b, so such presets are comparable; the earlier pin 7b6b04d rejected them); a failed init leaves `q` (wave / shape: `t`) at 0 | the same in every mode. Sprite code and both halves of a `.milk2` follow the same rule (and the same dialect). Under `--compat auto` a preset projectM would drop parts of is first tried under MilkDrop 2 (an identifier split over two lines compiles there); only when neither mode compiles everything is it loaded under projectM with the parts dropped |
 
 ### Double presets (`.milk2`) and blend patterns
 

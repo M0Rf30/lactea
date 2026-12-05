@@ -891,9 +891,13 @@ impl Renderer {
             if i % 2 == 0 {
                 p[1] = ht.w;
                 p[2] = ht.d;
-                // projectM samples the (upside-down stored) source of the first pass with
-                // `uv.y` flipped, so its "+1 texel" bias moves the other way (c3.w).
-                let vsign = if i == 0 && self.rules.blur_src_flipped {
+                // MD2 adds one source texel right and below the pixel centre to cancel Direct3D 9's
+                // half-pixel offset; at OpenGL/wgpu pixel centres that shifts the blur instead, so
+                // projectM (a2c56d2) dropped it. Where it stays, projectM's first pass samples the
+                // (upside-down stored) source with `uv.y` flipped and so biases the other way.
+                let vsign = if !self.rules.blur_halfpixel_bias {
+                    0.0
+                } else if i == 0 && self.rules.blur_src_flipped {
                     -1.0
                 } else {
                     1.0

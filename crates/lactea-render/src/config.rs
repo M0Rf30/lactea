@@ -28,7 +28,8 @@ use lactea_abi::{RunConfig, ShaderInterface};
 /// | comp mesh UV | `uv + 0.5/size` (half-texel) | exact (the D3D9 half-pixel compensation nets to 0) |
 /// | warp-shader `VsOut.diffuse` | `(decay, decay, decay, 1)` | `(1, 1, 1, 1)` |
 /// | no-shader composite hue-tint corners | `shade[0..1]` at the *top* corners (projectM draws the quad in its flipped frame) | `shade[0..1]` at the bottom corners |
-/// | blur pass 0 vertical `+1 texel` bias | `-1` (projectM samples the upside-down stored source with `uv.y` flipped, so the bias goes up) | `+1` (down) |
+/// | blur horizontal passes source offset (`blur_halfpixel_bias`) | none (pixel centre; projectM a2c56d2) | `+1` texel right and below (MD2 `blur1_ps`, source arithmetic kept; see `docs/divergences.md`) |
+/// | blur pass 0 vertical `+1 texel` bias (only with the offset) | `-1` (projectM samples the upside-down stored source with `uv.y` flipped, so the bias goes up) | `+1` (down) |
 /// | warp mesh cell diagonal | bottom-left to top-right in image space (projectM's mesh row 0 is the top) | top-left to bottom-right |
 /// | no-shader composite echo / gamma quad diagonal | `TL,TR,BL,BR` strip: split along top-right to bottom-left (hue-tint colours interpolate differently) | triangles `(0,1,2),(2,1,3)` of `geom::echo_quad` (bottom-right to top-left; MD2's strip `(0,1,2),(1,2,3)` over `v3[0..4]` = `(-W,+H),(+W,+H),(-W,-H),(+W,-H)`, whose `+y` is the *bottom* of the screen under `D3DXMatrixOrthoLH(2, -2)` in `support.cpp`) |
 /// | no-shader echo / gamma quad size | scaled by `VideoEcho`'s `aspectMultX/Y` (x stretched by `H/W` on portrait targets, UVs unchanged) | `1 + 1/size` |
@@ -56,7 +57,7 @@ use lactea_abi::{RunConfig, ShaderInterface};
 /// `MilkDrop3` is `MilkDrop2` plus the MilkDrop 3 deltas (see `docs/md3.md`); every MD3 delta is a field of
 /// [`CompatRules`], and [`Compat::md2_family`] is true for both variants.
 ///
-/// Not switchable (identical in both): blur chain, blur source (previous frame image), blur
+/// Not switchable (identical in both): blur chain taps and weights, blur source (previous frame image), blur
 /// min/max "push apart" typo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Compat {
@@ -113,7 +114,10 @@ pub struct CompatRules {
     /// The no-shader composite hue-tint colours `shade[0..1]` sit at the top corners instead of the bottom ones. MD2's
     /// `v3[0..1]` have `y = +1 + 1/H`, which `support.cpp`'s flipped ortho projection puts at the bottom of the image.
     pub shade_top_first: bool,
-    /// Blur pass 0 samples an upside-down source, so its vertical `+1 texel` bias is `-1`.
+    /// The horizontal blur passes (all levels) sample one source texel right and below the pixel centre (MD2's
+    /// `blur1_ps` compensation for Direct3D 9's half-pixel offset). Off: samples at the pixel centre.
+    pub blur_halfpixel_bias: bool,
+    /// Blur pass 0 samples an upside-down source, so its vertical `+1 texel` bias is `-1` (only with `blur_halfpixel_bias`).
     pub blur_src_flipped: bool,
     /// Warp mesh cells are split bottom-left to top-right in image space instead of top-left to bottom-right.
     pub warp_diag_flipped: bool,
@@ -328,6 +332,7 @@ const MILKDROP2_RULES: CompatRules = CompatRules {
     shader_warp_diffuse_is_decay: false,
     rot_translation_dropped: false,
     shade_top_first: false,
+    blur_halfpixel_bias: true,
     blur_src_flipped: false,
     warp_diag_flipped: false,
     echo_diag_flipped: false,
@@ -407,6 +412,7 @@ impl Compat {
                 shader_warp_diffuse_is_decay: true,
                 rot_translation_dropped: true,
                 shade_top_first: true,
+                blur_halfpixel_bias: false,
                 blur_src_flipped: true,
                 warp_diag_flipped: true,
                 echo_diag_flipped: true,

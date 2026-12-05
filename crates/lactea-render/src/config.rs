@@ -34,6 +34,7 @@ use lactea_abi::{RunConfig, ShaderInterface};
 /// | no-shader composite echo / gamma quad diagonal | `TL,TR,BL,BR` strip: split along top-right to bottom-left (hue-tint colours interpolate differently) | triangles `(0,1,2),(2,1,3)` of `geom::echo_quad` (bottom-right to top-left; MD2's strip `(0,1,2),(1,2,3)` over `v3[0..4]` = `(-W,+H),(+W,+H),(-W,-H),(+W,-H)`, whose `+y` is the *bottom* of the screen under `D3DXMatrixOrthoLH(2, -2)` in `support.cpp`) |
 /// | no-shader echo / gamma quad size | scaled by `VideoEcho`'s `aspectMultX/Y` (x stretched by `H/W` on portrait targets, UVs unchanged) | `1 + 1/size` |
 /// | no-shader gamma pass count | `(int)(gamma - 0.0001) + 1` | `(int)(gamma - 0.001) + 1` |
+/// | user shader redeclares an `include.fx` sampler (`reject_include_sampler_redeclaration`) | accepted, declaration ignored | compile error, the pass falls back to the default shader |
 /// | lines / points | GL rasterisation rules emulated exactly ([`StrokeRaster`]) | D3D9 thin quads |
 /// | custom-wave dots | the 2n-1 vertices of `SmoothWave`, always 1 px (`gl_PointSize` ignored) | the n source points, `1 + thick` px |
 /// | custom-wave thick offset | `1/W` ndc in x *and* y (half a pixel in x, `H/2W` px in y) | `2/W`, `2/H` (one pixel) |
@@ -179,6 +180,10 @@ pub struct CompatRules {
     /// unset `q` value render there and turn NaN (black) on IEEE hardware. projectM applies its `mult()` emulation to
     /// the binary `*` only (part of the projectM translator flavour), so `/` stays IEEE.
     pub d3d9_float_rules: bool,
+    /// A user shader that declares a sampler `include.fx` already declares (`sampler sampler_noise_lq;`,
+    /// `sampler sampler_fc_main;`) fails to compile in D3DX (MD2, BeatDrop, MD3 with the same `include.fx`:
+    /// "redefinition") and the pass falls back to the default shader. projectM's HLSL front end tolerates it.
+    pub reject_include_sampler_redeclaration: bool,
     /// Borders are one 8-vertex / 8-triangle mesh in projectM (`Border.cpp`, mirrored vertically by its y-flipping
     /// projection), four rotated quads in MD2. Identical for sane sizes, different when `ob + ib > 1` or a size is
     /// negative (self-overlapping triangles).
@@ -351,6 +356,7 @@ const MILKDROP2_RULES: CompatRules = CompatRules {
     gl_fill_ties: false,
     gl_varying_fold: false,
     d3d9_float_rules: true,
+    reject_include_sampler_redeclaration: true,
     pm_border_mesh: false,
     custom_slots: 16,
     max_rand_slot: 99,
@@ -431,6 +437,7 @@ impl Compat {
                 gl_fill_ties: true,
                 gl_varying_fold: true,
                 d3d9_float_rules: false,
+                reject_include_sampler_redeclaration: false,
                 pm_border_mesh: true,
                 custom_slots: 4,
                 max_rand_slot: 15,

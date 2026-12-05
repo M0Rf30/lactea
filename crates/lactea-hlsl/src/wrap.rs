@@ -110,6 +110,42 @@ fn declared_names(text: &str) -> std::collections::HashSet<&str> {
     set
 }
 
+/// The first `sampler_*` name the user shader declares that `include.fx` (or the active MD3 / BeatDrop prelude) already
+/// declares or `#define`s: D3DX rejects that as a redefinition (MD2, BeatDrop, MD3), projectM tolerates it.
+pub(crate) fn redeclared_include_sampler(
+    user: &str,
+    prelude: impl Into<Prelude>,
+) -> Option<String> {
+    let prelude = prelude.into();
+    let user = user.replace('\u{1}', "\n").replace("\r\n", "\n");
+    let stripped = strip_comments(&user);
+    let include = strip_comments(INCLUDE_FX);
+    let mut declared = declared_names(&include);
+    if prelude.md3() {
+        declared.extend(declared_names(&MD3_PRELUDE));
+    }
+    if prelude.beatdrop() {
+        declared.extend(declared_names(&BEATDROP_FULL));
+    }
+    let ids = identifiers(&stripped);
+    ids.iter().enumerate().find_map(|(k, id)| {
+        (id.starts_with("sampler_")
+            && k > 0
+            && matches!(
+                ids[k - 1],
+                "sampler"
+                    | "sampler2D"
+                    | "sampler3D"
+                    | "samplerCUBE"
+                    | "SAMPLER1D"
+                    | "SAMPLER2D"
+                    | "SAMPLER3D"
+            )
+            && declared.contains(id))
+        .then(|| (*id).to_owned())
+    })
+}
+
 /// Declarations for the samplers and `texsize_*` constants a shader uses without declaring them.
 ///
 /// projectM (`MilkdropShader::GetReferencedSamplers`, `TranspileHLSLShader`) takes every `sampler_<name>` /

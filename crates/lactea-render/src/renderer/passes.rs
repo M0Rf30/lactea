@@ -569,6 +569,7 @@ impl Renderer {
                 Some(self.warp_vs_bind_group(vu)),
             ),
         };
+        // never read: a tiled GPU need not write it out to memory
         let sink = pass.uv_sink.then_some(wgpu::RenderPassColorAttachment {
             view: &self.warp_sink.view,
             depth_slice: None,

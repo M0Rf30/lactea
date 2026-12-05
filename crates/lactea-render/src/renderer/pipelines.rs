@@ -289,7 +289,7 @@ impl Pipelines {
         }
         // the same vertex stage drawn as one point per mesh vertex into an RGBA32F texel: the GPU's own vertex UVs
         // (`Renderer::gpu_warp_vertex_uv`, motion vector lookups)
-        let warp_uv_readback = {
+        let warp_uv_readback = gpu_uv_readback(device.adapter_info().backend).then(|| {
             let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("warp_uv_readback"),
                 source: wgpu::ShaderSource::Wgsl(shaders::warp_uv_readback(0).into()),
@@ -327,7 +327,7 @@ impl Pipelines {
                 multiview_mask: None,
                 cache: None,
             })
-        };
+        });
         let mut flat = HashMap::new();
         for b in Blend::ALL {
             for (prim, topology) in [
@@ -560,6 +560,8 @@ pub(super) fn validate_wgsl(label: &str, src: &str) -> Result<(), RenderError> {
 }
 
 /// `s.wgsl` (entry `fs_main(in: VsOut) -> @location(0) vec4<f32>`) with a second output `@location(1)` = `in.uv.xy`.
+/// Its alpha is 1: the sink shares the color target's blend ([`super::shader_passes`]), and WebGPU requires an alpha
+/// output from a target whose blend reads the source alpha.
 pub(super) fn with_uv_output(wgsl: &str) -> Option<String> {
     const SIG: &str = "fn fs_main(in: VsOut) -> @location(0) vec4<f32> {";
     let at = wgsl.find(SIG)?;
@@ -571,7 +573,7 @@ pub(super) fn with_uv_output(wgsl: &str) -> Option<String> {
         &wgsl[at + SIG.len()..]
     );
     Some(format!(
-        "{renamed}\nstruct WarpFsOut {{\n    @location(0) color: vec4<f32>,\n    @location(1) uv: vec2<f32>,\n}}\n\n\
-         @fragment\nfn fs_main(in: VsOut) -> WarpFsOut {{\n    var o: WarpFsOut;\n    o.color = fs_main_color(in);\n    o.uv = in.uv.xy;\n    return o;\n}}\n"
+        "{renamed}\nstruct WarpFsOut {{\n    @location(0) color: vec4<f32>,\n    @location(1) uv: vec4<f32>,\n}}\n\n\
+         @fragment\nfn fs_main(in: VsOut) -> WarpFsOut {{\n    var o: WarpFsOut;\n    o.color = fs_main_color(in);\n    o.uv = vec4<f32>(in.uv.xy, 0.0, 1.0);\n    return o;\n}}\n"
     ))
 }

@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.4] - 2026-12-05
+## [0.3.0] - 2026-12-05
+
+0.2.4 re-released as a breaking version; 0.2.4 is yanked. Same code as 0.2.4.
+
+### Changed
+
+- **BREAKING:** wgpu 30 -> 31 ([#42](https://github.com/M0Rf30/lactea/pull/42)). `Engine::new`, `Engine::render` and the
+  rest of the API take wgpu types, so a host must use wgpu 31 too. 0.2.4 shipped this as a patch release and broke
+  hosts that pass their own wgpu 30 device (eframe 0.38, for example); stay on 0.2.3 until your host moves to wgpu 31.
+
+## [0.2.4] - 2026-12-05 [YANKED]
 
 ### Fixed
 

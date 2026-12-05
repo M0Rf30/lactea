@@ -519,7 +519,7 @@ impl TransitionBlender {
             bgl,
             sampler,
             pipelines,
-            srgb_target: output_format.is_srgb(),
+            srgb_target: output_format.has_srgb_suffix(),
         }
     }
 

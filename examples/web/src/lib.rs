@@ -102,7 +102,7 @@ impl Lactea {
             .formats
             .iter()
             .copied()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| js_err("the canvas reports no surface formats"))?;
         let mut config = surface

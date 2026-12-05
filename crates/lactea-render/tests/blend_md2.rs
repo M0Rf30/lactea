@@ -203,3 +203,39 @@ fn old_shaders_are_kept_and_count_for_blur_levels() {
     r.restore_shader_state(st);
     assert_eq!(r.blur_levels_required(), 3);
 }
+
+/// A vertex-alpha list that does not match the warp mesh would index out of bounds while building the blend pass.
+#[test]
+fn blend_vertex_alpha_must_match_the_mesh() {
+    use lactea_render::RenderError;
+    let (device, queue) = gpu_or_skip!();
+    let mut r = Renderer::new(&device, &queue, cfg()).unwrap();
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("target"),
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = target.create_view(&Default::default());
+    for len in [0, 17 * 13 - 1, 17 * 13 + 1] {
+        let mut f = blend_input(0.5);
+        f.md2_blend.as_mut().unwrap().vert_alpha = vec![255; len];
+        let mut enc = device.create_command_encoder(&Default::default());
+        assert!(
+            matches!(
+                r.render_frame(&mut enc, &f, &view),
+                Err(RenderError::Invalid(_))
+            ),
+            "{len} alphas"
+        );
+    }
+}

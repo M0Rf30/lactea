@@ -60,6 +60,14 @@ typedef struct LacteaEngine LacteaEngine;
 // Opaque playlist handle.
 typedef struct LacteaPlaylist LacteaPlaylist;
 
+// Opaque prepared preset (`lactea_prepare_preset`), committed by `lactea_load_prepared` or released by
+// `lactea_prepared_free`.
+typedef struct LacteaPrepared LacteaPrepared;
+
+// Opaque preset preparer: what a worker thread needs to do the CPU part of a preset load
+// (`lactea_preparer_new`). Unlike the engine handle it may be used from any thread, one call at a time or many.
+typedef struct LacteaPreparer LacteaPreparer;
+
 // Which implementation to follow where projectM, MilkDrop 2 and MilkDrop 3 differ (`docs/divergences.md`,
 // `docs/md3.md`): one of the `LACTEA_COMPAT_*` values. A plain `int32_t` so that any bit pattern read
 // from C is a valid Rust value; unknown values are rejected with `LACTEA_STATUS_INVALID_ARGUMENT`.
@@ -337,6 +345,48 @@ LacteaStatus lactea_load_preset_ex(LacteaEngine *engine,
                                    size_t len,
                                    const char *name,
                                    double transition_seconds);
+
+// A preparer that follows the engine's compatibility mode and shader overrides as they are now. It does not
+// reference the engine, and may outlive it. Free with `lactea_preparer_free`. NULL on error.
+//
+// # Safety
+// `engine` valid.
+LacteaPreparer *lactea_preparer_new(LacteaEngine *engine);
+
+// Free a preparer; NULL is ignored.
+//
+// # Safety
+// `preparer` from `lactea_preparer_new`, no call using it in flight, not used afterwards.
+void lactea_preparer_free(LacteaPreparer *preparer);
+
+// Parse a preset and translate its shaders (the CPU work of `lactea_load_preset`) without touching the engine, so
+// a worker thread can do it while the render thread keeps drawing. On success `*out` is a prepared preset for
+// `lactea_load_prepared`; on error `*out` is NULL and `LacteaStatus::Preset` is returned (`lactea_last_error` of
+// the calling thread has the reason; the engine's failure callback does not run). Expression compilation, init
+// code and textures happen in `lactea_load_prepared`, so frames equal those of `lactea_load_preset`.
+//
+// # Safety
+// `preparer` valid; `bytes` points to `len` readable bytes; `name` NULL or NUL-terminated; `out` writable.
+LacteaStatus lactea_prepare_preset(const LacteaPreparer *preparer,
+                                   const uint8_t *bytes,
+                                   size_t len,
+                                   const char *name,
+                                   LacteaPrepared **out);
+
+// Free a prepared preset that was not loaded; NULL is ignored.
+//
+// # Safety
+// `prepared` from `lactea_prepare_preset`, not used afterwards.
+void lactea_prepared_free(LacteaPrepared *prepared);
+
+// `lactea_load_preset_ex` for a prepared preset (`transition_seconds` as there). Consumes `prepared` whatever the
+// result: do not free or reuse it. Errors behave like `lactea_load_preset_ex`, failure callback included.
+//
+// # Safety
+// `engine` valid; `prepared` from `lactea_prepare_preset`, not used afterwards.
+LacteaStatus lactea_load_prepared(LacteaEngine *engine,
+                                  LacteaPrepared *prepared,
+                                  double transition_seconds);
 
 // Register (or, with NULL, remove) the callback for preset-switch requests; `user_data` is passed
 // back unchanged. See `LacteaSwitchRequestedFn`.
@@ -658,6 +708,61 @@ LacteaStatus lactea_touch_destroy(LacteaEngine *engine, float x, float y);
 // # Safety
 // `engine` valid.
 LacteaStatus lactea_touch_destroy_all(LacteaEngine *engine);
+
+// Photosensitivity limit: the largest change per second of any colour channel of any pixel of the picture
+// `lactea_render*` writes (full 0..1 range per second; 0.6 keeps flashes of 3 Hz or more within 10 %). It holds
+// across preset changes and soft cuts, sprites included, and the picture fades in from black when the limit is
+// switched on. `0` switches it off (the default). Negative, NaN or infinite values are `InvalidArgument`. Reduces the
+// risk of a reaction; no guarantee.
+//
+// # Safety
+// `engine` valid.
+LacteaStatus lactea_set_flash_limit(LacteaEngine *engine,
+                                    float limit);
+
+// The flash limit in effect (`lactea_set_flash_limit`); `0` when off or `engine` is NULL.
+//
+// # Safety
+// `engine` NULL or valid.
+float lactea_flash_limit(const LacteaEngine *engine);
+
+// Render the feedback chain at `scale` times the render size (clamped to 0.25..=2.0, 1 = default) and upsample to
+// the target. Reallocates like `lactea_resize` (the feedback image is cleared unless
+// `lactea_set_keep_feedback_on_resize` is on). NaN or a size the device cannot allocate is `InvalidArgument`.
+// Stage images (`lactea_read_stage`) have the internal size.
+//
+// # Safety
+// `engine` valid.
+LacteaStatus lactea_set_render_scale(LacteaEngine *engine,
+                                     float scale);
+
+// The render scale in effect (`lactea_set_render_scale`); `1` when `engine` is NULL.
+//
+// # Safety
+// `engine` NULL or valid.
+float lactea_render_scale(const LacteaEngine *engine);
+
+// Resample the feedback image on `lactea_resize` / `lactea_set_render_scale` instead of clearing it (default off).
+//
+// # Safety
+// `engine` valid.
+LacteaStatus lactea_set_keep_feedback_on_resize(LacteaEngine *engine,
+                                                bool keep);
+
+// Whether the feedback image survives a resize; `false` when `engine` is NULL.
+//
+// # Safety
+// `engine` NULL or valid.
+bool lactea_keep_feedback_on_resize(const LacteaEngine *engine);
+
+// Keep what `lactea_read_stage` needs of the warped stage (id 2): a full-image copy per frame, off by default.
+// Takes effect on the next rendered frame; until then reading stage 2 fails with `LACTEA_STATUS_GPU`. The other
+// stages are always readable.
+//
+// # Safety
+// `engine` valid.
+LacteaStatus lactea_set_capture_stages(LacteaEngine *engine,
+                                       bool capture);
 
 // Copy a pipeline stage of the last rendered frame (`projectm_write_debug_image_on_next_frame`,
 // but pull-style: the library writes no files). `stage`: 0 final, 1 main, 2 warped, 3..=5 blur1..3

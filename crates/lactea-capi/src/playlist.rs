@@ -11,8 +11,12 @@
 //! engine.
 //!
 //! Host callbacks (switched, switch failed, load) must not call functions on the same playlist
-//! handle; they may use the engine. The switched/failed callbacks run after the playlist call has
-//! finished its work; the load callback runs inside it.
+//! handle; they may use the engine, and may destroy it (the load callback included: the playlist then loads
+//! nothing more). The switched/failed callbacks run after the playlist call has finished its work; the load
+//! callback runs inside it.
+//!
+//! A switch the engine requests loads at most [`SWITCH_ATTEMPTS_PER_CALL`] presets per engine call: when that many
+//! failed in a row the retry loop waits for the next call, which continues it with the failures counted so far.
 //!
 //! Not thread-safe, like the rest of the C API: one thread per handle.
 
@@ -84,8 +88,9 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        if let Some(p) = unsafe { self.0.as_mut() } {
-            p.engine = std::ptr::null_mut();
+        if !self.0.is_null() {
+            // only the field: a `play_*` of this playlist may be running, holding the rest of the handle
+            unsafe { (*self.0).engine.set(std::ptr::null_mut()) };
         }
     }
 }
@@ -93,7 +98,9 @@ impl Drop for Link {
 /// Opaque playlist handle.
 pub struct LacteaPlaylist {
     pl: Playlist,
-    engine: *mut LacteaEngine,
+    /// The connected engine, NULL when none. A cell because a host callback inside a `play_*` may destroy the engine,
+    /// which clears this through [`Link`]: the loader reads it again for every load.
+    engine: Cell<*mut LacteaEngine>,
     switched: LacteaPlaylistSwitchedFn,
     switched_user: *mut c_void,
     failed: LacteaPlaylistSwitchFailedFn,
@@ -193,7 +200,7 @@ pub unsafe extern "C" fn lactea_playlist_create(engine: *mut LacteaEngine) -> *m
         })));
         let h = Box::into_raw(Box::new(LacteaPlaylist {
             pl,
-            engine: std::ptr::null_mut(),
+            engine: Cell::new(std::ptr::null_mut()),
             switched: None,
             switched_user: std::ptr::null_mut(),
             failed: None,
@@ -235,14 +242,14 @@ pub unsafe extern "C" fn lactea_playlist_connect(
     engine: *mut LacteaEngine,
 ) {
     with_pl(playlist, (), |p| {
-        if let Some(old) = unsafe { p.engine.as_mut() } {
+        if let Some(old) = unsafe { p.engine.get().as_mut() } {
             old.playlist_link = Link::default();
         }
-        p.engine = std::ptr::null_mut();
+        p.engine.set(std::ptr::null_mut());
         if let Some(e) = unsafe { engine.as_mut() } {
             // dropping the previous link tells the playlist that was connected to this engine
             e.playlist_link = Link(playlist);
-            p.engine = engine;
+            p.engine.set(engine);
         }
     });
 }
@@ -584,10 +591,22 @@ pub unsafe extern "C" fn lactea_playlist_get_position(playlist: *mut LacteaPlayl
 
 type Loader<'a> = &'a mut dyn FnMut(LoadRequest<'_>) -> Result<(), String>;
 
-/// Run one `play_*` of the core with the loader of this handle, then deliver what it raised.
-fn drive(h: *mut LacteaPlaylist, run: impl FnOnce(&mut Playlist, Loader<'_>) -> u32) -> u32 {
+/// Load attempts one engine-driven switch makes per engine call. A list full of broken presets would otherwise load
+/// (and fail on) up to the retry count (500 by default) files inside one `lactea_render`; the rest of the retry loop
+/// continues on the next engine call with the failure count it had, so the retry count still bounds the whole switch.
+const SWITCH_ATTEMPTS_PER_CALL: u32 = 8;
+
+/// Run one `play_*` of the core with the loader of this handle, then deliver what it raised. `limit` is the most
+/// loads it may ask for ([`Playlist::set_attempt_limit`]); a retry loop it leaves parked is continued by the engine's
+/// next call ([`resume_retry`]).
+fn drive(
+    h: *mut LacteaPlaylist,
+    limit: Option<u32>,
+    run: impl FnOnce(&mut Playlist, Loader<'_>) -> u32,
+) -> u32 {
     with_pl(h, 0, |p| {
-        let (engine, load, load_user, events) = (p.engine, p.load, p.load_user, p.events.clone());
+        let (load, load_user, events) = (p.load, p.load_user, p.events.clone());
+        let engine = &p.engine;
         let handled = Cell::new(false);
         let mut loader = |req: LoadRequest<'_>| -> Result<(), String> {
             if let Some(cb) = load {
@@ -597,11 +616,19 @@ fn drive(h: *mut LacteaPlaylist, run: impl FnOnce(&mut Playlist, Loader<'_>) -> 
                     return Ok(());
                 }
             }
-            load_file(engine, req.filename, req.hard_cut)
+            // the callback may have destroyed the engine: the pointer is read after it
+            load_file(engine.get(), req.filename, req.hard_cut)
         };
+        p.pl.set_attempt_limit(limit);
         let position = run(&mut p.pl, &mut loader);
+        if limit.is_some()
+            && p.pl.has_pending_retry()
+            && let Some(e) = unsafe { p.engine.get().as_mut() }
+        {
+            e.outbox.retry_playlist = true;
+        }
         // engine-side events (failed loads) and then the playlist's own
-        unsafe { deliver_events(p.engine) };
+        unsafe { deliver_events(p.engine.get()) };
         let queued = std::mem::take(&mut *events.borrow_mut());
         for ev in queued {
             match ev {
@@ -624,12 +651,17 @@ fn drive(h: *mut LacteaPlaylist, run: impl FnOnce(&mut Playlist, Loader<'_>) -> 
     })
 }
 
-/// Read `filename` and load it into `engine` (no engine: nothing to load, counts as loaded). A
+/// Read `filename` and load it into `engine` (no engine, or one being destroyed: nothing to load, counts as loaded). A
 /// soft cut uses the engine's soft cut duration; a duration of 0 is a hard cut.
 fn load_file(engine: *mut LacteaEngine, filename: &str, hard_cut: bool) -> Result<(), String> {
     let Some(e) = (unsafe { engine.as_mut() }) else {
         return Ok(());
     };
+    // `lactea_destroy` from a callback inside this very call: the engine is only freed when the call returns, and
+    // nothing is loaded into it meanwhile
+    if e.outbox.destroy_pending {
+        return Ok(());
+    }
     let bytes = match std::fs::read(filename) {
         Ok(b) => b,
         Err(err) => {
@@ -670,7 +702,7 @@ pub unsafe extern "C" fn lactea_playlist_set_position(
     new_position: u32,
     hard_cut: bool,
 ) -> u32 {
-    drive(playlist, |pl, load| {
+    drive(playlist, None, |pl, load| {
         pl.set_position(new_position, hard_cut, load)
     })
 }
@@ -684,7 +716,7 @@ pub unsafe extern "C" fn lactea_playlist_play_next(
     playlist: *mut LacteaPlaylist,
     hard_cut: bool,
 ) -> u32 {
-    drive(playlist, |pl, load| pl.play_next(hard_cut, load))
+    drive(playlist, None, |pl, load| pl.play_next(hard_cut, load))
 }
 
 /// `projectm_playlist_play_previous`; returns the new position.
@@ -696,7 +728,7 @@ pub unsafe extern "C" fn lactea_playlist_play_previous(
     playlist: *mut LacteaPlaylist,
     hard_cut: bool,
 ) -> u32 {
-    drive(playlist, |pl, load| pl.play_previous(hard_cut, load))
+    drive(playlist, None, |pl, load| pl.play_previous(hard_cut, load))
 }
 
 /// `projectm_playlist_play_last`: the preset played before this one; returns the new position.
@@ -708,7 +740,7 @@ pub unsafe extern "C" fn lactea_playlist_play_last(
     playlist: *mut LacteaPlaylist,
     hard_cut: bool,
 ) -> u32 {
-    drive(playlist, |pl, load| pl.play_last(hard_cut, load))
+    drive(playlist, None, |pl, load| pl.play_last(hard_cut, load))
 }
 
 /// The engine raised a switch request: with a playlist connected it plays the next preset
@@ -721,8 +753,24 @@ pub(crate) fn handle_switch_request(engine: *mut LacteaEngine, hard_cut: bool) -
     if h.is_null() {
         return false;
     }
-    drive(h, |pl, load| pl.play_next(hard_cut, load));
+    drive(h, Some(SWITCH_ATTEMPTS_PER_CALL), |pl, load| {
+        pl.play_next(hard_cut, load)
+    });
     true
+}
+
+/// Continue the retry loop a switch request left parked at its attempt limit (see [`SWITCH_ATTEMPTS_PER_CALL`]).
+pub(crate) fn resume_retry(engine: *mut LacteaEngine) {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return;
+    };
+    let h = e.playlist_link.0;
+    if h.is_null() {
+        return;
+    }
+    drive(h, Some(SWITCH_ATTEMPTS_PER_CALL), |pl, load| {
+        pl.resume(load)
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1034,5 +1082,120 @@ mod tests {
             lactea_playlist_destroy(h);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Counts the loads it is asked for and declines them (the playlist loads the file itself).
+    unsafe extern "C" fn count_load(
+        _index: u32,
+        _f: *const c_char,
+        _hard: bool,
+        user: *mut c_void,
+    ) -> bool {
+        unsafe { &mut *user.cast::<Seen>() }.requested += 1;
+        false
+    }
+
+    #[test]
+    fn a_render_call_makes_a_bounded_number_of_load_attempts() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("lactea-capi-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("zz-good.milk");
+        std::fs::write(&good, lactea::IDLE_PRESET).unwrap();
+        unsafe {
+            let mut seen = Seen::default();
+            let user = (&raw mut seen).cast();
+            let h = lactea_playlist_create(e);
+            lactea_playlist_set_preset_load_event_callback(h, Some(count_load), user);
+            lactea_playlist_set_preset_switch_failed_event_callback(h, Some(on_failed), user);
+            for i in 0..40 {
+                let missing =
+                    CString::new(dir.join(format!("missing-{i:02}.milk")).to_str().unwrap())
+                        .unwrap();
+                assert!(lactea_playlist_add_preset(h, missing.as_ptr(), false));
+            }
+            let good = CString::new(good.to_str().unwrap()).unwrap();
+            assert!(lactea_playlist_add_preset(h, good.as_ptr(), false));
+            assert_eq!(lactea_playlist_size(h), 41);
+
+            let mut s = std::mem::MaybeUninit::<LacteaSwitchSettings>::uninit();
+            lactea_get_switch_settings(e, s.as_mut_ptr());
+            let mut s = s.assume_init();
+            (s.preset_duration, s.easter_egg, s.soft_cut_duration) = (1.0, 0.0, 0.0);
+            assert_eq!(lactea_set_switch_settings(e, &s), LacteaStatus::Ok);
+            lactea_playlist_set_position(h, 40, true);
+            seen.requested = 0;
+
+            // the display time runs out: 40 broken presets lie ahead, 500 retries are allowed
+            let mut most = 0;
+            for frame in 0..180u32 {
+                seen.requested = 0;
+                assert_eq!(
+                    lactea_render(e, f64::from(frame) / 60.0, frame),
+                    LacteaStatus::Ok
+                );
+                most = most.max(seen.requested);
+            }
+            assert!(most > 0, "the switch request never loaded anything");
+            assert!(
+                most <= SWITCH_ATTEMPTS_PER_CALL,
+                "{most} loads in one render call"
+            );
+            // the loop continued across calls (more broken presets were dropped than one call may try) until the
+            // working preset was reached; nothing was reported as failed
+            assert!(
+                lactea_playlist_size(h) < 41 - SWITCH_ATTEMPTS_PER_CALL,
+                "{}",
+                lactea_playlist_size(h)
+            );
+            assert_eq!(lactea_playlist_get_position(h), lactea_playlist_size(h) - 1);
+            assert!(seen.failed.is_empty(), "{:?}", seen.failed);
+            lactea_playlist_destroy(h);
+            lactea_destroy(e);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Destroys the engine (`user` is the engine) from inside the load callback and counts the calls.
+    unsafe extern "C" fn destroy_engine_on_load(
+        _index: u32,
+        _f: *const c_char,
+        _hard: bool,
+        user: *mut c_void,
+    ) -> bool {
+        let (engine, calls) = unsafe { &mut *user.cast::<(*mut LacteaEngine, u32)>() };
+        *calls += 1;
+        unsafe { lactea_destroy(*engine) };
+        false
+    }
+
+    #[test]
+    fn a_load_callback_that_destroys_the_engine_ends_the_loading() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        unsafe {
+            let mut state = (e, 0u32);
+            let h = lactea_playlist_create(e);
+            lactea_playlist_set_preset_load_event_callback(
+                h,
+                Some(destroy_engine_on_load),
+                (&raw mut state).cast(),
+            );
+            for name in [c"/nope/a.milk", c"/nope/b.milk", c"/nope/c.milk"] {
+                assert!(lactea_playlist_add_preset(h, name.as_ptr(), false));
+            }
+            lactea_playlist_play_next(h, true);
+            // the engine is gone: nothing is loaded into it and the retry loop does not go on asking
+            assert_eq!(state.1, 1);
+            assert_eq!(lactea_playlist_size(h), 3);
+            assert!((*h).engine.get().is_null());
+            lactea_playlist_destroy(h);
+        }
     }
 }

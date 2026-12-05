@@ -46,11 +46,7 @@ impl Engine {
                 None => None,
             };
             match found.as_deref() {
-                Some(Media::Still(img))
-                    if img.width > 0
-                        && img.height > 0
-                        && img.rgba8.len() == (img.width * img.height * 4) as usize =>
-                {
+                Some(Media::Still(img)) if img.is_well_formed() => {
                     match renderer.set_user_texture(&im.name, img.width, img.height, &img.rgba8) {
                         Ok(()) => report.resolved_textures.push((im.name.clone(), im.name)),
                         Err(e) => {

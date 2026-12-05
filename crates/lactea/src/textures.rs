@@ -16,6 +16,16 @@ pub struct Image {
     pub rgba8: Vec<u8>,
 }
 
+impl Image {
+    /// Non-empty with exactly `width * height * 4` bytes. The size is multiplied in `u64`: a caller-supplied
+    /// `width * height * 4` does not fit `u32` for large dimensions.
+    pub(crate) fn is_well_formed(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && u64::from(self.width) * u64::from(self.height) * 4 == self.rgba8.len() as u64
+    }
+}
+
 /// Source of user textures (`sampler_<name>` in preset shaders).
 ///
 /// Names are lowercase without the `sampler_` / `fw_`-style prefix and without file extension

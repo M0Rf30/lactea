@@ -446,6 +446,10 @@ impl AudioSource for FilePlayer {
         self.rate
     }
 
+    fn is_capture(&self) -> bool {
+        false
+    }
+
     fn poll(&mut self, now: Instant, out: &mut Vec<f32>) {
         self.scratch.clear();
         drain_ring(&mut self.tap, &mut self.scratch);

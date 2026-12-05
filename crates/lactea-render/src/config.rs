@@ -48,9 +48,10 @@ use lactea_abi::{RunConfig, ShaderInterface};
 /// | `shapecode_N_image` key (`custom_shape_image`) | read | not a key (stays in `extra`) |
 /// | no-shader composite sampler address (`noshader_comp_wrap`) | clamp | wrap |
 /// | expression language (`md3_ns_eel2`) | projectm-eval | projectm-eval / projectm-eval / ns-eel2 (MilkDrop 3 only) |
-/// | preset code that fails to compile (`md3_drop_failed_code`) | the preset is rejected | the preset is rejected (MilkDrop 2 itself drops the part; not ported) / MilkDrop 3 drops the part and loads |
+/// | preset code that fails to compile (`drop_failed_code`) | the part is dropped and the preset loads | the part is dropped and the preset loads | the part is dropped and the preset loads |
 /// | `.milk2` double presets (`md3_double_preset`) | not loaded (error) | not loaded (error) |
 /// | soft-cut blend patterns (`md3_blend_patterns`) | (projectM transition shaders) | BeatDrop's 19 (MD3: its 30) |
+/// | main waveform modes 9..17 (`md2_wave_modes_9_17`) | projectM's own 16-mode list (`pm_waveforms`) | BeatDrop / MilkDrop2077 modes (MD3: its own 17) |
 ///
 /// `MilkDrop3` is `MilkDrop2` plus the MilkDrop 3 deltas (see `docs/md3.md`); every MD3 delta is a field of
 /// [`CompatRules`], and [`Compat::md2_family`] is true for both variants.
@@ -224,6 +225,10 @@ pub struct CompatRules {
     /// The main waveform follows MilkDrop 3 (`wavegen_md3::main_wave_geometry_md3_raw`): 17 modes `0..=16` selected by
     /// the C remainder `(int)wave_mode % 17` (a negative result draws 480 zero vertices), one channel per formula.
     pub md3_wave_modes: bool,
+    /// The MilkDrop 2 `DrawWave` port also draws the BeatDrop / MilkDrop2077 modes `9..=17` (`NUM_WAVES` = 18 in
+    /// `md_defines.h`; `wavegen::main_wave_geometry_raw`). Off, those modes draw nothing (projectM has its own
+    /// mode list, MilkDrop 3 its own 17 modes under [`md3_wave_modes`](Self::md3_wave_modes)).
+    pub md2_wave_modes_9_17: bool,
     /// Largest `sides` a custom shape is drawn with (smallest is 3): projectM and MilkDrop 2 100, MilkDrop 3 500.
     pub max_shape_sides: i32,
     /// MilkDrop 3 adds the four warp `sin` / `cos` terms to the warp UV only when `|warp| > 0.0001`.
@@ -264,9 +269,10 @@ pub struct CompatRules {
     /// and registers that outlive presets, ...) instead of projectm-eval. `docs/md3.md`, "Expression engine".
     pub md3_ns_eel2: bool,
     /// A code part that fails to compile is dropped (with a warning) and the preset still loads: a failed init part
-    /// zeroes the post-init `q` values, a failed per-frame / per-vertex / wave / shape part simply does not run.
-    /// Otherwise the first failing part rejects the preset (`EngineError::Compile`).
-    pub md3_drop_failed_code: bool,
+    /// zeroes the post-init `q` (wave / shape init: `t`) values, a failed per-frame / per-vertex / wave / shape part
+    /// simply does not run. Otherwise the first failing part rejects the preset (`EngineError::Compile`). Every mode
+    /// sets it: MilkDrop 2 and projectM master drop the part too.
+    pub drop_failed_code: bool,
     /// MilkDrop 3 `.milk2` double presets: two presets in one file, played as a frozen MD2 soft cut with its own
     /// progress modes (`docs/md3.md`). Loading a `.milk2` without this rule is an error.
     pub md3_double_preset: bool,
@@ -355,6 +361,7 @@ const MILKDROP2_RULES: CompatRules = CompatRules {
     noshader_comp_wrap: true,
     shader_time_wrap: false,
     md3_wave_modes: false,
+    md2_wave_modes_9_17: true,
     max_shape_sides: 100,
     md3_warp_skip_tiny: false,
     md3_border_gate: false,
@@ -367,7 +374,7 @@ const MILKDROP2_RULES: CompatRules = CompatRules {
     md3_shader_time: false,
     md3_md2_comp_effects: false,
     md3_ns_eel2: false,
-    md3_drop_failed_code: false,
+    drop_failed_code: true,
     md3_double_preset: false,
     md3_blend_patterns: false,
     md3_preset_sprites: false,
@@ -432,6 +439,7 @@ impl Compat {
                 custom_shape_image: true,
                 noshader_comp_wrap: false,
                 shader_time_wrap: true,
+                md2_wave_modes_9_17: false,
                 // BeatDrop's shader inputs and expression variables do not exist in projectM
                 md2_shader_inputs: false,
                 md2_input_vars: false,
@@ -442,6 +450,8 @@ impl Compat {
             // The MilkDrop 3 deltas go here, one `CompatRules` field each.
             Compat::MilkDrop3 => CompatRules {
                 md3_wave_modes: true,
+                // MD3's own mode list replaces the BeatDrop one
+                md2_wave_modes_9_17: false,
                 max_shape_sides: 500,
                 md3_warp_skip_tiny: true,
                 md3_border_gate: true,
@@ -455,7 +465,7 @@ impl Compat {
                 shader_time_wrap: true,
                 md3_md2_comp_effects: true,
                 md3_ns_eel2: true,
-                md3_drop_failed_code: true,
+                drop_failed_code: true,
                 md3_double_preset: true,
                 md3_blend_patterns: true,
                 md3_preset_sprites: true,
@@ -498,9 +508,10 @@ pub enum StrokeRaster {
 /// Renderer construction parameters.
 #[derive(Clone, Debug)]
 pub struct RenderConfig {
-    /// Internal image width (`m_nTexSizeX`; MD2 "auto exact" = window size), also the output width.
+    /// Output width and, at render scale 1 (`Renderer::set_render_scale`), the internal image width (`m_nTexSizeX`;
+    /// MD2 "auto exact" = window size).
     pub width: u32,
-    /// Internal image height, also the output height.
+    /// Output height and, at render scale 1, the internal image height.
     pub height: u32,
     /// Warp mesh cells `[gx, gy]` (both even, e.g. `[48, 36]`).
     pub mesh: [u32; 2],

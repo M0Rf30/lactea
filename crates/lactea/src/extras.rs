@@ -218,6 +218,7 @@ mod tests {
             ..Default::default()
         };
         let mut e = Engine::new(&device, &queue, cfg).unwrap();
+        e.set_capture_stages(true);
         e.load_preset(MILK.as_bytes(), "t", Transition::Cut)
             .unwrap();
         let view = target(&device, 64, 36);
@@ -299,7 +300,8 @@ mod tests {
         e.load_preset(MILK.as_bytes(), "good", Transition::Cut)
             .unwrap();
         assert!(rx.try_recv().is_err());
-        let bad = "[preset00]\nper_frame_1=x = (;\n";
+        // code that does not compile only drops that part; an empty file is not a preset at all
+        let bad = "";
         assert!(
             e.load_preset(bad.as_bytes(), "bad", Transition::Cut)
                 .is_err()

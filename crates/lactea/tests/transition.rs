@@ -342,7 +342,7 @@ fn failed_load_keeps_the_running_transition() {
         )
         .unwrap();
     rig.step();
-    let bad = b"MILKDROP_PRESET_VERSION=100\nper_frame_1=zoom = = 3;\n";
+    let bad = b""; // not a preset (code that does not compile only drops that part)
     assert!(
         rig.engine
             .load_preset(bad, "bad", Transition::Soft { seconds: 1.0 })

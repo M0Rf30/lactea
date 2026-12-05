@@ -6,6 +6,7 @@
 
 use crate::blur;
 use crate::config::{Compat, CompatRules, CompiledShader, RenderConfig, RenderError, StrokeRaster};
+use crate::flash_limit::{FALLBACK_FRAME_SECONDS, FlashLimiter};
 use crate::frame::{FrameInput, ShapeImage};
 use crate::geom::{self, WarpVertex, WfVertex};
 use crate::motion::MotionVectorState;
@@ -601,6 +602,12 @@ struct Pipelines {
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
+    /// Bilinear blit into the host's output format, built when the internal image is not the output's size.
+    blit_linear: std::sync::OnceLock<wgpu::RenderPipeline>,
+    /// Bilinear copy between `INTERNAL_FORMAT` images of different sizes (keeping the feedback image on a resize),
+    /// built on first use.
+    resample: std::sync::OnceLock<wgpu::RenderPipeline>,
+    output_format: wgpu::TextureFormat,
     mesh_vs: wgpu::ShaderModule,
     /// `[linear wrap, linear clamp, point wrap, point clamp]` with mips, then the same four limited to level 0
     samplers: [wgpu::Sampler; 8],
@@ -817,6 +824,28 @@ fn checked_geometry(
 // Renderer
 // ---------------------------------------------------------------------------------------
 
+/// The flash limit and what `render_frame` needs to apply it.
+struct FlashState {
+    /// Largest change of a colour channel per second.
+    limit: f32,
+    limiter: FlashLimiter,
+    /// Time of the last limited frame.
+    last_time: Option<f64>,
+}
+
+/// Smallest and largest [`Renderer::set_render_scale`].
+const RENDER_SCALE_RANGE: (f32, f32) = (0.25, 2.0);
+
+/// Internal image size for an output size and render scale (at least one pixel per axis).
+fn scaled_size(out: (u32, u32), scale: f32) -> (u32, u32) {
+    let f = |v: u32| ((f64::from(v) * f64::from(scale)).round() as u32).max(1);
+    if scale == 1.0 {
+        out
+    } else {
+        (f(out.0), f(out.1))
+    }
+}
+
 /// The MilkDrop 2 frame renderer. See the crate docs for the pass order.
 pub struct Renderer {
     device: wgpu::Device,
@@ -826,8 +855,18 @@ pub struct Renderer {
     geom: MeshGeometry,
     /// Triangles of the GPU warp mesh over the unique vertices of [`geom::build_warp_gpu_vertices`].
     warp_indices: Option<(wgpu::Buffer, u32)>,
-    /// See [`Renderer::blit`].
-    blit_bg: std::cell::RefCell<Option<wgpu::BindGroup>>,
+    /// See [`Renderer::blit`]: per source image (`final`, then the two flash limiter images).
+    blit_bg: std::cell::RefCell<[Option<wgpu::BindGroup>; 3]>,
+    /// Size of the host target ([`Renderer::output_size`]); `cfg.width x cfg.height` is the internal image.
+    out_size: (u32, u32),
+    /// Internal image size relative to the output ([`Renderer::set_render_scale`]).
+    render_scale: f32,
+    /// [`Renderer::set_keep_feedback_on_resize`].
+    keep_feedback_on_resize: bool,
+    /// [`Renderer::set_capture_warped`].
+    capture_warped: bool,
+    /// [`Renderer::set_flash_limit`]; `None` allocates nothing and records no pass.
+    flash: Option<FlashState>,
     /// Bind groups of blur passes 1.. keyed by their uniform values (see `Renderer::run_blur`); dropped on `resize`.
     blur_bg: std::cell::RefCell<Vec<Option<BlurBindGroup>>>,
     rot: RotParams,
@@ -1001,7 +1040,10 @@ impl Renderer {
     ) -> Result<Self, RenderError> {
         let geom = checked_geometry(device, &cfg)?;
         let pipes = std::sync::Arc::new(Pipelines::new(device, cfg.output_format));
-        Ok(Self::assemble(device, queue, cfg, geom, pipes, None))
+        let out_size = (cfg.width, cfg.height);
+        Ok(Self::assemble(
+            device, queue, cfg, out_size, 1.0, geom, pipes, None,
+        ))
     }
 
     /// A second renderer with the same configuration that shares this one's pipelines and
@@ -1022,6 +1064,8 @@ impl Renderer {
             &self.device,
             &self.queue,
             cfg,
+            self.out_size,
+            self.render_scale,
             self.geom.clone(),
             std::sync::Arc::clone(&self.pipes),
             Some(self.noise.clone()),
@@ -1031,13 +1075,18 @@ impl Renderer {
             r.min_blur_levels = self.min_blur_levels;
         }
         r.rot = self.rot.clone();
+        r.keep_feedback_on_resize = self.keep_feedback_on_resize;
+        r.capture_warped = self.capture_warped;
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         cfg: RenderConfig,
+        out_size: (u32, u32),
+        render_scale: f32,
         geom: MeshGeometry,
         pipes: std::sync::Arc<Pipelines>,
         shared_noise: Option<Vec<Tex>>,
@@ -1097,6 +1146,11 @@ impl Renderer {
             geom,
             warp_indices,
             blit_bg: Default::default(),
+            out_size,
+            render_scale,
+            keep_feedback_on_resize: false,
+            capture_warped: cfg!(feature = "diagnostics"),
+            flash: None,
             blur_bg: Default::default(),
             rot,
             pipes,
@@ -1170,33 +1224,160 @@ impl Renderer {
         self.cfg.stroke = s;
     }
 
-    /// Resize the internal image (and output). Clears every texture and forgets the previous
-    /// frame (`m_nFramesSinceResize = 0`). Noise and user textures are kept.
+    /// Resize the output to `width x height` and the internal image to that times the render scale
+    /// ([`Renderer::set_render_scale`]). Clears every texture and forgets the previous frame
+    /// (`m_nFramesSinceResize = 0`), except that with [`Renderer::set_keep_feedback_on_resize`] the previous `main`
+    /// image is resampled into the new size. Noise and user textures are kept; an active flash limit
+    /// ([`Renderer::set_flash_limit`]) fades in from black again.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
+        self.reallocate((width, height), self.render_scale)
+    }
+
+    /// Render the feedback chain (`main`, warped, blur and final images) at `scale` times the output size and
+    /// upsample the composite to the host target when blitting (bilinear). `1.0` (the default) renders at the output
+    /// size and blits as before. `scale` is clamped to 0.25..=2.0; NaN is an error. Changing the scale reallocates
+    /// every image like [`Renderer::resize`]; [`Renderer::config`] reports the internal size from then on
+    /// ([`Renderer::output_size`] stays the target's).
+    ///
+    /// Fails with [`RenderError::Invalid`] (changing nothing) for NaN or when the internal size exceeds the device's
+    /// texture limit.
+    pub fn set_render_scale(&mut self, scale: f32) -> Result<(), RenderError> {
+        if scale.is_nan() {
+            return Err(RenderError::Invalid(
+                "render scale must be a number".to_owned(),
+            ));
+        }
+        let scale = scale.clamp(RENDER_SCALE_RANGE.0, RENDER_SCALE_RANGE.1);
+        if scale == self.render_scale {
+            return Ok(());
+        }
+        self.reallocate(self.out_size, scale)
+    }
+
+    /// The render scale in effect ([`Renderer::set_render_scale`]).
+    pub fn render_scale(&self) -> f32 {
+        self.render_scale
+    }
+
+    /// Size of the host target `render_frame` blits to. Equals `config().width x config().height` at render scale 1.
+    pub fn output_size(&self) -> (u32, u32) {
+        self.out_size
+    }
+
+    /// Keep the feedback image across [`Renderer::resize`] / [`Renderer::set_render_scale`]: the previous `main`
+    /// image is resampled (bilinear) into the new size instead of starting from black, so the picture does not
+    /// restart when a window is dragged. Off by default (MilkDrop 2 and projectM clear everything).
+    pub fn set_keep_feedback_on_resize(&mut self, keep: bool) {
+        self.keep_feedback_on_resize = keep;
+    }
+
+    /// Whether the feedback image survives a resize ([`Renderer::set_keep_feedback_on_resize`]).
+    pub fn keep_feedback_on_resize(&self) -> bool {
+        self.keep_feedback_on_resize
+    }
+
+    /// Keep a copy of the image right after the warp pass so [`Stage::Warped`] can be read back. Off by default
+    /// (the copy costs a full-image GPU copy every frame) and on with the `diagnostics` feature. While off,
+    /// `read_stage(Stage::Warped)` fails with [`RenderError::Invalid`]; the other stages are unaffected. Takes effect
+    /// on the next frame.
+    pub fn set_capture_warped(&mut self, capture: bool) {
+        self.capture_warped = capture;
+    }
+
+    /// Whether the warped stage is captured ([`Renderer::set_capture_warped`]).
+    pub fn capture_warped(&self) -> bool {
+        self.capture_warped
+    }
+
+    /// Limit how fast every colour channel of every pixel of the picture `render_frame` blits can change
+    /// (photosensitivity): `Some(max_change_per_second)` in units of the full 0..1 range, `None` (the default) off.
+    /// The rate uses `FrameInput::time` differences, so it does not depend on the frame rate: a channel flashing at
+    /// `f` Hz swings by at most `limit / (2 f)` (0.6 keeps flashes of 3 Hz or more within 10 % of the range);
+    /// slow changes pass unchanged. The picture fades in from black when the limit is switched on or the size changes.
+    /// This reduces the risk of a reaction; it is no guarantee.
+    ///
+    /// Only `render_frame`'s blit is limited: not `render_frame_to_output` / [`Renderer::output_view`] (hosts that
+    /// blend presets limit their blend with a [`FlashLimiter`]) and not sprites drawn onto the target afterwards.
+    /// Off, the pass, its images and its pipeline do not exist. Changing the limit while on keeps the shown frame.
+    ///
+    /// Fails with [`RenderError::Invalid`] for a limit that is not a positive finite number, or when the images
+    /// cannot be allocated.
+    pub fn set_flash_limit(&mut self, limit: Option<f32>) -> Result<(), RenderError> {
+        match limit {
+            None => self.flash = None,
+            Some(l) if !(l.is_finite() && l > 0.0) => {
+                return Err(RenderError::Invalid(format!(
+                    "flash limit must be a positive finite number, got {l}"
+                )));
+            }
+            Some(l) => match &mut self.flash {
+                Some(f) => f.limit = l,
+                None => {
+                    self.flash = Some(FlashState {
+                        limit: l,
+                        limiter: FlashLimiter::new(&self.device, self.cfg.width, self.cfg.height)?,
+                        last_time: None,
+                    });
+                }
+            },
+        }
+        *self.blit_bg.borrow_mut() = Default::default();
+        Ok(())
+    }
+
+    /// The flash limit in effect ([`Renderer::set_flash_limit`]).
+    pub fn flash_limit(&self) -> Option<f32> {
+        self.flash.as_ref().map(|f| f.limit)
+    }
+
+    /// Reallocate every size-dependent image for an output size and render scale, keeping the feedback image if
+    /// asked to. Nothing changes if the sizes are refused.
+    fn reallocate(&mut self, out: (u32, u32), scale: f32) -> Result<(), RenderError> {
+        check_size(&self.device, out.0, out.1)?;
+        let (width, height) = scaled_size(out, scale);
         check_size(&self.device, width, height)?;
-        self.geom = MeshGeometry::new(self.cfg.mesh[0], self.cfg.mesh[1], width, height)?;
+        let new_flash = match &self.flash {
+            Some(_) => Some(FlashLimiter::new(&self.device, width, height)?),
+            None => None,
+        };
+        let geom = MeshGeometry::new(self.cfg.mesh[0], self.cfg.mesh[1], width, height)?;
+
+        self.geom = geom;
         self.cfg.width = width;
         self.cfg.height = height;
+        self.out_size = out;
+        self.render_scale = scale;
         let d = &self.device;
-        self.main = [
-            create_target(d, width, height, "main0"),
-            create_target(d, width, height, "main1"),
-        ];
+        let old_main = std::mem::replace(
+            &mut self.main,
+            [
+                create_target(d, width, height, "main0"),
+                create_target(d, width, height, "main1"),
+            ],
+        );
         self.warped = create_target(d, width, height, "warped");
         self.warp_sink = create_sink(d, width, height);
         self.final_tex = create_target(d, width, height, "final");
-        *self.blit_bg.borrow_mut() = None;
+        *self.blit_bg.borrow_mut() = Default::default();
         self.blur_bg.borrow_mut().clear();
         self.blur = blur::blur_tex_sizes(width, height)
             .iter()
             .enumerate()
             .map(|(i, &(bw, bh))| create_target(d, bw, bh, &format!("blur{i}")))
             .collect();
+        if let (Some(f), Some(l)) = (&mut self.flash, new_flash) {
+            f.limiter = l;
+            f.last_time = None;
+        }
+        let old_idx = self.main_idx;
         self.main_idx = 0;
         self.forget_prev_warp();
         self.mv_state.reset();
         self.frames_since_resize = 0;
         self.clear_all();
+        if self.keep_feedback_on_resize {
+            self.resample_main(&old_main[old_idx]);
+        }
         Ok(())
     }
 
@@ -1656,6 +1837,11 @@ impl Renderer {
         let t = match stage {
             Stage::Final => &self.final_tex,
             Stage::Main => &self.main[self.main_idx],
+            Stage::Warped if !self.capture_warped => {
+                return Err(RenderError::Invalid(
+                    "the warped stage is not captured: call set_capture_warped(true) before the frame".to_owned(),
+                ));
+            }
             Stage::Warped => &self.warped,
             Stage::Blur1 => &self.blur[1],
             Stage::Blur2 => &self.blur[3],
@@ -1793,10 +1979,12 @@ impl Renderer {
     ///
     /// All per-frame GPU data is baked into buffers at record time, so frames may be recorded in
     /// any order, but the encoder must be submitted before [`Renderer::read_stage`] is called.
-    /// `target` must be a view of a `cfg.width x cfg.height` texture of `cfg.output_format`.
+    /// `target` must be a view of an [`Renderer::output_size`] texture of `cfg.output_format` (the internal image is
+    /// upsampled to it when the render scale is not 1).
     ///
     /// Fails with [`RenderError::Invalid`] (recording nothing) if `input.warp_uv` does not match the mesh or
-    /// `input.md2_blend` is set without `Compat::MilkDrop2` / `Compat::MilkDrop3`.
+    /// `input.md2_blend` is set without `Compat::MilkDrop2` / `Compat::MilkDrop3` or its `vert_alpha` does not match
+    /// the mesh.
     pub fn render_frame(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1891,6 +2079,17 @@ impl Renderer {
             return Err(RenderError::Invalid(
                 "FrameInput.md2_blend needs Compat::MilkDrop2 or Compat::MilkDrop3".to_owned(),
             ));
+        }
+        if let Some(bl) = &input.md2_blend
+            && bl.vert_alpha.len() != self.geom.vertex_count()
+        {
+            return Err(RenderError::Invalid(format!(
+                "FrameInput.md2_blend.vert_alpha has {} entries, the {}x{} mesh needs {}",
+                bl.vert_alpha.len(),
+                self.geom.gx,
+                self.geom.gy,
+                self.geom.vertex_count()
+            )));
         }
         Ok(())
     }

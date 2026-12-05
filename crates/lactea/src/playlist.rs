@@ -255,6 +255,18 @@ pub struct Playlist {
     rng: StreamRng,
     on_switched: Option<SwitchedFn>,
     on_failed: Option<FailedFn>,
+    attempt_limit: Option<u32>,
+    retry: Option<Retry>,
+}
+
+/// A retry loop that [`Playlist::set_attempt_limit`] stopped before it succeeded or gave up.
+#[derive(Clone, Copy)]
+struct Retry {
+    /// The replacement to try next (the failed item is already removed).
+    index: u32,
+    hard_cut: bool,
+    /// Failures so far, counted against [`Playlist::retry_count`].
+    failed: u32,
 }
 
 impl Playlist {
@@ -271,6 +283,8 @@ impl Playlist {
             rng: StreamRng::new(seed, "playlist_shuffle"),
             on_switched: None,
             on_failed: None,
+            attempt_limit: None,
+            retry: None,
         }
     }
 
@@ -290,6 +304,7 @@ impl Playlist {
     pub fn clear(&mut self) {
         self.history.clear();
         self.items.clear();
+        self.retry = None;
     }
 
     /// All items in order.
@@ -465,6 +480,33 @@ impl Playlist {
         self.retry_count
     }
 
+    /// Most presets one `play_*` call (or [`Playlist::resume`]) asks `load` for before it stops, `None` (the
+    /// default) for no limit. A host that loads inside its frame loop uses this so a list full of broken presets
+    /// (up to [`Playlist::retry_count`] failures, 500 by default) cannot stall one frame. The call returns with
+    /// the failed items removed and the retry loop parked: [`Playlist::has_pending_retry`] is `true` and
+    /// [`Playlist::resume`] continues it with the failure count it had, so the retry count still bounds the
+    /// failures of the whole switch. A limit of 0 counts as 1.
+    pub fn set_attempt_limit(&mut self, limit: Option<u32>) {
+        self.attempt_limit = limit.map(|l| l.max(1));
+    }
+
+    /// Whether the last `play_*` / [`Playlist::resume`] stopped at the attempt limit.
+    pub fn has_pending_retry(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    /// Continue the retry loop parked by [`Playlist::set_attempt_limit`]; returns the position afterwards. Without a
+    /// parked loop nothing is loaded.
+    pub fn resume<L>(&mut self, mut load: L) -> u32
+    where
+        L: FnMut(LoadRequest<'_>) -> Result<(), String>,
+    {
+        if let Some(r) = self.retry.take() {
+            self.run_attempts(r.index, r.hard_cut, r.failed, &mut load);
+        }
+        self.position()
+    }
+
     /// `projectm_playlist_set_preset_switched_event_callback`: `(is_hard_cut, index)`.
     pub fn set_preset_switched_callback(&mut self, cb: Option<SwitchedFn>) {
         self.on_switched = cb;
@@ -574,12 +616,30 @@ impl Playlist {
     /// projectM's `PlayPresetIndex`: ask `load` for the preset at `index`; on `Err` drop the item
     /// from the list, pick the replacement the way the last navigation moved, and retry, up to the
     /// retry count; then raise the failure event. On success raises the switched event.
-    fn play_index<L>(&mut self, mut index: u32, hard_cut: bool, load: &mut L)
+    fn play_index<L>(&mut self, index: u32, hard_cut: bool, load: &mut L)
     where
         L: FnMut(LoadRequest<'_>) -> Result<(), String>,
     {
-        let mut failed = 0u32;
+        self.run_attempts(index, hard_cut, 0, load);
+    }
+
+    /// The retry loop of [`Playlist::play_index`], entered with `failed` failures already counted.
+    fn run_attempts<L>(&mut self, mut index: u32, hard_cut: bool, mut failed: u32, load: &mut L)
+    where
+        L: FnMut(LoadRequest<'_>) -> Result<(), String>,
+    {
+        self.retry = None;
+        let mut attempts = 0u32;
         loop {
+            if self.attempt_limit.is_some_and(|limit| attempts >= limit) {
+                self.retry = Some(Retry {
+                    index,
+                    hard_cut,
+                    failed,
+                });
+                return;
+            }
+            attempts += 1;
             let Some(name) = self.items.get(index as usize).cloned() else {
                 return;
             };
@@ -987,6 +1047,39 @@ mod tests {
         r.play_next(true, |_| Err("x".into()));
         assert!(r.is_empty());
         assert_eq!(r.position(), 0);
+    }
+
+    #[test]
+    fn the_attempt_limit_parks_the_retry_loop_and_resume_keeps_the_failure_count() {
+        let mut p = list(&["a", "b", "c", "d", "e", "f", "g", "h"]);
+        p.set_retry_count(5);
+        p.set_attempt_limit(Some(2));
+        let failures = Rc::new(RefCell::new(0));
+        let f = failures.clone();
+        p.set_preset_switch_failed_callback(Some(Box::new(move |_, _| *f.borrow_mut() += 1)));
+        let attempts = Rc::new(RefCell::new(0));
+        let mut broken = {
+            let a = attempts.clone();
+            move |_: LoadRequest<'_>| {
+                *a.borrow_mut() += 1;
+                Err::<(), _>("nope".to_string())
+            }
+        };
+        p.play_next(true, &mut broken);
+        assert_eq!((*attempts.borrow(), p.has_pending_retry()), (2, true));
+        p.resume(&mut broken);
+        assert_eq!((*attempts.borrow(), p.has_pending_retry()), (4, true));
+        // the fifth failure is the last the retry count allows: the failure event, nothing parked
+        p.resume(&mut broken);
+        assert_eq!((*attempts.borrow(), p.has_pending_retry()), (5, false));
+        assert_eq!(*failures.borrow(), 1);
+        // nothing parked: nothing is loaded
+        p.resume(&mut broken);
+        assert_eq!(*attempts.borrow(), 5);
+        // a success inside the limit parks nothing
+        p.set_retry_count(500);
+        p.play_next(true, ok);
+        assert!(!p.has_pending_retry());
     }
 
     #[test]

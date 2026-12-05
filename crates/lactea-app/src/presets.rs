@@ -260,6 +260,14 @@ impl PresetBrowser {
         }
     }
 
+    /// The entry a sequential `Next` / `Auto` step reaches from the current one, as a hint for preparing it ahead of
+    /// time. `None` while shuffling or before the first preset (the pick is random then); a wrong guess only wastes
+    /// the preparation.
+    pub fn peek_sequential(&self) -> Option<usize> {
+        let cur = self.current?;
+        (!self.playlist.shuffle() && self.entries.len() > 1).then(|| (cur + 1) % self.entries.len())
+    }
+
     /// Record that `idx` is now showing (after a successful load).
     pub fn commit(&mut self, idx: usize, _nav: Nav, now: Instant) {
         self.current = Some(idx);
@@ -446,6 +454,14 @@ impl PresetBrowser {
             i += 1;
         }
         i
+    }
+
+    /// The entry a sequential `Next` / `Auto` step reaches from the current one, as a hint for preparing it ahead of
+    /// time. `None` while shuffling or before the first preset (the pick is random then); a wrong guess only wastes
+    /// the preparation.
+    pub fn peek_sequential(&self) -> Option<usize> {
+        let cur = self.current?;
+        (!self.shuffle && self.entries.len() > 1).then(|| (cur + 1) % self.entries.len())
     }
 
     /// Record that `idx` is now showing (after a successful load).

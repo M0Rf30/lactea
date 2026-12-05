@@ -505,6 +505,7 @@ fn run(args: &Args) -> Result<i32> {
         },
     )
     .map_err(|e| anyhow!("engine: {e}"))?;
+    engine.set_capture_stages(stages.contains(&Stage::Warped));
     if !auto_compat && args.auto_hard_cut > 0 && !engine.auto_hard_cut_active() {
         eprintln!("fdrender: --auto-hard-cut needs --compat md3, ignored");
     }

@@ -26,6 +26,20 @@ assigns through the reference, a `while` condition keeps one out-pointer across 
 value-semantics tree for everything that provably behaves like plain values; the rest is wrapped
 in `Slow` nodes and evaluated by `eval.rs`.  Both paths are covered by the differential tests.
 
+## Nesting limit
+
+The parser, `fast::lower`, both interpreters and the drop of the tree recurse once per nesting level, so
+`Context::set_max_depth` (default 64) bounds the stack: about 1 KiB per level in release and 3.5 KiB in an unoptimised
+build, which keeps compile + run + drop of a maximum-depth program inside a 256 KiB thread.  The recursive functions are
+deliberately small (their non-recursive work sits in helpers, and in unoptimised builds the interpreter's operand reads
+and arm groups are kept out of line) because an unoptimised frame is the sum of all its arms' locals.  Real presets nest
+10-30 levels.
+
+A left-associative spine of `+ - * / ... && ||` is not nesting: projectm-eval accepts any number of terms, so past 8
+levels the parser flattens it into `Node::Chain` / `FNode::Chain` (first operand plus `(operator, operand)` steps, `&&` /
+`||` still short-circuiting) that is evaluated by a loop in the same order, bit for bit as the nested form.  Under
+`Dialect::NsEel2` the source rewriter turns `&&` / `||` into nested calls, so only the operators it leaves alone chain.
+
 ## Seams for a future JIT
 
 `Context::run` only needs `Program` + the context state (`vars`, megabuf, `GlobalMemory`).  A

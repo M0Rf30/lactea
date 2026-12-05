@@ -58,14 +58,33 @@ fn err<T>(msg: &'static str) -> Res<T> {
 /// file holds, so this is checked before any allocation.
 const MAX_DECODE_BYTES: u64 = 2 << 30;
 
-/// `n` zeroed elements, or an error instead of an abort when the allocator refuses.
-fn alloc_zeroed<T: Clone + Default>(n: usize) -> Res<Vec<T>> {
-    let mut v = Vec::new();
-    if v.try_reserve_exact(n).is_err() {
+/// Element types of the decoder's planes: a zeroed `Vec` that is a `calloc`.
+trait Plane: Clone + Default {
+    fn zeroed(n: usize) -> Vec<Self>;
+}
+
+impl Plane for u8 {
+    fn zeroed(n: usize) -> Vec<Self> {
+        vec![0; n]
+    }
+}
+
+impl Plane for i16 {
+    fn zeroed(n: usize) -> Vec<Self> {
+        vec![0; n]
+    }
+}
+
+/// `n` zeroed elements, or an error instead of an abort when the allocator refuses. The zeroed allocation is the
+/// allocator's own (`calloc`), so the pages of a plane the decode never reaches (a header declaring far more than the
+/// file holds) are never touched; the probe in front of it turns a refusal into an error.
+fn alloc_zeroed<T: Plane>(n: usize) -> Res<Vec<T>> {
+    let mut probe = Vec::<T>::new();
+    if probe.try_reserve_exact(n).is_err() {
         return err("out of memory");
     }
-    v.resize(n, T::default());
-    Ok(v)
+    drop(probe);
+    Ok(T::zeroed(n))
 }
 
 /// `true` if `data` starts with an SOI marker (the sniff `stbi_load` uses before trying the JPEG decoder). Cheap

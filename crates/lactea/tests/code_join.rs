@@ -25,7 +25,8 @@ const SPLIT: &str = "MILKDROP_PRESET_VERSION=201\n\
     shape_0_per_frame1=r=my_\n\
     shape_0_per_frame2=var;\n";
 
-fn load(compat: Compat) -> Option<Result<(), String>> {
+/// Load result: the warnings of a load that succeeded.
+fn load(compat: Compat) -> Option<Result<Vec<String>, String>> {
     let (device, queue) = gpu()?;
     let mut engine = Engine::new(
         &device,
@@ -41,7 +42,7 @@ fn load(compat: Compat) -> Option<Result<(), String>> {
     Some(
         engine
             .load_preset(SPLIT.as_bytes(), "split", Transition::Cut)
-            .map(|_| ())
+            .map(|r| r.warnings)
             .map_err(|e| e.to_string()),
     )
 }
@@ -51,15 +52,19 @@ fn split_identifier_loads_under_milkdrop_2_and_3() {
     for compat in [Compat::MilkDrop2, Compat::MilkDrop3] {
         match load(compat) {
             None => return eprintln!("skipping: no wgpu adapter"),
-            Some(r) => assert_eq!(r, Ok(()), "{compat:?}"),
+            Some(r) => assert_eq!(r, Ok(Vec::new()), "{compat:?}"),
         }
     }
 }
 
 #[test]
-fn split_identifier_still_fails_under_projectm() {
+fn split_identifier_still_does_not_compile_under_projectm() {
     match load(Compat::ProjectM) {
         None => eprintln!("skipping: no wgpu adapter"),
-        Some(r) => assert!(r.is_err(), "projectM joins lines with a newline"),
+        // projectM joins lines with a newline: every part is dropped (and the preset loads)
+        Some(r) => assert!(
+            r.unwrap().iter().any(|w| w.contains("dropped")),
+            "projectM joins lines with a newline"
+        ),
     }
 }

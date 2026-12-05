@@ -21,8 +21,19 @@ fn main() {
         .generate()
     {
         Ok(bindings) => {
-            std::fs::create_dir_all(dir.join("include")).unwrap();
-            bindings.write_to_file(dir.join("include/lactea.h"));
+            // Written only when it changed, and a source tree that cannot be written to (a read-only registry
+            // checkout, a sandbox) is a warning: the header is a checked-in artefact, not an input of the build.
+            let mut header = Vec::new();
+            bindings.write(&mut header);
+            let path = dir.join("include/lactea.h");
+            if std::fs::read(&path).is_ok_and(|old| old == header) {
+                return;
+            }
+            let written = std::fs::create_dir_all(dir.join("include"))
+                .and_then(|()| std::fs::write(&path, &header));
+            if let Err(e) = written {
+                println!("cargo:warning=cannot update {}: {e}", path.display());
+            }
         }
         Err(e) => panic!("cbindgen failed: {e}"),
     }

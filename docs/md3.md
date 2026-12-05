@@ -36,7 +36,7 @@ no C API exposure).
 | Resource | Status |
 |---|---|
 | `.milk` with MD2 keys and code (what MD2 / BeatDrop read) | Supported: the MD2 importer, expressions and renderer (`Flavor::Md2`); code lines are glued without a separator (`md2_code_join`) |
-| MD3 expression engine (ns-eel2: source rewriter, scanner, numerics, name rules, RAM model) and compile-failure policy (a failing part is dropped, the preset loads) | Supported: `md3_ns_eel2`, `md3_drop_failed_code`, "Expression engine"; `mouse.x` and `1e3`-style literals do not compile in MD3 and do not here |
+| MD3 expression engine (ns-eel2: source rewriter, scanner, numerics, name rules, RAM model) and compile-failure policy (a failing part is dropped, the preset loads) | Supported: `md3_ns_eel2`, `drop_failed_code`, "Expression engine"; `mouse.x` and `1e3`-style literals do not compile in MD3 and do not here |
 | `q1..q64`, `t1..t16`, `monitor2` / `monitor3`, `FFTAttack` / `FFTDecay`, shader `time` per state | Supported: "Shader inputs" |
 | Shader prelude (`get_fft`, `get_fft_hz`, `sampler_fft`, `mouse*`, `q33..q64`), mouse as shader input | Supported: `lactea-hlsl` / `lactea-render`; `Engine::set_mouse`, `fdrender --mouse`, app and C API (the same mouse also feeds BeatDrop's `mousex ..` under MilkDrop 2, "BeatDrop inputs under MilkDrop 2") |
 | Audio analysis of MD3 (left channel, 576-sample raised-cosine FFT, `VolumeSensitivity`) | Supported (`AnalysisMode::Md3`); not exposed in `LacteaConfig` / app options |
@@ -202,8 +202,8 @@ use.
 ## Expression engine (ns-eel2)
 
 `CompatRules::md3_ns_eel2` (MilkDrop 3 only) runs every preset expression on `lactea_eel::Dialect::NsEel2`;
-`CompatRules::md3_drop_failed_code` (MilkDrop 3 only) is MD3's compile-failure policy. Under ProjectM and
-MilkDrop 2 nothing changes: the default dialect is `Dialect::ProjectMEval`, the unchanged projectm-eval port
+`CompatRules::drop_failed_code` is the compile-failure policy, true in every mode (it began as MD3's). Under ProjectM and
+MilkDrop 2 the dialect does not change: the default dialect is `Dialect::ProjectMEval`, the unchanged projectm-eval port
 that `lactea-eel-oracle` compares against.
 
 ### Selection
@@ -308,14 +308,14 @@ seeded with `0x4141f00d` once per process; Lactea seeds it from the run seed (`E
 seed 1 maps to `0x4141f00d`, so a default engine reproduces the spec's stream (`rand(1)` gives `0.2277…`, `0.3407…`,
 `0.8936…`, `0.9495…`); other seeds give other reproducible streams. MD3's own stream is not controllable.
 
-### Compile failures (`md3_drop_failed_code`)
+### Compile failures (`drop_failed_code`)
 
 MD3 never rejects a preset for a code error: the whole failing part (init, per-frame, per-vertex, one wave's init /
 per-frame / per-point, one shape's init / per-frame) is dropped and a warning is queued. A failed init part leaves
 `q`, `t` and `monitor` at 0. Lactea pushes `"<part> dropped: <error>"` to `PresetReport::warnings` and goes on; the
-other parts run (`runtime::compile_part`, the single place). Lactea rejects the preset (`EngineError::Compile`)
-under ProjectM and under MilkDrop 2, although BeatDrop (`state.cpp`, `RecompileExpressions`) also only reports the
-error and goes on; MilkDrop 2 was left as it was.
+other parts run (`runtime::compile_part`, the single place). ProjectM and MilkDrop 2 follow the same rule: BeatDrop
+(`state.cpp`, `RecompileExpressions`) and projectM master 5661e7b also drop the failed part (a failed init zeroes the
+`q` / `t` variables). Only the pinned oracle 7b6b04d rejects such a preset.
 
 ### Verification
 
@@ -755,7 +755,7 @@ preset sprites, output unchanged).
   sprite VM is built from the engine's `GlobalMemory`, so its code runs on ns-eel2 like all other MD3 code. Code that
   does not compile is not executed, silently in MD3 (spec D 4.2: "a broken sprite code is silent: it is simply not
   executed") and with a `sprite code dropped: ...` warning here; the sprite is still drawn. That is the
-  `md3_drop_failed_code` rule, which therefore needs no special case for sprites.
+  `drop_failed_code` rule, which therefore needs no special case for sprites.
 - **In a `.milk2`.** The block belongs to PRESET2 and needs the header's `sprite=1` (see "Double presets"); `Preset::sprite`
   of PRESET1 is cleared before the half is built, and so is a block inside PRESET2 without the flag.
 - **GIF.** `lactea::decode_gif`: GIF89a composition (transparent start canvas, per-frame disposal `Background` =
@@ -1140,7 +1140,7 @@ behaviour.
 | 3.26 (28/06/2024) | **6 sprite blend modes** (multiply, subtract, invert, cut-off, darken, vivid); `j` / `J`; `g` unlock sprite; MilkPanel; transition selection tab (`[transitions]`) | yes: `SpriteBlend` 0..10 | blend table of 11 modes; `md3_transition_patterns` | no |
 | 3.27 (25/12/2024) | playlists; MilkPanel preset editing; start screen | host | `Playlist` in the app; no MilkPanel | no |
 | 3.28 (04/04/2025) | GPU auto selection; new HLSL presets; subdirectory playlists; **"Resolved an issue that prevented the use of q33-q64"** | yes: `q33..q64` work in all loops (spec E: all copies use 64) | `md3_extended_vars` (64 q, 16 t) | no: older builds simply broke `q33+`; nothing to emulate |
-| 3.31 (20/09/2025) | hi-res audio devices; AMD / ATI PS4 compatibility; shader cache (precompiled, "smart"); **"new custom VM with enhanced stability"**; **hard-cut mode #7**; VJ mode; all Q values on `N` `N`; MilkPanel shader editor | yes: the VM is the ns-eel2 x64 glue with an SEH guard and the "failed part is dropped" policy; mode 7 | `md3_ns_eel2`, `md3_drop_failed_code`; `AutoHardCutMode` 7; analysis `AnalysisMode::Md3` (hi-res box decimation) | no: the earlier VM is not in the binary |
+| 3.31 (20/09/2025) | hi-res audio devices; AMD / ATI PS4 compatibility; shader cache (precompiled, "smart"); **"new custom VM with enhanced stability"**; **hard-cut mode #7**; VJ mode; all Q values on `N` `N`; MilkPanel shader editor | yes: the VM is the ns-eel2 x64 glue with an SEH guard and the "failed part is dropped" policy; mode 7 | `md3_ns_eel2`, `drop_failed_code`; `AutoHardCutMode` 7; analysis `AnalysisMode::Md3` (hi-res box decimation) | no: the earlier VM is not in the binary |
 | 3.33 (03/03/2026) | installer asks for heavy shaders; **`get_fft(pos)` / `get_fft_hz(freq)`**; audio device choice; folder / playlist drag and drop; **`.milk2` blends** (`BlendMilk2`); **transitions `corner`, `patches`, `stars2`, `arrow` recoded** (no snap at the end; old `.milk2` using them "may look slightly different"; the README offers a retro option "if needed"); **mouse** (`mouse.x/y/z/w` for shaders: `mouse` is a `float4`, not an EEL variable); MilkPanel Q injection; audio sensitivity; **FFT attack / decay**; some shaders encrypted (encrypted `MD31` / `MD32`) | yes: all of it | shader FFT (`md3_shader_fft`, `FFTAttack` / `FFTDecay`), `Engine::set_mouse`, `VolumeSensitivity`, `.milk2` playback and `BlendMilk2`, recoded patterns (spec B: 3.33 forms: `corner` clamps `t`, `stars2` is `a=B+3`); encrypted shaders run their placeholder | no: the pre-3.33 formulas are not in the 3.37 binary and the README's retro option does not exist there, so they cannot be reproduced |
 | 3.35 (11/09/2026) | **64-bit application** (~18 % CPU); **GIF** images as textures and sprites; show artist / title; new shaders; **webcam, two layers (Deep and Top)**; "rewritten bulletproof preset compilation"; sprites stay loaded (100, circular), preload 100 at start; code signing | yes: GIF, webcam layers, sprite cache; the 64-bit build is why the glue is x64 | GIF textures and sprites (`sprites.rs`); sprite cache of 100; compile policy as 3.31; **not** webcam layers (position only in spec D §9), no title overlay | no |
 | 3.36 (17/09/2026) | fully portable (no DirectX install); fix for non-Latin track titles; "show artist + title" setting | host | n/a | no |

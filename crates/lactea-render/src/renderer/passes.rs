@@ -527,7 +527,7 @@ impl Renderer {
             resolve_target: None,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Clear(BLACK),
-                store: wgpu::StoreOp::Store,
+                store: wgpu::StoreOp::Discard,
             },
         });
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -974,38 +974,78 @@ impl Renderer {
         }
     }
 
-    /// The blit's uniform buffer and bind group depend only on the sizes, the output format and `final_tex`, so they
-    /// are built once and dropped when `final_tex` is replaced (`resize`).
-    pub(super) fn blit(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+    /// Bind group of the blit shader: `src` (`src_size`) resampled to `dst_size`; `srgb` decodes for an sRGB target,
+    /// `keep_alpha` passes the source alpha on (feedback images) instead of writing opaque pixels.
+    fn blit_bind_group(
+        &self,
+        src: &wgpu::TextureView,
+        src_size: (u32, u32),
+        dst_size: (u32, u32),
+        srgb: bool,
+        keep_alpha: bool,
+    ) -> wgpu::BindGroup {
+        let params: [[f32; 4]; 2] = [
+            [
+                src_size.0 as f32,
+                src_size.1 as f32,
+                dst_size.0 as f32,
+                dst_size.1 as f32,
+            ],
+            [
+                if srgb { 1.0 } else { 0.0 },
+                if keep_alpha { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+        ];
+        let ub = buffer_init(
+            &self.device,
+            "blit",
+            std::slice::from_ref(&params),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit"),
+            layout: &self.pipes.bgl_blit,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ub.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+            ],
+        })
+    }
+
+    /// Blit the finished image to the host target at the output size: `slot` 0 is `final_tex`, 1 and 2 the images of
+    /// the flash limiter. Equal sizes copy bit-exactly (nearest); a render scale other than 1 resamples bilinearly.
+    /// The uniform buffer and bind group depend only on the sizes, the output format and the source image, so they are
+    /// built once per slot and dropped when the images are replaced (`resize`, `set_render_scale`,
+    /// `set_flash_limit`).
+    pub(super) fn blit(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        slot: usize,
+    ) {
+        let internal = (self.cfg.width, self.cfg.height);
+        let same_size = internal == self.out_size;
         let mut cache = self.blit_bg.borrow_mut();
-        let bg = cache.get_or_insert_with(|| {
-            let (w, h) = (self.cfg.width as f32, self.cfg.height as f32);
-            let srgb = if self.cfg.output_format.has_srgb_suffix() {
-                1.0
-            } else {
-                0.0
+        let bg = cache[slot].get_or_insert_with(|| {
+            let src = match (slot, &self.flash) {
+                (0, _) | (_, None) => &self.final_tex.view,
+                (n, Some(f)) => f.limiter.view(n - 1),
             };
-            let params: [[f32; 4]; 2] = [[w, h, w, h], [srgb, 0.0, 0.0, 0.0]];
-            let ub = buffer_init(
-                &self.device,
-                "blit",
-                std::slice::from_ref(&params),
-                wgpu::BufferUsages::UNIFORM,
-            );
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("blit"),
-                layout: &self.pipes.bgl_blit,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ub.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.final_tex.view),
-                    },
-                ],
-            })
+            self.blit_bind_group(
+                src,
+                internal,
+                self.out_size,
+                self.cfg.output_format.has_srgb_suffix(),
+                false,
+            )
         });
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("blit"),
@@ -1020,9 +1060,43 @@ impl Renderer {
             })],
             ..Default::default()
         });
-        rp.set_pipeline(&self.pipes.blit);
+        rp.set_pipeline(if same_size {
+            &self.pipes.blit
+        } else {
+            self.pipes.blit_linear(&self.device)
+        });
         rp.set_bind_group(0, &*bg, &[]);
         rp.draw(0..3, 0..1);
+    }
+
+    /// Resample `old` (the feedback image before a resize) into the current `main[0]`, alpha included.
+    pub(super) fn resample_main(&self, old: &Tex) {
+        let dst = &self.main[0];
+        let bg = self.blit_bind_group(&old.view, (old.w, old.h), (dst.w, dst.h), false, true);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("resample main"),
+            });
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("resample main"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            rp.set_pipeline(self.pipes.resample(&self.device));
+            rp.set_bind_group(0, &bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
     }
 
     // ---- MD3 sprites -------------------------------------------------------------------------

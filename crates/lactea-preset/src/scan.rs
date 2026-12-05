@@ -17,6 +17,11 @@ pub const LINEFEED_CONTROL_CHAR: char = '\u{1}';
 const LF: u8 = 1;
 /// `PresetFileParser::maxFileSize`: projectM refuses larger presets.
 pub const PROJECTM_MAX_FILE_SIZE: usize = 0x100000;
+/// Largest input the MD2 flavour parses.  MD2 itself has no limit; this only bounds what a
+/// hostile caller can make the scan hold.  It sits far above any real preset (the largest
+/// shipped packs stay under 300 KiB) and above the ~2.8 MB a file can reach with every code
+/// block at its 32 KiB cap.
+pub const MD2_MAX_FILE_SIZE: usize = 16 << 20;
 /// Highest `prefixN` index `PresetFileParser::GetCode` reads (`index <= 99999`).
 const PROJECTM_MAX_CODE_LINE: i32 = 99999;
 
@@ -33,8 +38,13 @@ struct Entry {
 
 /// Which importer's line semantics a [`Lookup`] follows.
 enum Backend {
-    /// MD2's `_GetLineByName` scan with its cursor.
-    Md2 { entries: Vec<Entry>, cursor: usize },
+    /// MD2's `_GetLineByName` scan with its cursor.  `first` maps a name to the index of its
+    /// first entry: the linear search from the top, without the quadratic cost.
+    Md2 {
+        entries: Vec<Entry>,
+        first: HashMap<Vec<u8>, usize>,
+        cursor: usize,
+    },
     /// projectM's `PresetFileParser`: one `std::map` of lower-cased keys, first occurrence wins.
     ProjectM {
         map: HashMap<Vec<u8>, (usize, usize)>,
@@ -57,6 +67,7 @@ impl<'a> Lookup<'a> {
     /// First-call scan of `_GetLineByName`.
     pub fn new(data: &'a [u8]) -> Self {
         let mut entries = Vec::new();
+        let mut first: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut pos = 0usize;
         let getc = |pos: &mut usize| -> Option<u8> {
             let c = data.get(*pos).copied();
@@ -86,6 +97,7 @@ impl<'a> Lookup<'a> {
                 if let Some(z) = name.iter().position(|&b| b == 0) {
                     name.truncate(z);
                 }
+                first.entry(name.clone()).or_insert(entries.len());
                 entries.push(Entry { name, bytepos: pos });
                 // fgets(szRet, 252): up to 251 chars, stops after '\n'
                 let mut n = 0;
@@ -111,7 +123,11 @@ impl<'a> Lookup<'a> {
         }
         Lookup {
             data,
-            backend: Backend::Md2 { entries, cursor: 0 },
+            backend: Backend::Md2 {
+                entries,
+                first,
+                cursor: 0,
+            },
         }
     }
 
@@ -154,17 +170,20 @@ impl<'a> Lookup<'a> {
     /// `max_chars` is `nMaxRetChars - 3`.
     fn get_line(&mut self, name: &str, max_chars: usize) -> Option<Vec<u8>> {
         let nb = name.as_bytes();
-        let (entries, cursor) = match &mut self.backend {
+        let (entries, first, cursor) = match &mut self.backend {
             Backend::ProjectM { map } => {
                 let (s, e) = *map.get(&nb.to_ascii_lowercase())?;
                 return Some(self.data[s..e].to_vec());
             }
-            Backend::Md2 { entries, cursor } => (entries, cursor),
+            Backend::Md2 {
+                entries,
+                first,
+                cursor,
+            } => (entries, first, cursor),
         };
         let cur_ok = *cursor < entries.len() && entries[*cursor].name == nb;
         if !cur_ok {
-            let i = entries.iter().position(|e| e.name == nb)?;
-            *cursor = i;
+            *cursor = *first.get(nb)?;
         }
         let mut p = entries[*cursor].bytepos;
         let mut out = Vec::new();
@@ -290,20 +309,16 @@ pub fn decode(bytes: &[u8]) -> String {
     }
 }
 
-/// Sane line scanner used only for the raw unknown-key map: `key<sep>value` per line,
-/// `[section]` headers and separator-less lines skipped.
+/// Sane line scanner used only for the raw unknown-key map: `key<sep>value` per line (a line ends
+/// at `\r` or `\n`), `[section]` headers and separator-less lines skipped.
 pub fn sane_entries(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
-    for raw in data.split(|&b| b == b'\n') {
-        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+    // The importers end a line at `\r` or `\n` alike, so a bare-CR file splits the same here.
+    for line in data.split(|&b| b == b'\r' || b == b'\n') {
         let Some(sep) = line.iter().position(|&b| b == b'=' || b == b' ') else {
             continue;
         };
-        let key = &line[..sep];
-        let mut val = &line[sep + 1..];
-        if let Some(r) = val.iter().position(|&b| b == b'\r') {
-            val = &val[..r];
-        }
+        let (key, val) = (&line[..sep], &line[sep + 1..]);
         let nul = |s: &[u8]| s.iter().position(|&b| b == 0).unwrap_or(s.len());
         let (key, val) = (&key[..nul(key)], &val[..nul(val)]);
         if key.is_empty() {

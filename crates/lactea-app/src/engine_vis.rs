@@ -4,7 +4,7 @@ use lactea::{Compat, Engine, EngineConfig, FrameClock, PresetReport, ShaderOutco
 use lactea_host::DirTextures;
 
 use crate::cli::CompatArg;
-use crate::visualizer::{Change, Visualizer};
+use crate::visualizer::{Change, Prepared, PresetPreparer, Visualizer};
 
 /// Run-level engine settings that come from the command line.
 pub struct EngineOptions {
@@ -14,6 +14,9 @@ pub struct EngineOptions {
     pub preset_duration: f64,
     pub compat: CompatArg,
     pub mesh: (u32, u32),
+    pub flash_limit: Option<f32>,
+    pub render_scale: f32,
+    pub keep_feedback_on_resize: bool,
     /// Initial MD3 `AutoHardCutMode` (0..=7; acts only with `--compat milkdrop3`).
     pub auto_hard_cut_mode: u8,
     pub shader_overrides: std::collections::HashMap<u64, lactea::ShaderOverride>,
@@ -66,6 +69,9 @@ impl EngineVisualizer {
             },
             auto_hard_cut_mode: opts.auto_hard_cut_mode,
             shader_overrides: opts.shader_overrides.clone(),
+            flash_limit: opts.flash_limit,
+            render_scale: opts.render_scale,
+            keep_feedback_on_resize: opts.keep_feedback_on_resize,
             ..Default::default()
         };
         let mut engine = Engine::new(device, queue, cfg).map_err(|e| e.to_string())?;
@@ -111,13 +117,13 @@ fn log_report(r: &PresetReport) {
     }
 }
 
-impl Visualizer for EngineVisualizer {
-    fn load_preset(&mut self, bytes: &[u8], name: &str, change: Change) -> Result<(), String> {
-        let transition = match change {
-            Change::Cut => Transition::Cut,
-            Change::Soft { seconds } => Transition::Soft { seconds },
-        };
-        match self.engine.load_preset(bytes, name, transition) {
+impl EngineVisualizer {
+    /// Log a finished load and turn its error into the host's skip reason.
+    fn finish_load(
+        &self,
+        result: Result<lactea::PresetReport, lactea::EngineError>,
+    ) -> Result<(), String> {
+        match result {
             Ok(report) => {
                 log_report(&report);
                 if let Some(d) = self.engine.double_preset_info() {
@@ -136,6 +142,43 @@ impl Visualizer for EngineVisualizer {
             Err(e) => Err(e.to_string()),
         }
     }
+}
+
+fn transition_of(change: Change) -> Transition {
+    match change {
+        Change::Cut => Transition::Cut,
+        Change::Soft { seconds } => Transition::Soft { seconds },
+    }
+}
+
+struct EnginePreparer(lactea::Preparer);
+
+impl PresetPreparer for EnginePreparer {
+    fn prepare(&self, bytes: &[u8], name: &str) -> Result<Prepared, String> {
+        self.0
+            .prepare(bytes, name)
+            .map(|p| Box::new(p) as Prepared)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Visualizer for EngineVisualizer {
+    fn load_preset(&mut self, bytes: &[u8], name: &str, change: Change) -> Result<(), String> {
+        let result = self.engine.load_preset(bytes, name, transition_of(change));
+        self.finish_load(result)
+    }
+
+    fn preparer(&self) -> Option<Box<dyn PresetPreparer>> {
+        Some(Box::new(EnginePreparer(self.engine.preparer())))
+    }
+
+    fn load_prepared(&mut self, prepared: Prepared, change: Change) -> Result<(), String> {
+        let prepared = prepared
+            .downcast::<lactea::PreparedPreset>()
+            .map_err(|_| "prepared preset of another visualizer".to_string())?;
+        let result = self.engine.load_prepared(*prepared, transition_of(change));
+        self.finish_load(result)
+    }
 
     fn load_idle(&mut self) -> Result<(), String> {
         match self.engine.load_idle_preset() {
@@ -153,16 +196,16 @@ impl Visualizer for EngineVisualizer {
     }
 
     fn dump_stages(&mut self) -> Vec<(String, u32, u32, Vec<u8>)> {
-        match self.engine.debug_images() {
-            Ok(images) => images
-                .into_iter()
-                .map(|i| (i.stage.dir().to_string(), i.width, i.height, i.rgba))
-                .collect(),
-            Err(e) => {
-                log::warn!("debug stage read failed: {e}");
-                Vec::new()
+        // the warped stage is a per-frame copy the engine only keeps once asked: from the next frame on
+        self.engine.set_capture_stages(true);
+        let mut out = Vec::new();
+        for st in lactea::Stage::ALL {
+            match self.engine.debug_image(st) {
+                Ok(i) => out.push((i.stage.dir().to_string(), i.width, i.height, i.rgba)),
+                Err(e) => log::warn!("debug stage {} not available yet: {e}", st.dir()),
             }
         }
+        out
     }
 
     fn render(

@@ -7,11 +7,63 @@ use crate::lexer::{Tok, Token, lex};
 use crate::ns::Dialect;
 use crate::ns_pre;
 use crate::tree::{
-    BITAND_DEF, BITOR_DEF, FuncDef, FuncKind, Loc, Node, lookup_func, lookup_func_ns, to_ns,
+    BITAND_DEF, BITOR_DEF, FuncDef, FuncKind, Loc, Node, Step, lookup_func, lookup_func_ns, to_ns,
 };
 
-/// Default maximum tree depth accepted (the interpreter is recursive).
-pub(crate) const DEFAULT_MAX_DEPTH: u32 = 1000;
+/// Default maximum nesting accepted.  The parser, the lowering pass, the interpreter and the drop
+/// of the tree are recursive, so this bounds the stack a program can use: at this depth compiling,
+/// running and dropping the worst construct fits a 256 KiB thread even in an unoptimised build
+/// (see `Context::set_max_depth` for the per-level cost).  Real presets nest 10-30 levels.
+pub(crate) const DEFAULT_MAX_DEPTH: u32 = 64;
+
+/// Depth at which a left-associative spine of binary operators (`+ - * / ... && ||`) is flattened
+/// into a `Node::Chain`.
+/// Real expressions rarely exceed it, so they keep the nested shape (and its dedicated fast
+/// nodes); only long sums and products take the loop.
+const CHAIN_AT: u32 = 8;
+
+/// `a op b` where `a` is a spine node (a non-deferred `Bin`, an `And` / `Or`, or a `Chain`): the
+/// equivalent `Chain`, built without recursion however long the spine is.  Evaluation order is
+/// unchanged (operands left to right, `&&` / `||` still short-circuit).
+fn flatten(a: Node, step: Step, b: Node) -> Node {
+    // Steps collected while walking down the spine are in reverse order.
+    let mut tail = vec![(step, b)];
+    let mut cur = a;
+    loop {
+        match cur {
+            Node::Chain { first, mut rest } => {
+                rest.extend(tail.into_iter().rev());
+                return Node::Chain { first, rest };
+            }
+            Node::Bin {
+                op,
+                args,
+                defer: false,
+            } => {
+                let [x, y] = *args;
+                tail.push((Step::Bin(op), y));
+                cur = x;
+            }
+            Node::And(args, ns) => {
+                let [x, y] = *args;
+                tail.push((Step::And(ns), y));
+                cur = x;
+            }
+            Node::Or(args, ns) => {
+                let [x, y] = *args;
+                tail.push((Step::Or(ns), y));
+                cur = x;
+            }
+            first => {
+                tail.reverse();
+                return Node::Chain {
+                    first: Box::new(first),
+                    rest: tail,
+                };
+            }
+        }
+    }
+}
 
 /// `prjm_eval_compiler_node_t`
 struct CNode {
@@ -37,6 +89,17 @@ struct Parser<'a> {
     rdepth: u32,
     /// Compile for `Dialect::NsEel2`.
     ns: bool,
+}
+
+/// How the expression being parsed continues (see `Parser::next_op`).
+enum Next {
+    Done,
+    /// `[` (megabuf index)
+    Index,
+    /// `?` (ternary)
+    Ternary,
+    /// Binary operator: (binding level, right-associative, function name)
+    Binary(u8, bool, &'static str),
 }
 
 type PResult<T> = Result<T, CompileError>;
@@ -218,14 +281,27 @@ impl<'a> Parser<'a> {
         }
         let args_const = args.iter().all(|a| a.lc);
         let args_state = args.iter().any(|a| a.ls);
-        let depth = 1 + args.iter().map(|a| a.depth).max().unwrap_or(0);
+        // A left spine of binary operators past `CHAIN_AT` levels is flattened into one `Chain`
+        // node, which is evaluated by a loop: its recursion depth is that of its operands, not
+        // of the number of terms.
+        let ns = self.ns;
+        let chain = matches!(def.kind, FuncKind::Bin(_) | FuncKind::And | FuncKind::Or)
+            && args[0].depth >= CHAIN_AT
+            && matches!(
+                args[0].node,
+                Node::Bin { defer: false, .. } | Node::And(..) | Node::Or(..) | Node::Chain { .. }
+            );
+        let depth = if chain {
+            args[0].depth.max(1 + args[1].depth)
+        } else {
+            1 + args.iter().map(|a| a.depth).max().unwrap_or(0)
+        };
         if depth > self.ctx.max_depth {
             return Err(self.err_at(at, "expression nested too deeply".into()));
         }
         let hazard_args = args.iter().any(|a| a.hazard);
         let b_hazard = args.get(1).map(|a| a.hazard).unwrap_or(false);
         let a_place = args.first().map(|a| a.node.is_place()).unwrap_or(false);
-        let ns = self.ns;
 
         let mut it = args.into_iter().map(|a| a.node);
         // `args.len() == def.argc` was checked above, so the default is never produced.
@@ -238,6 +314,18 @@ impl<'a> Parser<'a> {
                     args: Box::new([next(), next(), next()]),
                     ns,
                 }
+            }
+            FuncKind::Bin(op) if chain => {
+                let (a, b) = (next(), next());
+                flatten(a, Step::Bin(op), b)
+            }
+            FuncKind::And if chain => {
+                let (a, b) = (next(), next());
+                flatten(a, Step::And(ns), b)
+            }
+            FuncKind::Or if chain => {
+                let (a, b) = (next(), next());
+                flatten(a, Step::Or(ns), b)
             }
             FuncKind::And => Node::And(Box::new([next(), next()]), ns),
             FuncKind::Or => Node::Or(Box::new([next(), next()]), ns),
@@ -402,8 +490,29 @@ impl<'a> Parser<'a> {
 
     // ---- grammar ----
 
+    /// Counts one level of source nesting against `max_depth`.
+    #[inline(never)]
+    fn enter(&mut self) -> PResult<()> {
+        self.rdepth += 1;
+        if self.rdepth > self.ctx.max_depth {
+            return Err(self.err_at(self.pos, "expression nested too deeply".into()));
+        }
+        Ok(())
+    }
+
+    // The recursive descent below (`parse_expr` .. `parse_prefix`) is stack bound: each level of
+    // source nesting costs the frames of the functions on its path.  They are kept small on
+    // purpose (the work that does not recurse lives in non-recursive helpers such as `named`),
+    // because an unoptimised build gives every temporary its own stack slot.
+
     fn parse_instr_list(&mut self) -> PResult<CNode> {
-        let mut list = self.parse_expr(0)?;
+        match self.parse_expr(0) {
+            Ok(list) if matches!(self.peek(), Tok::Ch(b';')) => self.parse_instr_rest(list),
+            r => r,
+        }
+    }
+
+    fn parse_instr_rest(&mut self, mut list: CNode) -> PResult<CNode> {
         while *self.peek() == Tok::Ch(b';') {
             self.pos += 1;
             match self.peek() {
@@ -421,112 +530,195 @@ impl<'a> Parser<'a> {
         Ok(list)
     }
 
+    /// An expression whose operators all bind at least as tight as `min`.  A parse error ends the
+    /// whole parse, so `rdepth` is only restored on success.
     fn parse_expr(&mut self, min: u8) -> PResult<CNode> {
-        self.rdepth += 1;
-        if self.rdepth > self.ctx.max_depth {
-            return Err(self.err_at(self.pos, "expression nested too deeply".into()));
-        }
-        let r = self.parse_expr_inner(min);
+        self.enter()?;
+        let r = match self.parse_prefix() {
+            Ok(lhs) => self.parse_infix(lhs, min),
+            e => e,
+        };
         self.rdepth -= 1;
         r
     }
 
-    fn parse_expr_inner(&mut self, min: u8) -> PResult<CNode> {
-        let mut lhs = self.parse_prefix()?;
+    /// The operator at the cursor, if one continues an expression of binding level `min`.
+    fn next_op(&self, min: u8) -> Next {
+        if *self.peek() == Tok::Ch(b'[') {
+            return Next::Index;
+        }
+        match infix(self.peek()) {
+            Some((prec, _, "?")) if prec >= min => Next::Ternary,
+            Some((prec, right, name)) if prec >= min => Next::Binary(prec, right, name),
+            _ => Next::Done,
+        }
+    }
+
+    fn parse_infix(&mut self, mut lhs: CNode, min: u8) -> PResult<CNode> {
         loop {
             let at = self.pos;
-            let t = self.peek().clone();
-            if t == Tok::Ch(b'[') {
-                self.pos += 1;
-                let idx = if *self.peek() == Tok::Ch(b']') {
+            let next = match self.next_op(min) {
+                Next::Done => return Ok(lhs),
+                Next::Index => self.parse_index(lhs, at),
+                Next::Ternary => {
                     self.pos += 1;
-                    lhs
-                } else {
-                    let off = self.parse_expr(0)?;
-                    self.expect(b']')?;
-                    self.named("_add", vec![lhs, off], at)?
-                };
-                lhs = self.named("_mem", vec![idx], at)?;
-                continue;
-            }
-            let Some((prec, right, name)) = infix(&t) else {
-                break;
+                    self.parse_ternary(lhs, at)
+                }
+                Next::Binary(prec, right, name) => {
+                    self.pos += 1;
+                    self.parse_binary(lhs, (prec, right, name), at)
+                }
             };
-            if prec < min {
-                break;
-            }
-            self.pos += 1;
-            if name == "?" {
-                let tv = self.parse_expr(0)?;
-                self.expect(b':')?;
-                let fv = self.parse_expr(6)?;
-                lhs = self.named("_if", vec![lhs, tv, fv], at)?;
-            } else {
-                let rhs = self.parse_expr(if right { prec } else { prec + 1 })?;
-                lhs = self.named(name, vec![lhs, rhs], at)?;
-            }
+            lhs = next?;
         }
-        Ok(lhs)
+    }
+
+    fn parse_binary(
+        &mut self,
+        lhs: CNode,
+        (prec, right, name): (u8, bool, &'static str),
+        at: usize,
+    ) -> PResult<CNode> {
+        let rhs = self.parse_expr(if right { prec } else { prec + 1 })?;
+        self.named(name, vec![lhs, rhs], at)
+    }
+
+    /// `lhs[off]` / `lhs[]`: the megabuf cell at `lhs + off`.
+    fn parse_index(&mut self, lhs: CNode, at: usize) -> PResult<CNode> {
+        self.pos += 1;
+        let idx = if *self.peek() == Tok::Ch(b']') {
+            self.pos += 1;
+            lhs
+        } else {
+            let off = self.parse_expr(0)?;
+            self.expect(b']')?;
+            self.named("_add", vec![lhs, off], at)?
+        };
+        self.named("_mem", vec![idx], at)
+    }
+
+    /// `cond ? a : b` after the `?`.
+    fn parse_ternary(&mut self, cond: CNode, at: usize) -> PResult<CNode> {
+        let tv = self.parse_expr(0)?;
+        self.expect(b':')?;
+        let fv = self.parse_expr(6)?;
+        self.named("_if", vec![cond, tv, fv], at)
     }
 
     fn parse_prefix(&mut self) -> PResult<CNode> {
         let at = self.pos;
-        let t = self.peek().clone();
-        match t {
-            Tok::Num(v) => {
-                self.pos += 1;
-                Ok(self.constant(v))
-            }
-            Tok::Var(name) => {
-                self.pos += 1;
-                Ok(self.variable(&name))
-            }
-            Tok::Func(name) => {
-                self.pos += 1;
-                self.expect(b'(')?;
-                let mut args = vec![self.parse_instr_list()?];
-                while *self.peek() == Tok::Ch(b',') {
-                    self.pos += 1;
-                    args.push(self.parse_instr_list()?);
-                }
-                self.expect(b')')?;
-                let def = lookup_func(&name)
-                    .ok_or_else(|| self.err_at(at, format!("unknown function \"{name}\"")))?;
-                self.func(def, &name, args, at)
-            }
-            Tok::Gmem => {
-                self.pos += 1;
-                self.expect(b'[')?;
-                let idx = if *self.peek() == Tok::Ch(b']') {
-                    self.constant(0.0)
-                } else {
-                    self.parse_expr(0)?
-                };
-                self.expect(b']')?;
-                self.named("_gmem", vec![idx], at)
-            }
-            Tok::Ch(b'(') => {
-                self.pos += 1;
-                let n = self.parse_instr_list()?;
-                self.expect(b')')?;
-                Ok(n)
-            }
-            Tok::Ch(b'-') => {
-                self.pos += 1;
-                let v = self.parse_expr(self.unary_level())?;
-                self.named("_neg", vec![v], at)
-            }
-            Tok::Ch(b'+') => {
-                self.pos += 1;
-                self.parse_expr(self.unary_level())
-            }
-            Tok::Ch(b'!') => {
-                self.pos += 1;
-                let v = self.parse_expr(18)?;
-                self.named("_not", vec![v], at)
-            }
+        match self.peek() {
+            Tok::Num(_) => self.parse_num(),
+            Tok::Var(_) => self.parse_var(),
+            Tok::Func(_) => self.parse_call(at),
+            Tok::Gmem => self.parse_gmem(at),
+            Tok::Ch(b'(') => self.parse_paren(),
+            Tok::Ch(b'-') => self.parse_prefixed(at, Some("_neg"), self.unary_level()),
+            Tok::Ch(b'+') => self.parse_prefixed(at, None, self.unary_level()),
+            Tok::Ch(b'!') => self.parse_prefixed(at, Some("_not"), 18),
             _ => Err(self.unexpected()),
         }
+    }
+
+    fn parse_num(&mut self) -> PResult<CNode> {
+        let Tok::Num(v) = *self.peek() else {
+            return Err(self.unexpected());
+        };
+        self.pos += 1;
+        Ok(self.constant(v))
+    }
+
+    fn parse_var(&mut self) -> PResult<CNode> {
+        let Tok::Var(name) = self.peek().clone() else {
+            return Err(self.unexpected());
+        };
+        self.pos += 1;
+        Ok(self.variable(&name))
+    }
+
+    /// A prefix operator (`-`, `+`, `!`) and its operand; `func` is the function it applies
+    /// (`None` for the no-op `+`).
+    fn parse_prefixed(&mut self, at: usize, func: Option<&str>, level: u8) -> PResult<CNode> {
+        self.pos += 1;
+        let v = self.parse_expr(level)?;
+        match func {
+            Some(f) => self.named(f, vec![v], at),
+            None => Ok(v),
+        }
+    }
+
+    fn parse_call(&mut self, at: usize) -> PResult<CNode> {
+        let name = self.func_name()?;
+        let args = self.call_args(false)?;
+        self.finish_call(at, &name, args, false)
+    }
+
+    /// Builds the call once its arguments are parsed.
+    fn finish_call(&mut self, at: usize, name: &str, args: Vec<CNode>, ns: bool) -> PResult<CNode> {
+        let def = if ns {
+            lookup_func_ns(name)
+        } else {
+            lookup_func(name)
+        };
+        match def {
+            Some(def) => self.func(def, name, args, at),
+            None => Err(self.err_at(at, format!("unknown function \"{name}\""))),
+        }
+    }
+
+    /// Takes the name of the `Tok::Func` at the cursor.
+    fn func_name(&mut self) -> PResult<String> {
+        let Tok::Func(name) = self.peek().clone() else {
+            return Err(self.unexpected());
+        };
+        self.pos += 1;
+        Ok(name)
+    }
+
+    /// `( arg {, arg} )`; an argument is an instruction list, or one expression for ns-eel2.
+    fn call_args(&mut self, ns: bool) -> PResult<Vec<CNode>> {
+        self.expect(b'(')?;
+        let mut args = Vec::new();
+        loop {
+            let arg = if ns {
+                self.ns_expr(0)
+            } else {
+                self.parse_instr_list()
+            };
+            // Not `args.push(arg?)`: the `?` temporaries enlarge this recursive frame.
+            #[allow(clippy::question_mark)]
+            match arg {
+                Ok(a) => args.push(a),
+                Err(e) => return Err(e),
+            }
+            if !matches!(self.peek(), Tok::Ch(b',')) {
+                break;
+            }
+            self.pos += 1;
+        }
+        self.expect(b')')?;
+        Ok(args)
+    }
+
+    fn parse_gmem(&mut self, at: usize) -> PResult<CNode> {
+        self.pos += 1;
+        self.expect(b'[')?;
+        let idx = if *self.peek() == Tok::Ch(b']') {
+            self.constant(0.0)
+        } else {
+            self.parse_expr(0)?
+        };
+        self.expect(b']')?;
+        self.named("_gmem", vec![idx], at)
+    }
+
+    fn parse_paren(&mut self) -> PResult<CNode> {
+        self.pos += 1;
+        let n = self.parse_instr_list();
+        if n.is_ok() {
+            self.expect(b')')?;
+        }
+        n
     }
 }
 
@@ -550,82 +742,74 @@ impl<'a> Parser<'a> {
     }
 
     fn ns_expr(&mut self, min: u8) -> PResult<CNode> {
-        self.rdepth += 1;
-        if self.rdepth > self.ctx.max_depth {
-            return Err(self.err_at(self.pos, "expression nested too deeply".into()));
-        }
-        let r = self.ns_expr_inner(min);
+        self.enter()?;
+        let r = match self.ns_prefix() {
+            Ok(lhs) => self.ns_infix_loop(lhs, min),
+            e => e,
+        };
         self.rdepth -= 1;
         r
     }
 
-    fn ns_expr_inner(&mut self, min: u8) -> PResult<CNode> {
-        let mut lhs = self.ns_prefix()?;
+    fn ns_infix_loop(&mut self, mut lhs: CNode, min: u8) -> PResult<CNode> {
         while let Some((prec, name)) = Self::ns_infix(self.peek()) {
             if prec < min {
                 break;
             }
             let at = self.pos;
             self.pos += 1;
-            let rhs = self.ns_expr(prec + 1)?;
-            lhs = self.named(name, vec![lhs, rhs], at)?;
+            let next = self.ns_binary(lhs, prec, name, at);
+            lhs = next?;
         }
         Ok(lhs)
     }
 
+    fn ns_binary(&mut self, lhs: CNode, prec: u8, name: &'static str, at: usize) -> PResult<CNode> {
+        let rhs = self.ns_expr(prec + 1)?;
+        self.named(name, vec![lhs, rhs], at)
+    }
+
     fn ns_prefix(&mut self) -> PResult<CNode> {
         let at = self.pos;
-        match self.peek().clone() {
-            Tok::Num(v) => {
-                self.pos += 1;
-                Ok(self.constant(v))
-            }
-            Tok::Var(name) => {
-                self.pos += 1;
-                Ok(self.variable(&name))
-            }
-            Tok::Func(name) => {
-                self.pos += 1;
-                self.expect(b'(')?;
-                let mut args = vec![self.ns_expr(0)?];
-                while *self.peek() == Tok::Ch(b',') {
-                    self.pos += 1;
-                    args.push(self.ns_expr(0)?);
-                }
-                self.expect(b')')?;
-                let def = lookup_func_ns(&name)
-                    .ok_or_else(|| self.err_at(at, format!("unknown function \"{name}\"")))?;
-                self.func(def, &name, args, at)
-            }
-            Tok::Ch(b'(') => {
-                self.pos += 1;
-                let n = self.ns_expr(0)?;
-                self.expect(b')')?;
-                Ok(n)
-            }
+        match self.peek() {
+            Tok::Num(_) => self.parse_num(),
+            Tok::Var(_) => self.parse_var(),
+            Tok::Func(_) => self.ns_call(at),
+            Tok::Ch(b'(') => self.ns_paren(),
             // `UMINUS` / `UPLUS` bind tighter than every infix operator.
-            Tok::Ch(b'-') => {
-                self.pos += 1;
-                self.rdepth += 1;
-                if self.rdepth > self.ctx.max_depth {
-                    return Err(self.err_at(self.pos, "expression nested too deeply".into()));
-                }
-                let v = self.ns_prefix();
-                self.rdepth -= 1;
-                self.named("_neg", vec![v?], at)
-            }
-            Tok::Ch(b'+') => {
-                self.pos += 1;
-                self.rdepth += 1;
-                if self.rdepth > self.ctx.max_depth {
-                    return Err(self.err_at(self.pos, "expression nested too deeply".into()));
-                }
-                let v = self.ns_prefix();
-                self.rdepth -= 1;
-                v
-            }
+            Tok::Ch(b'-') => self.ns_sign(at, true),
+            Tok::Ch(b'+') => self.ns_sign(at, false),
             _ => Err(self.unexpected()),
         }
+    }
+
+    fn ns_paren(&mut self) -> PResult<CNode> {
+        self.pos += 1;
+        let n = self.ns_expr(0);
+        if n.is_ok() {
+            self.expect(b')')?;
+        }
+        n
+    }
+
+    /// A unary sign and its operand (another prefix expression, one nesting level deeper).
+    fn ns_sign(&mut self, at: usize, negate: bool) -> PResult<CNode> {
+        self.pos += 1;
+        self.enter()?;
+        let v = self.ns_prefix();
+        self.rdepth -= 1;
+        let v = v?;
+        if negate {
+            self.named("_neg", vec![v], at)
+        } else {
+            Ok(v)
+        }
+    }
+
+    fn ns_call(&mut self, at: usize) -> PResult<CNode> {
+        let name = self.func_name()?;
+        let args = self.call_args(true)?;
+        self.finish_call(at, &name, args, true)
     }
 
     /// `NSEEL_code_compile`: each `;`-separated segment is parsed on its own and the first one

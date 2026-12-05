@@ -31,7 +31,7 @@ pass order and `src/config.rs` for the full MD2-vs-projectM table (`Compat`, def
 | `pipelines.rs` | pipeline, layout and sampler construction: the `tex` / `flat` pipeline maps are keyed over every `Blend::ALL` mode (`blend_state` is the exhaustive match, so a new mode cannot miss its pipeline), sprite pipelines per output format, `with_uv_output` |
 | `uv_readback.rs` | GPU warp UV readback (persistent buffers, own small submission, collected by the next frame's motion-vector pass) |
 | `orchestrate.rs` | `render_frame_inner`: the pass sequence of one frame |
-| `passes.rs` | pass execution: fixed-function batches, user shader passes, MD2 warp / composite, blur chain, blit, sprite passes, FFT uploads |
+| `passes.rs` | pass execution: fixed-function batches, user shader passes, MD2 warp / composite, blur chain, blit (nearest, or bilinear at a render scale), feedback resample, sprite passes, FFT uploads |
 | `fixed.rs` | fixed-function geometry builders: overlay (shapes, custom waves), main wave, no-shader composite |
 | `burn.rs` | `ProjectM::BurnInTexture`: one textured quad copied into the image the next warp samples (`Renderer::burn_texture`) |
 
@@ -42,6 +42,17 @@ pass order and `src/config.rs` for the full MD2-vs-projectM table (`Compat`, def
 at least 2x2 cells. Readback and byte-length arithmetic is `usize` / `u64`. A refused `resize` / `set_mesh_size` leaves the renderer usable
 at its old size. Test: `tests/limits.rs`. `lactea_render::readback_rgba8(device, queue, texture, w, h)` (the readback `Renderer::read_stage`
 uses; submits its own copy, so the frame's command buffers must already be submitted) is public for hosts and for `lactea-testutil`.
+
+## Opt-in output options (all off by default; defaults draw exactly as before)
+
+| API | effect |
+|---|---|
+| `Renderer::set_render_scale(f32)` | feedback chain (`main`, warped, blur, final) at `scale * output size`, clamped to 0.25..=2.0 (NaN is an error); `render_frame` upsamples the composite to the target bilinearly. Scale 1.0 keeps the nearest, bit-exact blit. `config().width/height` are then the internal size (the mesh, texsize and aspect follow it); `output_size()` is the target's. Changing it reallocates like `resize` |
+| `Renderer::set_keep_feedback_on_resize(bool)` | `resize` / `set_render_scale` resample the previous `main` image (bilinear, alpha kept) into the new size instead of clearing it; the other images still start black. Default: MD2 / projectM clear everything |
+| `Renderer::set_flash_limit(Option<f32>)` | photosensitivity: each colour channel of each pixel may change by at most `limit * dt` per frame (`dt` from `FrameInput::time`; a time that does not advance counts as 1/60 s), so a channel flashing at `f` Hz swings by at most `limit / (2 f)`; slow changes pass unchanged; the picture fades in from black when switched on or resized. Reduces the risk, no guarantee. Applied between composite and blit of `render_frame` only: not `render_frame_to_output` / `output_view()` and not sprites drawn onto the target afterwards. A host that blends presets itself runs its blend through `FlashLimiter::apply` (limited image in `FLASH_STATE_FORMAT`, 10 bits per channel so small steps survive) and presents that. Off: no pass, no images, no pipeline |
+| `Renderer::set_capture_warped(bool)` | the post-warp copy that `Stage::Warped` reads back; on with the `diagnostics` feature, otherwise off (saves a full-image copy per frame), and `read_stage(Stage::Warped)` is then `RenderError::Invalid`. Hosts that offer stage dumps (`Engine::debug_image`) must enable it first |
+
+Tests: `tests/render_options.rs`; `Renderer::sibling` inherits the keep-feedback and capture settings, not the flash limit.
 
 ## Features and backends (`Cargo.toml`)
 

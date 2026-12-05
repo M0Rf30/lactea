@@ -23,6 +23,9 @@ fn check_input(bytes: &[u8]) -> Result<(), ParseError> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Err(ParseError::Utf16);
     }
+    if bytes.len() > crate::scan::MD2_MAX_FILE_SIZE {
+        return Err(ParseError::TooLarge);
+    }
     Ok(())
 }
 
@@ -34,7 +37,7 @@ fn check_input(bytes: &[u8]) -> Result<(), ParseError> {
 /// MilkDrop 2 line rules (first `=`/space separator, first duplicate wins, lenient numbers).
 ///
 /// Errors: [`ParseError::SlotOutOfRange`] for `slot >= MAX_CUSTOM_WAVES`, [`ParseError::Empty`] /
-/// [`ParseError::Utf16`] like [`Preset::parse`].  On error the preset is unchanged.
+/// [`ParseError::Utf16`] / [`ParseError::TooLarge`] like [`Preset::parse`].  On error the preset is unchanged.
 pub fn import_wave_file(preset: &mut Preset, slot: usize, bytes: &[u8]) -> Result<(), ParseError> {
     if slot >= MAX_CUSTOM_WAVES {
         return Err(ParseError::SlotOutOfRange {

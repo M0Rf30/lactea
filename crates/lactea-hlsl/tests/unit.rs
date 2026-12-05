@@ -602,3 +602,243 @@ fn gl_varying_fold_in_a_warp_shader_starts_at_uv_orig() {
         t.folds[0]
     );
 }
+
+// ---------- hostile input ----------
+
+/// Stack for the hostile-input threads. The parser follows up to 128 nesting levels, which takes about 1.5 MiB of an
+/// unoptimised build's frames (far less when optimised); a real stack overflow needs thousands of levels.
+const STACK_KIB: usize = 2048;
+
+/// Run `f` on a thread with a `kib` KiB stack: unbounded recursion aborts the whole test process.
+fn on_small_stack<X: Send + 'static>(kib: usize, f: impl FnOnce() -> X + Send + 'static) -> X {
+    std::thread::Builder::new()
+        .stack_size(kib * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn body_src(globals: &str, body: &str) -> String {
+    format!("{globals}\nshader_body\n{{\n{body}\n}}\n")
+}
+
+fn translate_err(src: String, opts: Options) -> String {
+    on_small_stack(STACK_KIB, move || {
+        match translate(PassKind::Comp, &src, &opts) {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    })
+}
+
+#[test]
+fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
+    let n = 5000;
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "parens",
+            format!("ret = {}1{};", "(".repeat(n), ")".repeat(n)),
+        ),
+        ("prefix", format!("ret = {}1;", "- ".repeat(50_000))),
+        ("if", format!("{}ret = 1;", "if (ret.x > 0) ".repeat(2000))),
+        (
+            "blocks",
+            format!("{}ret = 1;{}", "{".repeat(n), "}".repeat(n)),
+        ),
+        (
+            "calls",
+            format!("ret = {}1{};", "sin(".repeat(10_000), ")".repeat(10_000)),
+        ),
+        ("sum", format!("ret = 1{};", " + 1".repeat(10_000))),
+        (
+            "index",
+            format!("float a[2]; ret = a{};", "[0]".repeat(10_000)),
+        ),
+        (
+            "ternary",
+            format!("ret = {}1;", "ret.x ? 1 : ".repeat(10_000)),
+        ),
+        (
+            "init list",
+            format!("float a = {}1{};", "{".repeat(n), "}".repeat(n)),
+        ),
+    ];
+    for (name, body) in cases {
+        for pm in [false, true] {
+            let mut opts = Options::default();
+            opts.projectm_flavor = pm;
+            let e = translate_err(body_src("", &body), opts);
+            assert!(!e.is_empty(), "{name} (pm={pm}) translated");
+        }
+    }
+}
+
+#[test]
+fn deeply_nested_preprocessor_input_is_an_error() {
+    let n = 20_000;
+    let macros = format!(
+        "#define F(x) x\nfloat v = {}1{};",
+        "F(".repeat(n),
+        ")".repeat(n)
+    );
+    let e = translate_err(body_src(&macros, "ret = 1;"), Options::default());
+    assert!(e.contains("nesting too deep"), "{e}");
+    let cond = format!("#if {}1{}\n#endif", "(".repeat(50_000), ")".repeat(50_000));
+    let e = translate_err(body_src(&cond, "ret = 1;"), Options::default());
+    assert!(e.contains("nesting too deep"), "{e}");
+    let cond = format!("#if {}1\n#endif", "- ".repeat(50_000));
+    let e = translate_err(body_src(&cond, "ret = 1;"), Options::default());
+    assert!(e.contains("nesting too deep"), "{e}");
+    let cond = format!("#if {}1\n#endif", "1 ? 1 : ".repeat(10_000));
+    let e = translate_err(body_src(&cond, "ret = 1;"), Options::default());
+    assert!(e.contains("nesting too deep"), "{e}");
+}
+
+/// A real shader nests about 10-30 levels; 20 must stay translatable on a small stack.
+#[test]
+fn realistic_nesting_still_translates() {
+    let src = body_src(
+        "",
+        &format!("ret = {}uv.x{};", "sin(1.0 + (".repeat(20), "))".repeat(20)),
+    );
+    on_small_stack(1024, move || {
+        let t = translate(PassKind::Comp, &src, &Options::default()).unwrap();
+        naga_validate(&t.wgsl).unwrap();
+    });
+}
+
+/// `(((a+b)+c)+...)` as one WGSL expression exceeds naga's nesting limit at about 190 terms.
+#[test]
+fn long_sums_are_split_into_temporaries_and_validate() {
+    for pm in [false, true] {
+        let terms = 400;
+        let mut body = String::from("float s = uv.x;\n");
+        body.push_str(&format!("s = s{};\n", " + uv.y".repeat(terms)));
+        body.push_str(&format!("ret = s{};", " * (uv.x + 0.5)".repeat(terms)));
+        let src = body_src("", &body);
+        let mut opts = Options::default();
+        opts.projectm_flavor = pm;
+        opts.d3d9_float_rules = pm;
+        on_small_stack(1024, move || {
+            let t =
+                translate(PassKind::Comp, &src, &opts).unwrap_or_else(|e| panic!("pm={pm}: {e}"));
+            naga_validate(&t.wgsl).unwrap_or_else(|e| panic!("pm={pm}: {e}"));
+        });
+    }
+}
+
+#[test]
+fn vector_and_matrix_dimensions_are_checked() {
+    for decl in [
+        "vector<float, 9> v;",
+        "vector<float, 0> v;",
+        "vector<float, 260> v;",
+        "matrix<float, 5, 2> m;",
+        "matrix<float, 2, 0> m;",
+    ] {
+        let e = translate_err(body_src(decl, "ret = 1;"), Options::default());
+        assert!(e.contains("out of range"), "{decl}: {e}");
+    }
+    assert!(
+        translate_err(
+            body_src("vector<float, 4> v;\nmatrix<float, 3, 3> m;", "ret = 1;"),
+            Options::default()
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn array_sizes_are_checked() {
+    for size in [
+        "0",
+        "-3",
+        "100000",
+        "9223372036854775807 * 2",
+        "9223372036854775807 + 1",
+        "-(-9223372036854775807 - 1)",
+    ] {
+        let e = translate_err(
+            body_src(&format!("float a[{size}];"), "ret = 1;"),
+            Options::default(),
+        );
+        assert!(!e.is_empty(), "array size {size} accepted");
+    }
+    assert!(translate_err(body_src("float a[4];", "ret = 1;"), Options::default()).is_empty());
+}
+
+fn tr_opts(body: &str, f: impl Fn(&mut Options)) -> String {
+    let mut o = Options::default();
+    f(&mut o);
+    let t = translate(PassKind::Comp, &body_src("", body), &o)
+        .unwrap_or_else(|e| panic!("{e}\n{body}"));
+    naga_validate(&t.wgsl).unwrap_or_else(|e| panic!("{e}\n{}", t.wgsl));
+    t.wgsl
+}
+
+/// All-literal intrinsic arguments that leave the function's domain are evaluated at run time (HLSL gives the IEEE
+/// value); naga const-evaluation would reject the shader.
+#[test]
+fn literal_arguments_outside_the_domain_translate() {
+    for e in [
+        "log(0)",
+        "log2(0.0)",
+        "exp(100)",
+        "exp2(200)",
+        "pow(10,50)",
+        "pow(0,-1)",
+        "rsqrt(0)",
+        "1e30*1e30",
+        "asin(2)",
+        "acos(2)",
+        "fmod(1,0)",
+        "normalize(float3(0,0,0)).x",
+        "length(float3(3e38,3e38,0))",
+        "clamp(0.5,1,0)",
+        "rcp(0)",
+        "ldexp(1,200)",
+        "faceforward(float3(1,0,0),float3(0,1,0),float3(0,0,1)).x",
+    ] {
+        for (pm, d3d9) in [(false, false), (true, false), (false, true)] {
+            tr_opts(&format!("ret = {e};"), |o| {
+                o.projectm_flavor = pm;
+                o.d3d9_float_rules = d3d9;
+            });
+        }
+    }
+    // non-constant arguments stay inline
+    let w = tr_opts("ret = log(uv.x) + pow(uv.y, 2.0);", |_| {});
+    assert!(!w.contains("var rt"), "{w}");
+}
+
+#[test]
+fn modifier_words_are_identifiers_unless_a_type_follows() {
+    let w = tr_opts(
+        "float3 sample = 0; sample.y = 1; sample = pow(sample, 2); linear float k = 1; ret = sample + k;",
+        |_| {},
+    );
+    assert!(w.contains("sample"), "{w}");
+}
+
+#[test]
+fn d3d9_rules_pin_edge_cases() {
+    let on = |b: &str| {
+        tr_opts(b, |o| {
+            o.d3d9_float_rules = true;
+        })
+    };
+    let off = |b: &str| tr_opts(b, |_| {});
+    let n = "float3 v = uv.xyx; ret = normalize(v);";
+    assert!(on(n).contains("== 0.0f"));
+    assert!(!off(n).contains("== 0.0f"));
+    let a = "ret = atan2(uv.y, uv.x);";
+    assert!(on(a).contains("select(atan2("));
+    assert!(!off(a).contains("select(atan2("));
+    let s = "ret = smoothstep(uv.x, uv.y, 0.5 + uv.x);";
+    assert!(on(s).contains("clamp("));
+    assert!(off(s).contains("smoothstep("));
+    // asin / acos use the DX9 polynomial under D3D9 rules too
+    assert!(on("ret = asin(uv.x * 2);").contains("0.39269908169872415f"));
+    assert!(!off("ret = asin(uv.x * 2);").contains("0.39269908169872415f"));
+}

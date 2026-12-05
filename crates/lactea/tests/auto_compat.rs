@@ -432,13 +432,16 @@ fn a_projectm_compile_error_falls_back_to_milkdrop2() {
     let text = split_identifier(0.0, 1.0, 0.0);
     assert_eq!(compat_for_preset(text.as_bytes()), Compat::ProjectM);
 
-    // fixed modes are unchanged: projectM rejects it, MilkDrop 2 loads it
+    // a fixed projectM engine drops the part that does not compile; MilkDrop 2 compiles all of it
     let mut fixed = rig!(cfg(Compat::ProjectM, false));
+    let dropped = fixed.load(&text, "s.milk", Transition::Cut);
     assert!(
-        fixed
-            .engine
-            .load_preset(text.as_bytes(), "s.milk", Transition::Cut)
-            .is_err()
+        dropped
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("per-frame code dropped")),
+        "{:?}",
+        dropped.warnings
     );
     let mut fixed2 = rig!(cfg(Compat::MilkDrop2, false));
     fixed2.load(&text, "s.milk", Transition::Cut);
@@ -469,19 +472,65 @@ fn a_projectm_compile_error_falls_back_to_milkdrop2() {
 }
 
 #[test]
-fn a_preset_both_modes_reject_reports_the_projectm_error_and_keeps_the_mode() {
+fn a_preset_neither_mode_compiles_loads_under_projectm_with_the_part_dropped() {
     let mut rig = rig!(cfg(Compat::ProjectM, true));
     rig.load(&plain(0.0, 1.0, 0.0), "a.milk", Transition::Cut);
     rig.run(3);
     let bad = flat(1.0, 0.0, 0.0, "per_frame_1=x = = 1;\n");
-    let err = rig
-        .engine
-        .load_preset(bad.as_bytes(), "bad.milk", Transition::Cut)
-        .unwrap_err()
-        .to_string();
-    assert!(err.starts_with("per-frame code"), "{err}");
+    let r = rig.load(&bad, "bad.milk", Transition::Cut);
+    assert_eq!(r.compat, Compat::ProjectM);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.starts_with("per-frame code dropped")),
+        "{:?}",
+        r.warnings
+    );
     assert_eq!(rig.engine.current_compat(), Compat::ProjectM);
-    assert_eq!(rig.engine.active_preset_name(), Some("a.milk"));
+    assert_eq!(rig.engine.active_preset_name(), Some("bad.milk"));
     assert_eq!(rig.engine.renderer().compat(), Compat::ProjectM);
-    assert!(near(px(&rig.run(2), 32, 24), GREEN));
+    assert!(near(px(&rig.run(2), 32, 24), RED));
+}
+
+/// A flat preset whose warp shader names a variable that exists in neither flavour: both translators fail, so the
+/// projectM build is the one kept.
+fn untranslatable(r: f32, g: f32, b: f32) -> String {
+    format!(
+        "MILKDROP_PRESET_VERSION=201\nPSVERSION=2\nPSVERSION_WARP=2\nPSVERSION_COMP=0\nfDecay=1\nfWaveAlpha=0\nfGammaAdj=1\n\
+         warp_1=`shader_body\nwarp_2=`{{\nwarp_3=`  ret = float3({r}, {g}, {b}) + no_such_variable;\nwarp_4=`}}\n"
+    )
+}
+
+#[test]
+fn a_fallback_attempt_commits_once_and_keeps_the_soft_cut() {
+    let text = untranslatable(0.0, 1.0, 0.0);
+    let soft = Transition::Soft { seconds: 1.0 };
+    let mut auto = rig!(cfg(Compat::ProjectM, true));
+    let mut fixed = rig!(cfg(Compat::ProjectM, false));
+    for rig in [&mut auto, &mut fixed] {
+        rig.load(&plain(1.0, 0.0, 0.0), "a.milk", Transition::Cut);
+        rig.run(3);
+    }
+    let a = auto.load(&text, "s.milk", soft);
+    fixed.load(&text, "s.milk", soft);
+    // projectM stays: the MilkDrop 2 build did not translate the shader either
+    assert_eq!(a.compat, Compat::ProjectM);
+    assert!(!a.shader_fallbacks.is_empty());
+    assert_eq!(auto.engine.current_compat(), Compat::ProjectM);
+    // the soft cut survives, with the shader and integers a single draw from the transition streams gives
+    assert!(auto.engine.transition_info().is_some());
+    assert_eq!(
+        auto.engine.transition_info(),
+        fixed.engine.transition_info()
+    );
+    // a second cut draws the next values: the first load did not consume the streams more than once
+    for rig in [&mut auto, &mut fixed] {
+        rig.run(2);
+        rig.load(&plain(0.0, 0.0, 1.0), "b.milk", soft);
+    }
+    assert!(auto.engine.transition_info().is_some());
+    assert_eq!(
+        auto.engine.transition_info(),
+        fixed.engine.transition_info()
+    );
 }

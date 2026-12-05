@@ -1,5 +1,5 @@
 //! Expression engine selection and compile-failure handling of `Compat::MilkDrop3` through the engine
-//! (`CompatRules::md3_ns_eel2`, `md3_drop_failed_code`). Skipped (with a note) when there is no GPU adapter.
+//! (`CompatRules::md3_ns_eel2`, `drop_failed_code`). Skipped (with a note) when there is no GPU adapter.
 
 use lactea::{Compat, Engine, EngineConfig, PresetReport, Transition};
 use lactea_testutil::gpu;
@@ -48,11 +48,18 @@ fn ns_eel2_syntax_loads_under_milkdrop3_without_warnings() {
 }
 
 #[test]
-fn ns_eel2_syntax_is_rejected_by_the_other_modes() {
+fn ns_eel2_syntax_drops_the_parts_under_the_other_modes() {
     for compat in [Compat::ProjectM, Compat::MilkDrop2] {
         match load(compat, TERNARY) {
             None => return eprintln!("skipping: no wgpu adapter"),
-            Some(r) => assert!(r.is_err(), "{compat:?}"),
+            Some(r) => {
+                let r = r.expect("a part that does not compile is dropped");
+                assert!(
+                    r.warnings.iter().any(|m| m.contains("dropped")),
+                    "{compat:?}: {:?}",
+                    r.warnings
+                );
+            }
         }
     }
 }
@@ -124,11 +131,14 @@ fn failing_parts_are_dropped_under_milkdrop3() {
 }
 
 #[test]
-fn failing_parts_reject_the_preset_under_the_other_modes() {
+fn failing_parts_are_dropped_under_the_other_modes_too() {
     for compat in [Compat::ProjectM, Compat::MilkDrop2] {
         match load(compat, BROKEN) {
             None => return eprintln!("skipping: no wgpu adapter"),
-            Some(r) => assert!(r.is_err(), "{compat:?}"),
+            Some(r) => {
+                let r = r.expect("the preset still loads");
+                assert!(r.warnings.len() >= 8, "{compat:?}: {:?}", r.warnings);
+            }
         }
     }
 }

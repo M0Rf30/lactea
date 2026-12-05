@@ -6,6 +6,11 @@
 
 use super::*;
 
+/// Most additive redraws one gamma boost issues. Each pass adds the full image to an 8-bit target, so 256 saturate
+/// every non-black texel; further passes cannot change the result, and `gamma` is unclamped from presets in
+/// projectM mode.
+const MAX_GAMMA_PASSES: i32 = 256;
+
 impl Renderer {
     pub(super) fn build_overlay(
         &self,
@@ -265,14 +270,15 @@ impl Renderer {
             self.cfg.width,
             aspect,
             blending,
+            self.rules.md2_wave_modes_9_17,
         )
     }
 
     /// `DrawWave` while MD2 blends two presets: the new wave (`it == 0`) and, if the wave mode changed, the old
     /// preset's mode drawn from the same parameters (`it == 1`), mixed by `CosineInterp(progress)`; alpha is blended
     /// the same way and the "don't draw if alpha < 0.004" test applies to the result. A mode this port does not
-    /// draw (BeatDrop's modes beyond 8) cannot be blended: the new wave is then drawn alone, an unsupported new mode
-    /// draws nothing.
+    /// draw (BeatDrop's modes beyond 8 without `md2_wave_modes_9_17`) cannot be blended: the new wave is then drawn
+    /// alone, an unsupported new mode draws nothing.
     pub(super) fn main_wave_geometry_blend(
         &self,
         f: &FrameInput,
@@ -539,10 +545,11 @@ impl Renderer {
                     &geom::echo_quad(w, h, uv, col(mix), rules.echo_diag_flipped, mult),
                 );
                 if gamma > 0.001 {
-                    let n_redraws = (gamma - 0.0001) as i32;
+                    let whole = (gamma - 0.0001) as i32;
+                    let n_redraws = whole.min(MAX_GAMMA_PASSES);
                     for r in 0..n_redraws {
-                        let g = if r == n_redraws - 1 {
-                            gamma - (gamma - 0.0001) as i32 as f32
+                        let g = if r == whole - 1 {
+                            gamma - whole as f32
                         } else {
                             1.0
                         };
@@ -555,9 +562,10 @@ impl Renderer {
             }
         } else {
             let uv = [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]];
-            let n_passes = (gamma - rules.gamma_pass_eps) as i32 + 1;
+            let whole = (gamma - rules.gamma_pass_eps) as i32 + 1;
+            let n_passes = whole.min(MAX_GAMMA_PASSES);
             for pass in 0..n_passes {
-                let g = if pass == n_passes - 1 {
+                let g = if pass == whole - 1 {
                     gamma - pass as f32
                 } else {
                     1.0

@@ -98,7 +98,8 @@ pub struct FrameInput {
 pub struct PostParams {
     /// `var_pf_decay` (no-shader warp: multiplies the sampled image; quantised to 8 bit as MD2 does).
     pub decay: f32,
-    /// `var_pf_gamma` (already clamped to 0..8 by the engine as MD2 does).
+    /// `var_pf_gamma`. MD2 mode has the engine clamp it to 0..8; projectM mode passes the preset value through, so the
+    /// renderer bounds the number of gamma passes itself.
     pub gamma: f32,
     /// `var_pf_echo_zoom` (clamped to 0.001..1000).
     pub echo_zoom: f32,

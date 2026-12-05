@@ -52,6 +52,21 @@ engine.force_next_frame(Some(ForcedFrame { vars, prev_main }));          // teac
 * Time: `FrameClock.time` is the `time` variable (projectM: global running time, not time since
   preset start); audio smoothing advances by `time - previous time` (0 on the first frame).
 
+## Off-thread preparation, output options
+
+* `Engine::prepare_preset(bytes, name) -> PreparedPreset` (`Send`; also `Engine::preparer()` -> `Preparer`, cloneable and independent of the engine) does the
+  CPU work that does not depend on the running engine: parse (a malformed preset fails here) and HLSL to WGSL translation of the shaders, into a
+  private `ShaderCache`. `Engine::load_prepared(prepared, Transition)` merges those translations into the engine's cache and then runs `load_preset`
+  itself, so behaviour and determinism are those of `load_preset` (frames are byte-identical). Expression compilation and init code stay at commit
+  time: init code draws from the shared `rand()` stream, whose order must not depend on thread timing; textures come from the engine's provider.
+  `lactea-app` prepares the sequentially next preset on a worker thread (shuffle: synchronous); the C API has `lactea_preparer_new`,
+  `lactea_prepare_preset` (any thread), `lactea_load_prepared`, `lactea_prepared_free`, `lactea_preparer_free`.
+* `EngineConfig::{flash_limit, render_scale, keep_feedback_on_resize}` and `Engine::{set_flash_limit, set_render_scale, set_keep_feedback_on_resize,
+  output_size}` wire the renderer's opt-in options (`docs/render.md`). `EngineConfig::width/height` report the renderers' internal size
+  (`render_scale` times `output_size()`). The flash limiter is owned by the engine (one `FlashLimiter` on the final picture, so the limit holds across
+  preset changes, soft cuts and sprites). `Engine::set_capture_stages(true)` is required before `debug_image(Stage::Warped)` can succeed (next frame on).
+  C API: `lactea_set_flash_limit`, `lactea_set_render_scale`, `lactea_set_keep_feedback_on_resize` (+ getters), `lactea_set_capture_stages`.
+
 ## What `load_preset` does (projectM order)
 
 1. `Preset::parse` (MD2 parser semantics, `docs/preset.md`).
@@ -61,7 +76,8 @@ engine.force_next_frame(Some(ForcedFrame { vars, prev_main }));          // teac
    megabuffers stay per preset), so load #0 is the oracle's and later loads continue the stream.
 3. Contexts: per-frame, per-vertex, and for **all** 16 waves / 16 shapes their own (per-frame,
    per-point / per-frame). Code is compiled with `Context::compile` from `code_to_source(..)`.
-   Compile errors in per-frame/per-vertex/enabled wave/shape code fail the load (projectM refuses
+   Compile errors in per-frame/per-vertex/enabled wave/shape code drop that part with a warning and the load goes on
+   (`CompatRules::drop_failed_code`, all modes; projectM 7b6b04d refuses
    such presets); in a *disabled* wave/shape they are warnings (projectM would fail too).
 4. Init order (`CompileCodeAndRunInitExpressions`): per-frame **init** code runs once with the builtins loaded
    at load time (time = last clock, audio 0), `q_after_init` snapshot = `q1..q32`; then per-frame/per-vertex

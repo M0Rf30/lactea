@@ -382,5 +382,55 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(rgb, 1.0);
 }
+
+// Bilinear resample for sizes that differ (`textureLoad` x4: the source may not be filterable). `flags.y` > 0.5 keeps
+// the source alpha (a feedback image), otherwise the output is opaque.
+@fragment
+fn fs_linear(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let hi = vec2<i32>(bp.sizes.xy) - vec2<i32>(1);
+    let p = pos.xy * bp.sizes.xy / bp.sizes.zw - vec2<f32>(0.5);
+    let p0 = floor(p);
+    let f = p - p0;
+    let i0 = vec2<i32>(p0);
+    let a = textureLoad(tex, clamp(i0, vec2<i32>(0), hi), 0);
+    let b = textureLoad(tex, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), hi), 0);
+    let c = textureLoad(tex, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), hi), 0);
+    let d = textureLoad(tex, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), hi), 0);
+    let m = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    var rgb = m.rgb;
+    if (bp.flags.x > 0.5) {
+        rgb = srgb_to_linear(rgb);
+    }
+    return vec4<f32>(rgb, select(1.0, m.a, bp.flags.y > 0.5));
+}
+"#
+);
+
+/// Flash limiter: moves the previously shown frame towards the new one by at most `step.x` per colour channel
+/// (`textureLoad` of both, same size). Alpha is opaque.
+pub const FLASH_LIMIT_SRC: &str = concat!(
+    fullscreen_tri_fn!(),
+    r#"
+struct LimitParams {
+    // x = largest change of one channel for this frame
+    step: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> lp: LimitParams;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var prev: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(fullscreen_tri(vi), 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let xy = vec2<i32>(pos.xy);
+    let want = textureLoad(src, xy, 0).rgb;
+    let shown = textureLoad(prev, xy, 0).rgb;
+    let d = clamp(want - shown, vec3<f32>(-lp.step.x), vec3<f32>(lp.step.x));
+    return vec4<f32>(shown + d, 1.0);
+}
 "#
 );

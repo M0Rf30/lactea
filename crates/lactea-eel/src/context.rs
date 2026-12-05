@@ -125,12 +125,19 @@ impl Context {
         }
     }
 
-    /// Maximum expression tree depth accepted by [`compile`](Self::compile) (default 1000).
-    /// Deeper programs are rejected with a [`CompileError`].
+    /// Maximum nesting accepted by [`compile`](Self::compile) (default 64): parenthesised
+    /// groups, calls, operands of right-associative operators and the like.  Deeper programs
+    /// are rejected with a [`CompileError`].  A long left-associative chain such as
+    /// `a+b+c+...` is not nesting: it compiles and runs however many terms it has (so do `&&` /
+    /// `||` chains, except under [`Dialect::NsEel2`], whose source rewriter turns those into
+    /// nested calls).
     ///
-    /// The parser and interpreter are recursive, so the limit is only as safe as the stack of
-    /// the calling thread: raising it far above the default can overflow the stack (abort)
-    /// before the limit is reached.  Size the thread stack accordingly when raising it.
+    /// The parser, the lowering pass, the interpreter and the drop of the compiled tree are
+    /// recursive, so the limit is only as safe as the stack of the calling thread.  Measured per
+    /// level of the worst construct (calls, `if`, `loop`): about 1 KiB in an optimised build and
+    /// 3.5 KiB in an unoptimised one, plus a fixed 20 KiB or so.  The default therefore fits a
+    /// 256 KiB thread in either; raising the limit needs a thread stack of at least
+    /// `depth * 4 KiB` (unoptimised) to stay clear of a stack overflow, which aborts the process.
     pub fn set_max_depth(&mut self, depth: u32) {
         self.max_depth = depth;
     }

@@ -88,8 +88,11 @@ impl Engine {
         apply(&mut preset)?;
         let text = preset.to_milk();
         let name = slot.loaded.name.clone();
-        let (loaded, report) =
-            self.build_loaded(text.as_bytes(), &name, &mut slot.renderer, true)?;
+        // an import that does not compile is refused rather than silently running without its code
+        self.strict_code = true;
+        let built = self.build_loaded(text.as_bytes(), &name, &mut slot.renderer, true);
+        self.strict_code = false;
+        let (loaded, report) = built?;
         slot.loaded = loaded;
         slot.last = LastFrame::default();
         Ok(report)

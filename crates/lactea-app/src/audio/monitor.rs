@@ -67,6 +67,38 @@ impl Default for MonitorConfig {
     }
 }
 
+/// Sample frames the analysis keeps (`lactea_audio::WAVE_BUF`): more silence than this changes nothing.
+const FILL_MAX_FRAMES: usize = 576;
+/// Frames in a row without data before a capture counts as stalled.
+const STALLED_AFTER_FRAMES: u32 = 3;
+
+/// Keeps the visualizer's waveform and spectrum from freezing on the last sound when a live capture stops delivering:
+/// the analysis only sees what is pushed, so a stalled capture would hold its last 576 samples forever. Once a
+/// capture has delivered nothing for a few frames in a row (or the monitor reports `NoData`) every frame gets as many
+/// zero samples as it lasted, which the analysis decays to silence. Not for file playback (a pause there is not a
+/// stall: the analysis stays on the audible sound) nor for feeds that never had a capture.
+#[derive(Default)]
+pub struct StallFill {
+    empty_frames: u32,
+}
+
+impl StallFill {
+    /// Called once per frame with the PCM already in `out` (what the capture delivered). Appends interleaved stereo
+    /// zeros for a frame of `dt` at `rate` Hz when the capture has stalled: `min(round(dt * rate), 576)` frames.
+    pub fn fill(&mut self, no_data: bool, dt: Duration, rate: u32, out: &mut Vec<f32>) {
+        if !out.is_empty() {
+            self.empty_frames = 0;
+            return;
+        }
+        self.empty_frames = self.empty_frames.saturating_add(1);
+        if !no_data && self.empty_frames < STALLED_AFTER_FRAMES {
+            return;
+        }
+        let frames = ((dt.as_secs_f64() * f64::from(rate)).round() as usize).min(FILL_MAX_FRAMES);
+        out.resize(frames * super::CHANNELS, 0.0);
+    }
+}
+
 pub struct AudioMonitor {
     cfg: MonitorConfig,
     start: Instant,
@@ -230,6 +262,33 @@ mod tests {
             matches!(reported, Some(AudioStatus::NoData { .. })),
             "{reported:?}"
         );
+    }
+
+    #[test]
+    fn a_stalled_capture_is_fed_silence_after_a_few_frames() {
+        let dt = Duration::from_millis(10);
+        let mut fill = StallFill::default();
+        let mut pcm = Vec::new();
+        // a gap shorter than the threshold is left alone
+        for _ in 0..STALLED_AFTER_FRAMES - 1 {
+            fill.fill(false, dt, 44_100, &mut pcm);
+            assert!(pcm.is_empty());
+        }
+        // then every empty frame gets as many zero samples as it lasted
+        fill.fill(false, dt, 44_100, &mut pcm);
+        assert_eq!(pcm.len(), 441 * 2);
+        assert!(pcm.iter().all(|s| *s == 0.0));
+        // data resets the count
+        pcm.clear();
+        pcm.extend([0.5, 0.5]);
+        fill.fill(false, dt, 44_100, &mut pcm);
+        assert_eq!(pcm, [0.5, 0.5]);
+        pcm.clear();
+        fill.fill(false, dt, 44_100, &mut pcm);
+        assert!(pcm.is_empty());
+        // `NoData` from the monitor does not wait, and a long frame is capped at what the analysis keeps
+        fill.fill(true, Duration::from_secs(1), 48_000, &mut pcm);
+        assert_eq!(pcm.len(), FILL_MAX_FRAMES * 2);
     }
 
     #[test]

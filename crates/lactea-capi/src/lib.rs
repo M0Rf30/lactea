@@ -224,7 +224,7 @@ fn check_dimensions(width: u32, height: u32, device_max: u32) -> Result<(), Stri
 }
 
 /// `Err(InvalidArgument)` naming the first `(name, value)` that is NaN or infinite.
-fn check_finite(values: &[(&str, f64)]) -> Result<(), LacteaStatus> {
+pub(crate) fn check_finite(values: &[(&str, f64)]) -> Result<(), LacteaStatus> {
     match values.iter().find(|(_, v)| !v.is_finite()) {
         Some((name, _)) => Err(fail(
             LacteaStatus::InvalidArgument,
@@ -315,12 +315,20 @@ fn push_pcm<T>(
 unsafe fn deliver_events(engine: *mut LacteaEngine) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         match unsafe { engine.as_mut() } {
-            Some(e) if !e.outbox.delivering && !e.outbox.queue.is_empty() => {
+            Some(e)
+                if !e.outbox.delivering
+                    && (!e.outbox.queue.is_empty() || e.outbox.retry_playlist) =>
+            {
                 e.outbox.delivering = true;
             }
             _ => return,
         }
         let last_error = LAST_ERROR.with(|e| e.borrow().clone());
+        // a playlist retry loop an earlier call parked continues first, once: what it parks again waits for the next
+        // call. Its failed loads queue events, delivered below.
+        if std::mem::take(&mut unsafe { &mut *engine }.outbox.retry_playlist) {
+            playlist::resume_retry(engine);
+        }
         loop {
             let next = {
                 let e = unsafe { &mut *engine };
@@ -613,6 +621,146 @@ pub unsafe extern "C" fn lactea_load_preset_ex(
     })
 }
 
+/// Opaque preset preparer: what a worker thread needs to do the CPU part of a preset load
+/// (`lactea_preparer_new`). Unlike the engine handle it may be used from any thread, one call at a time or many.
+pub struct LacteaPreparer(lactea::Preparer);
+
+/// Opaque prepared preset (`lactea_prepare_preset`), committed by `lactea_load_prepared` or released by
+/// `lactea_prepared_free`.
+pub struct LacteaPrepared(lactea::PreparedPreset);
+
+/// A preparer that follows the engine's compatibility mode and shader overrides as they are now. It does not
+/// reference the engine, and may outlive it. Free with `lactea_preparer_free`. NULL on error.
+///
+/// # Safety
+/// `engine` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_preparer_new(engine: *mut LacteaEngine) -> *mut LacteaPreparer {
+    guard_value(std::ptr::null_mut(), || match unsafe { engine.as_ref() } {
+        Some(e) => Box::into_raw(Box::new(LacteaPreparer(e.engine.preparer()))),
+        None => {
+            set_error("engine is NULL");
+            std::ptr::null_mut()
+        }
+    })
+}
+
+/// Free a preparer; NULL is ignored.
+///
+/// # Safety
+/// `preparer` from `lactea_preparer_new`, no call using it in flight, not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_preparer_free(preparer: *mut LacteaPreparer) {
+    if !preparer.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(preparer) })
+        }));
+    }
+}
+
+/// Parse a preset and translate its shaders (the CPU work of `lactea_load_preset`) without touching the engine, so
+/// a worker thread can do it while the render thread keeps drawing. On success `*out` is a prepared preset for
+/// `lactea_load_prepared`; on error `*out` is NULL and `LacteaStatus::Preset` is returned (`lactea_last_error` of
+/// the calling thread has the reason; the engine's failure callback does not run). Expression compilation, init
+/// code and textures happen in `lactea_load_prepared`, so frames equal those of `lactea_load_preset`.
+///
+/// # Safety
+/// `preparer` valid; `bytes` points to `len` readable bytes; `name` NULL or NUL-terminated; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_prepare_preset(
+    preparer: *const LacteaPreparer,
+    bytes: *const u8,
+    len: usize,
+    name: *const c_char,
+    out: *mut *mut LacteaPrepared,
+) -> LacteaStatus {
+    guard(|| {
+        if out.is_null() {
+            return fail(LacteaStatus::InvalidArgument, "out is NULL");
+        }
+        unsafe { *out = std::ptr::null_mut() };
+        let Some(p) = (unsafe { preparer.as_ref() }) else {
+            return fail(LacteaStatus::InvalidArgument, "preparer is NULL");
+        };
+        if bytes.is_null() && len != 0 {
+            return fail(LacteaStatus::InvalidArgument, "bytes is NULL");
+        }
+        if let Err(status) = check_slice_len::<u8>(len, "bytes") {
+            return status;
+        }
+        let data = if len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(bytes, len) }
+        };
+        let name = if name.is_null() {
+            "preset".to_string()
+        } else {
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        match p.0.prepare(data, &name) {
+            Ok(prepared) => {
+                unsafe { *out = Box::into_raw(Box::new(LacteaPrepared(prepared))) };
+                LacteaStatus::Ok
+            }
+            Err(err) => fail(LacteaStatus::Preset, err),
+        }
+    })
+}
+
+/// Free a prepared preset that was not loaded; NULL is ignored.
+///
+/// # Safety
+/// `prepared` from `lactea_prepare_preset`, not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_prepared_free(prepared: *mut LacteaPrepared) {
+    if !prepared.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(prepared) })
+        }));
+    }
+}
+
+/// `lactea_load_preset_ex` for a prepared preset (`transition_seconds` as there). Consumes `prepared` whatever the
+/// result: do not free or reuse it. Errors behave like `lactea_load_preset_ex`, failure callback included.
+///
+/// # Safety
+/// `engine` valid; `prepared` from `lactea_prepare_preset`, not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_load_prepared(
+    engine: *mut LacteaEngine,
+    prepared: *mut LacteaPrepared,
+    transition_seconds: f64,
+) -> LacteaStatus {
+    // owned from here on: every return path releases it
+    let prepared = (!prepared.is_null()).then(|| unsafe { Box::from_raw(prepared) });
+    with_engine_delivering(engine, |e| {
+        let Some(prepared) = prepared else {
+            return fail(LacteaStatus::InvalidArgument, "prepared is NULL");
+        };
+        if !transition_seconds.is_finite() || transition_seconds < 0.0 {
+            return fail(
+                LacteaStatus::InvalidArgument,
+                "transition_seconds must be finite and >= 0",
+            );
+        }
+        let name = prepared.0.name().to_owned();
+        let soft = (transition_seconds > 0.0).then_some(transition_seconds);
+        let transition = soft.map_or(lactea::Transition::Cut, |seconds| {
+            lactea::Transition::Soft { seconds }
+        });
+        match e.engine.load_prepared(prepared.0, transition) {
+            Ok(_) => {
+                preset_started(e, soft);
+                LacteaStatus::Ok
+            }
+            Err(err) => load_failed(e, &name, err),
+        }
+    })
+}
+
 /// MD3 display time (BlendTimeAuto + TimeBetweenPresets + a random part up to TimeBetweenPresetsRand)
 /// follows the mode the engine runs now: `LACTEA_COMPAT_AUTO` can change it at every load.
 fn sync_md3_time_rand(e: &mut LacteaEngine) {
@@ -815,6 +963,9 @@ fn render_inner(
     frame: u32,
     out: Option<&mut [u8]>,
 ) -> LacteaStatus {
+    if let Err(status) = check_finite(&[("time", time)]) {
+        return status;
+    }
     let Some(t) = e.target.as_ref() else {
         return fail(
             LacteaStatus::InvalidArgument,
@@ -1637,6 +1788,118 @@ pub unsafe extern "C" fn lactea_touch_destroy_all(engine: *mut LacteaEngine) -> 
     })
 }
 
+/// Photosensitivity limit: the largest change per second of any colour channel of any pixel of the picture
+/// `lactea_render*` writes (full 0..1 range per second; 0.6 keeps flashes of 3 Hz or more within 10 %). It holds
+/// across preset changes and soft cuts, sprites included, and the picture fades in from black when the limit is
+/// switched on. `0` switches it off (the default). Negative, NaN or infinite values are `InvalidArgument`. Reduces the
+/// risk of a reaction; no guarantee.
+///
+/// # Safety
+/// `engine` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_set_flash_limit(
+    engine: *mut LacteaEngine,
+    limit: f32,
+) -> LacteaStatus {
+    with_engine_mut(engine, |e| {
+        if !limit.is_finite() || limit < 0.0 {
+            return fail(
+                LacteaStatus::InvalidArgument,
+                "limit must be finite and >= 0 (0 = off)",
+            );
+        }
+        match e.engine.set_flash_limit((limit > 0.0).then_some(limit)) {
+            Ok(()) => LacteaStatus::Ok,
+            Err(err) => fail(LacteaStatus::InvalidArgument, err),
+        }
+    })
+}
+
+/// The flash limit in effect (`lactea_set_flash_limit`); `0` when off or `engine` is NULL.
+///
+/// # Safety
+/// `engine` NULL or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_flash_limit(engine: *const LacteaEngine) -> f32 {
+    guard_value(0.0, || {
+        unsafe { engine.as_ref() }
+            .and_then(|e| e.engine.config().flash_limit)
+            .unwrap_or(0.0)
+    })
+}
+
+/// Render the feedback chain at `scale` times the render size (clamped to 0.25..=2.0, 1 = default) and upsample to
+/// the target. Reallocates like `lactea_resize` (the feedback image is cleared unless
+/// `lactea_set_keep_feedback_on_resize` is on). NaN or a size the device cannot allocate is `InvalidArgument`.
+/// Stage images (`lactea_read_stage`) have the internal size.
+///
+/// # Safety
+/// `engine` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_set_render_scale(
+    engine: *mut LacteaEngine,
+    scale: f32,
+) -> LacteaStatus {
+    with_engine_mut(engine, |e| match e.engine.set_render_scale(scale) {
+        Ok(()) => LacteaStatus::Ok,
+        Err(err) => fail(LacteaStatus::InvalidArgument, err),
+    })
+}
+
+/// The render scale in effect (`lactea_set_render_scale`); `1` when `engine` is NULL.
+///
+/// # Safety
+/// `engine` NULL or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_render_scale(engine: *const LacteaEngine) -> f32 {
+    guard_value(1.0, || {
+        unsafe { engine.as_ref() }.map_or(1.0, |e| e.engine.config().render_scale)
+    })
+}
+
+/// Resample the feedback image on `lactea_resize` / `lactea_set_render_scale` instead of clearing it (default off).
+///
+/// # Safety
+/// `engine` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_set_keep_feedback_on_resize(
+    engine: *mut LacteaEngine,
+    keep: bool,
+) -> LacteaStatus {
+    with_engine_mut(engine, |e| {
+        e.engine.set_keep_feedback_on_resize(keep);
+        LacteaStatus::Ok
+    })
+}
+
+/// Whether the feedback image survives a resize; `false` when `engine` is NULL.
+///
+/// # Safety
+/// `engine` NULL or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_keep_feedback_on_resize(engine: *const LacteaEngine) -> bool {
+    guard_value(false, || {
+        unsafe { engine.as_ref() }.is_some_and(|e| e.engine.config().keep_feedback_on_resize)
+    })
+}
+
+/// Keep what `lactea_read_stage` needs of the warped stage (id 2): a full-image copy per frame, off by default.
+/// Takes effect on the next rendered frame; until then reading stage 2 fails with `LACTEA_STATUS_GPU`. The other
+/// stages are always readable.
+///
+/// # Safety
+/// `engine` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_set_capture_stages(
+    engine: *mut LacteaEngine,
+    capture: bool,
+) -> LacteaStatus {
+    with_engine_mut(engine, |e| {
+        e.engine.set_capture_stages(capture);
+        LacteaStatus::Ok
+    })
+}
+
 /// Copy a pipeline stage of the last rendered frame (`projectm_write_debug_image_on_next_frame`,
 /// but pull-style: the library writes no files). `stage`: 0 final, 1 main, 2 warped, 3..=5 blur1..3
 /// (blur stages hold data only when the preset samples blur). Stores the image size in `*width` /
@@ -2072,7 +2335,7 @@ mod tests {
                 ),
                 LacteaStatus::Ok
             );
-            let bad = b"[preset00]\nper_frame_1=x = (;\n";
+            let bad = b"";
             assert_ne!(
                 lactea_load_preset(e, bad.as_ptr(), bad.len(), c"broken".as_ptr()),
                 LacteaStatus::Ok
@@ -2268,7 +2531,7 @@ mod tests {
 
             // a load that does not parse: status, last error and callback agree; the old preset stays
             assert_eq!(lactea_load_idle_preset(e), LacteaStatus::Ok);
-            let junk = b"per_frame_1=x = ;;(\n[preset00]\nper_frame_1=q1 = (((;\n";
+            let junk = b"";
             let status = lactea_load_preset(e, junk.as_ptr(), junk.len(), c"broken".as_ptr());
             assert_eq!(status, LacteaStatus::Preset);
             assert_eq!(seen.failed.len(), 1);
@@ -2633,7 +2896,8 @@ mod tests {
         }
     }
 
-    const BROKEN: &[u8] = b"per_frame_1=x = ;;(\n[preset00]\nper_frame_1=q1 = (((;\n";
+    // an empty file is not a preset (code that does not compile only drops that part)
+    const BROKEN: &[u8] = b"";
 
     /// "Pick the next preset": loads from inside the callback, on the handle that fired it.
     unsafe extern "C" fn reenter_on_requested(_hard: bool, user: *mut c_void) {
@@ -2795,6 +3059,28 @@ mod tests {
             assert!(lactea_create(&cfg).is_null());
             let msg = CStr::from_ptr(lactea_last_error()).to_string_lossy();
             assert!(msg.contains("device limit"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_non_finite_render_time_is_an_invalid_argument() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        let mut out = vec![0u8; 64 * 36 * 4];
+        unsafe {
+            for time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(lactea_render(e, time, 0), LacteaStatus::InvalidArgument);
+                assert_eq!(
+                    lactea_render_to_buffer(e, time, 0, out.as_mut_ptr(), out.len()),
+                    LacteaStatus::InvalidArgument
+                );
+            }
+            let msg = CStr::from_ptr(lactea_last_error()).to_string_lossy();
+            assert!(msg.contains("time must be finite"), "{msg}");
+            assert_eq!(lactea_render(e, 0.0, 0), LacteaStatus::Ok);
+            lactea_destroy(e);
         }
     }
 

@@ -216,6 +216,10 @@ pub fn blend_waves(new: &WaveLine, old: &WaveLine, mix: f32) -> WaveLine {
     let mix2 = 1.0 - mix;
     let n1 = new.verts.len();
     let n2 = old.verts.len();
+    // nothing to interpolate with (or into)
+    if n1 == 0 || n2 == 0 {
+        return new.clone();
+    }
     let mut out = new.clone();
     // "this won't yet handle the case where (nBreak1 > 0 && nBreak2 > 0)"
     let m = (n2 as f32 - 1.0) / n1 as f32;
@@ -249,6 +253,21 @@ pub fn blend_wave_alpha(alpha_new: f32, alpha_old: f32, mix: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blending_with_an_empty_wave_keeps_the_new_one() {
+        let some = WaveLine {
+            verts: vec![[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
+            brk: Some(1),
+        };
+        let none = WaveLine {
+            verts: vec![],
+            brk: None,
+        };
+        assert_eq!(blend_waves(&some, &none, 0.5), some);
+        assert_eq!(blend_waves(&none, &some, 0.5), none);
+        assert_eq!(blend_waves(&none, &none, 0.5), none);
+    }
 
     #[test]
     fn cosine_interp_endpoints_and_midpoint() {

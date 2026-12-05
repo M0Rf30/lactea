@@ -265,6 +265,12 @@ All commands: `CARGO_TARGET_DIR=target-hlsl cargo test -p lactea-hlsl [--test X]
 
 ## Known divergences / limits
 
+* Input limits (errors, never a stack overflow): nesting of parentheses, calls, prefix operators, blocks, initializer
+  lists and `?:` arms up to 128 levels; macro calls nested in macro arguments and `#if` expressions up to 128; an
+  expression tree at most 512 nodes tall (`a + b + c + ...` chains and `.x.y` / `[i][j]` suffix chains included);
+  `vector<T, N>` / `matrix<T, R, C>` extents 1..=4; array extents 1..=4096. Real shaders stay far below these. A value
+  whose WGSL text nests parentheses deeper than 32 is bound to a `let`, so a 400-term sum still passes naga (about 190
+  chained operators otherwise fail its front end).
 * glslang itself deviates from D3D HLSL in a few places (we follow D3D): `%` is `OpFMod`
   (patched in `tests/common/oracle.rs`), `matrix * matrix` is a matrix product (component-wise in HLSL),
   `normalize(scalar)` and a few expressions (`a < sin(..)` after a parenthesised dot()) are rejected
@@ -275,6 +281,13 @@ All commands: `CARGO_TARGET_DIR=target-hlsl cargo test -p lactea-hlsl [--test X]
   differential). `Options::d3d9_float_rules` (set by the engine for MilkDrop 2 / 3, `CompatRules::d3d9_float_rules`)
   emulates them for `*` / `*=`, scalar `mul()`, `dot`, `lerp`, `mad` (a zero factor gives 0) and `/` (a zero dividend
   gives 0, as `a * rcp(b)` does on D3D9); matrix products and the other intrinsics stay IEEE.
+  With the same option `normalize(0)` is the zero vector, `atan2(0, 0)` is 0 and `smoothstep(e0, e1, x)` is the explicit
+  D3D9 formula `t = saturate((x - e0) / (e1 - e0)); t * t * (3 - 2t)` (defined for `e0 > e1`); `asin` / `acos` outside
+  `[-1, 1]` use the DX9 polynomial under this option as under `projectm_flavor` (tied to `d3d9_float_rules`, no separate rule).
+* Intrinsics whose arguments are all literals (`log(0)`, `exp(100)`, `pow(0, -1)`, `fmod(1, 0)`, `clamp(.5, 1, 0)`,
+  `1e30 * 1e30`) are evaluated at run time so naga's const evaluation does not reject the shader; HLSL gives the IEEE
+  value. `rcp`, `ldexp` and `faceforward` are supported. Modifier words (`sample`, `linear`, `precise`, ...) at statement
+  start are identifiers unless a type follows them.
 * MD2 compiles with `D3DXSHADER_USE_LEGACY_D3DX9_31_DLL` (legacy compiler); constant folding of
   int literals (`7/2`) follows the integer rule above.
 * `sampler_pw_noise_lq` etc. need no declaration: `translate` declares the `sampler_*` / `texsize_*` names a shader uses

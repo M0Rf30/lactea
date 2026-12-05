@@ -40,6 +40,45 @@ fn non_finite_samples_do_not_poison_the_analysis() {
     assert!(clean.spectrum[0].iter().all(|v| v.is_finite()));
 }
 
+/// Finite samples so large that the transform overflows must not leave inf / NaN in the running averages.
+#[test]
+fn huge_finite_samples_do_not_poison_the_analysis() {
+    for mode in [
+        AnalysisMode::ProjectM,
+        AnalysisMode::BeatDrop,
+        AnalysisMode::Md3,
+    ] {
+        let mut a = Analyzer::with_mode(SR as u32, mode);
+        a.set_volume_sensitivity(1.0e38);
+        run(&mut a, 0..5, 60, &sine(440.0, 0.5));
+        let burst = |i: u64, _| if i.is_multiple_of(2) { 1.0e36 } else { -1.0e36 };
+        run(&mut a, 5..8, 60, &burst);
+        run(&mut a, 8..11, 60, &|_, _| 1.0e36);
+        a.set_volume_sensitivity(1.0);
+        let after = run(&mut a, 11..120, 60, &sine(440.0, 0.5));
+        let values = [
+            after.bass,
+            after.mid,
+            after.treb,
+            after.vol,
+            after.bass_att,
+            after.mid_att,
+            after.treb_att,
+            after.vol_att,
+        ];
+        assert!(values.iter().all(|v| v.is_finite()), "{mode:?}: {values:?}");
+        assert!(
+            after.spectrum.iter().flatten().all(|v| v.is_finite()),
+            "{mode:?}"
+        );
+        // and the beat values work again: a steady tone is neither silence nor a constant NaN
+        assert!(
+            after.bass.abs() < 100.0 && after.treb.abs() < 100.0,
+            "{mode:?}"
+        );
+    }
+}
+
 #[test]
 fn non_finite_volume_sensitivity_is_ignored() {
     let mut a = Analyzer::with_mode(SR as u32, AnalysisMode::Md3);

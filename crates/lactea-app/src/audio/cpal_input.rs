@@ -3,7 +3,7 @@
 //! operating systems.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{SampleFormat, SizedSample, StreamConfig};
@@ -16,12 +16,57 @@ use super::{
 };
 use crate::cli::AudioBackend;
 
+/// Seconds to wait before the n-th consecutive reopen attempt after the stream failed (the first is immediate).
+const RETRY_DELAYS_SECS: [u64; 6] = [0, 2, 4, 8, 16, 30];
+/// A stream that ran this long without a fatal error starts the backoff over when it fails.
+const SUSTAINED: Duration = Duration::from_secs(10);
+
+/// When to reopen a capture whose stream failed: immediately, then after 2, 4, 8, 16 and (from then on) 30 seconds.
+/// Reopening that fails, or a stream that fails soon after it opened, moves one step along; a stream that ran for
+/// [`SUSTAINED`] before failing starts over at the immediate retry.
+#[derive(Default)]
+struct Backoff {
+    failures: usize,
+    opened_at: Option<Instant>,
+}
+
+impl Backoff {
+    /// The stream (re)opened at `now`.
+    fn opened(&mut self, now: Instant) {
+        self.opened_at = Some(now);
+    }
+
+    /// The stream failed, or reopening it failed, at `now`; returns when to try again.
+    fn failed(&mut self, now: Instant) -> Instant {
+        if self
+            .opened_at
+            .take()
+            .is_some_and(|t| now.saturating_duration_since(t) >= SUSTAINED)
+        {
+            self.failures = 0;
+        }
+        let step = self.failures.min(RETRY_DELAYS_SECS.len() - 1);
+        self.failures += 1;
+        now + Duration::from_secs(RETRY_DELAYS_SECS[step])
+    }
+}
+
+/// What a reopen needs: the arguments of the original [`CpalCapture::open`].
+struct Origin {
+    wanted: Option<String>,
+    backend: AudioBackend,
+}
+
 pub struct CpalCapture {
     consumer: rtrb::Consumer<f32>,
     shared: Arc<SourceShared>,
     rate: u32,
     desc: String,
     kind: CaptureKind,
+    origin: Origin,
+    backoff: Backoff,
+    /// Set while the stream is down (a fatal error): when to try reopening it.
+    retry_at: Option<Instant>,
     // Dropping the stream stops capture. cpal streams are !Send on some hosts, so the source
     // stays on the render thread.
     _stream: cpal::Stream,
@@ -104,6 +149,17 @@ impl CpalCapture {
     /// loopback), else the default device `backend` selects, trying its fallback when the first
     /// choice cannot be opened.
     pub fn open(wanted: Option<&str>, backend: AudioBackend) -> Result<Self, String> {
+        let origin = Origin {
+            wanted: wanted.map(str::to_owned),
+            backend,
+        };
+        let mut capture = Self::open_once(wanted, backend)?;
+        capture.origin = origin;
+        capture.backoff.opened(Instant::now());
+        Ok(capture)
+    }
+
+    fn open_once(wanted: Option<&str>, backend: AudioBackend) -> Result<Self, String> {
         let host = cpal::default_host();
         if let Some(w) = wanted {
             let (dev, kind) = find_capture(&host, w)?;
@@ -155,8 +211,58 @@ impl CpalCapture {
             rate: config.sample_rate,
             desc: format!("cpal {kind} '{desc}'"),
             kind,
+            origin: Origin {
+                wanted: None,
+                backend: AudioBackend::Auto,
+            },
+            backoff: Backoff::default(),
+            retry_at: None,
             _stream: stream,
         })
+    }
+
+    /// The stream died with a fatal error (device unplugged, backend gone): reopen it on the schedule of
+    /// [`Backoff`], keeping the failure visible (the title, the monitor) until a new stream is up. The new stream
+    /// has its own ring and counters. Runs on the render thread; a failed attempt costs the time the device takes to
+    /// refuse.
+    fn reopen(&mut self, now: Instant) {
+        let retry_at = match self.retry_at {
+            Some(t) => t,
+            None => {
+                let t = self.backoff.failed(now);
+                log::warn!(
+                    "audio: capture failed ({}); reopening in {} s",
+                    self.shared.failure().unwrap_or_default(),
+                    t.saturating_duration_since(now).as_secs()
+                );
+                self.retry_at = Some(t);
+                t
+            }
+        };
+        if now < retry_at {
+            return;
+        }
+        match Self::open_once(self.origin.wanted.as_deref(), self.origin.backend) {
+            Ok(new) => {
+                log::info!("audio: capture reopened");
+                self.backoff.opened(now);
+                self.consumer = new.consumer;
+                self.shared = new.shared;
+                self.rate = new.rate;
+                self.desc = new.desc;
+                self.kind = new.kind;
+                self._stream = new._stream;
+                self.retry_at = None;
+            }
+            Err(e) => {
+                let t = self.backoff.failed(now);
+                log::warn!(
+                    "audio: reopening the capture failed ({e}); next try in {} s",
+                    t.saturating_duration_since(now).as_secs()
+                );
+                self.retry_at = Some(t);
+            }
+        }
     }
 
     pub fn kind(&self) -> CaptureKind {
@@ -171,10 +277,43 @@ impl AudioSource for CpalCapture {
     fn sample_rate(&self) -> u32 {
         self.rate
     }
-    fn poll(&mut self, _now: Instant, out: &mut Vec<f32>) {
+    fn poll(&mut self, now: Instant, out: &mut Vec<f32>) {
         drain_ring(&mut self.consumer, out);
+        if self.retry_at.is_some() || self.shared.failure().is_some() {
+            self.reopen(now);
+        }
     }
     fn shared(&self) -> &SourceShared {
         &self.shared
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_back_off_and_a_sustained_stream_starts_over() {
+        let t0 = Instant::now();
+        let mut b = Backoff::default();
+        b.opened(t0);
+        // the stream fails at once, every reopen fails: 0, 2, 4, 8, 16, 30, 30 s
+        let mut now = t0;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            let at = b.failed(now);
+            waits.push(at.duration_since(now).as_secs());
+            now = at;
+        }
+        assert_eq!(waits, [0, 2, 4, 8, 16, 30, 30]);
+        // reopened, but it fails again before the stream proved itself: the backoff goes on
+        b.opened(now);
+        now += SUSTAINED - Duration::from_secs(1);
+        assert_eq!(b.failed(now).duration_since(now).as_secs(), 30);
+        // reopened and healthy for a while: the next failure retries at once and the schedule restarts
+        b.opened(now);
+        now += SUSTAINED;
+        assert_eq!(b.failed(now).duration_since(now).as_secs(), 0);
+        assert_eq!(b.failed(now).duration_since(now).as_secs(), 2);
     }
 }

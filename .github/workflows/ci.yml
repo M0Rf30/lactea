@@ -106,9 +106,9 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       # Library crates only: no pollster / filesystem / threads in the core API (native-only
-      # bits are cfg-gated; see README "WebAssembly").
+      # bits are cfg-gated; see docs/integration/webassembly.md).
       - run: cargo check -p lactea --target wasm32-unknown-unknown
-      # The wasm-bindgen demo (own workspace, own lock file): see README "WebAssembly".
+      # The wasm-bindgen demo (own workspace, own lock file): see docs/integration/webassembly.md.
       # release-plz bumps the workspace version and refreshes only the root Cargo.lock, so first
       # re-sync the lactea path crates (`-p` touches only them), then check locked.
       - run: >-

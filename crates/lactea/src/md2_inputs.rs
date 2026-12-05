@@ -150,6 +150,15 @@ impl Md2Inputs {
             .push_pcm_f32(interleaved, channels);
     }
 
+    /// Advance the shader FFT one frame from the history already pushed, without sampling the
+    /// mouse or building a frame. `fps` / `attack` / `decay` mean what they do in
+    /// [`Md2Inputs::begin_frame`]; the FFT is not created if no PCM has been pushed.
+    pub fn advance_fft(&mut self, fps: f32, attack: f32, decay: f32) {
+        if let Some(fft) = self.fft.as_mut() {
+            fft.update(fps, attack, decay);
+        }
+    }
+
     /// `m_mouseX` / `m_mouseY`: `((2 x / w - 1) / 2) + .5` and `((1 - 2 y / h) / 2) + .5` inside the window (the
     /// vertical axis starts at the bottom), `-1` outside.
     fn cursor(&self) -> (f32, f32) {
@@ -407,5 +416,25 @@ mod tests {
         let f = i.begin_frame(&AudioFrame::default(), 60.0, 0.0, (0.5, 0.7), false);
         assert_eq!(f.vars.mouse[3], 1.0, "the peek did not eat the press");
         assert_eq!(f.vars.date, v.date);
+    }
+
+    /// `advance_fft` steps the same shader FFT a rendered frame would step, from the same PCM history.
+    #[test]
+    fn advance_fft_steps_the_shader_fft_like_a_frame() {
+        let pcm: Vec<f32> = (0..2048)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.4)
+            .collect();
+        let mut rendered = Md2Inputs::new();
+        let mut advanced = Md2Inputs::new();
+        rendered.push_pcm(&pcm, 2);
+        advanced.push_pcm(&pcm, 2);
+        for _ in 0..20 {
+            rendered.begin_frame(&AudioFrame::default(), 60.0, 0.0, (0.5, 0.7), true);
+            advanced.advance_fft(60.0, 0.5, 0.7);
+        }
+        let a = rendered.fft.as_ref().expect("frames created the FFT");
+        let b = advanced.fft.as_ref().expect("pushing created the FFT");
+        assert_eq!(a.smoothed(), b.smoothed());
+        assert_eq!(a.peak(), b.peak());
     }
 }

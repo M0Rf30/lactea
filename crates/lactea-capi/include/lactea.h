@@ -426,6 +426,16 @@ LacteaStatus lactea_push_pcm_f32(LacteaEngine *engine,
                                  size_t frames,
                                  uint32_t channels);
 
+// Advance the audio analysis by `dt` seconds without rendering a frame: the next `lactea_render*`
+// continues from the resulting waveform, spectrum and bands. Hosts that keep an engine alive while
+// it is not drawing (pre-warming a preset before a transition) push PCM and call this once per
+// frame. Does not run preset code and does not move `lactea_last_frame_time`. A negative or
+// non-finite `dt` is `InvalidArgument`.
+//
+// # Safety
+// `engine` valid.
+LacteaStatus lactea_advance_audio(LacteaEngine *engine, double dt);
+
 // Change the render size (clears the feedback image; the loaded preset keeps running). A size the
 // device cannot allocate (see `LACTEA_MAX_DIMENSION`) is `InvalidArgument`.
 //

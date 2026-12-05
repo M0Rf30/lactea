@@ -105,6 +105,13 @@ impl Md3Inputs {
         (self.attack, self.decay)
     }
 
+    /// Advance the shader FFT one frame from the left spectrum of `audio`, without sampling the
+    /// mouse or building a frame. The sticky `FFTAttack` / `FFTDecay` from the last preset load
+    /// apply. [`Md3Inputs::begin_frame`] steps it the same way on a rendered frame.
+    pub fn advance_fft(&mut self, audio: &AudioFrame) {
+        let _ = self.fft.step(&audio.spectrum[0], self.attack, self.decay);
+    }
+
     /// Sample the frame's inputs: the mouse (always advances the release edge), once per rendered frame one step of the
     /// shader FFT from the left spectrum of `audio`, and the inputs of the frame's `_mxd3q*` block step (see
     /// [`Md3Inputs::step_mxd3q`]).
@@ -420,5 +427,34 @@ mod tests {
         let ext = shader_ext(&rules, &m, &pf, 0.0, 0.0, true);
         assert_eq!(ext.mxd3q[0], [1.0, 2.0, 3.0, 27.0]);
         assert_eq!(ext.mxd3q[1], m.mxd3q.qxb);
+    }
+
+    /// `advance_fft` steps the shader FFT as a rendered frame would, with the sticky attack/decay.
+    #[test]
+    fn advance_fft_steps_the_shader_fft_like_a_frame() {
+        let rules = Compat::MilkDrop3.rules();
+        let mut audio = AudioFrame::default();
+        for (i, v) in audio.spectrum[0].iter_mut().enumerate() {
+            *v = (i as f32 / 16.0).sin() * 0.5 + 0.5;
+        }
+        let mut base = BaseValues::default();
+        base.fft_attack = 0.9;
+        base.fft_decay = 0.4;
+        let mut rendered = Md3Inputs::new();
+        let mut advanced = Md3Inputs::new();
+        rendered.on_preset_loaded(&rules, &base);
+        advanced.on_preset_loaded(&rules, &base);
+        for _ in 0..20 {
+            rendered.begin_frame(&rules, &audio, 60.0, 0.0);
+            advanced.advance_fft(&audio);
+        }
+        for k in 0..64 {
+            let pos = k as f32 / 64.0;
+            assert_eq!(
+                rendered.fft.get_fft(pos),
+                advanced.fft.get_fft(pos),
+                "pos {pos}"
+            );
+        }
     }
 }

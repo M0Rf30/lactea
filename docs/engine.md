@@ -129,6 +129,12 @@ engine.force_next_frame(Some(ForcedFrame { vars, prev_main }));          // teac
    (`CompatRules::blur_alloc_drops_overlays`, `frames_since_resize == 0` and `blur_levels_required() > 0`); the engine always
    passes the overlays and runs their expressions.
 
+`Engine::advance_audio(dt)` moves the same analysis without rendering: it runs `Analyzer::update_dt(dt)` and steps the
+mode's shader FFT (`Md2Inputs::advance_fft` / `Md3Inputs::advance_fft`) from the PCM already pushed, then returns. No
+preset code runs and `last_frame_time` does not move; the next `render` continues from the advanced analysis. Hosts with
+more than one engine (a crossfade that renders each preset separately) use it to keep an engine's analysis current while
+it is not drawing.
+
 ## Transitions (soft cuts)
 
 `engine.load_preset(bytes, name, Transition::Soft { seconds })` blends the running preset into the new one while **both keep

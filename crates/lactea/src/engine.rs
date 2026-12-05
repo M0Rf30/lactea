@@ -523,6 +523,30 @@ impl Engine {
         }
     }
 
+    /// Advance the audio analysis by `dt` seconds without rendering a frame.
+    ///
+    /// Hosts that keep an engine alive while it is not drawing (for example to warm up the
+    /// incoming preset of a crossfade) push PCM and call this at their frame cadence. The next
+    /// [`Engine::render`] continues from the resulting waveform, spectrum and bands, and the
+    /// shader FFTs advance as they would on rendered frames. No preset code runs and the
+    /// rendered-frame clock ([`Engine::last_frame_time`]) does not move. A negative or
+    /// non-finite `dt` is treated as 0.
+    pub fn advance_audio(&mut self, dt: f64) {
+        let dt = if dt.is_finite() && dt >= 0.0 { dt } else { 0.0 };
+        self.analyzer.update_dt(dt);
+        let rules = self.cfg.compat.rules();
+        if rules.md2_shader_inputs {
+            let now = self.clock.now as f32;
+            let (attack, decay) = self.active.as_mut().map_or((0.5, 0.7), |a| {
+                a.loaded.floats.fft_params(&a.loaded.preset.base, now)
+            });
+            self.md2_in.advance_fft(self.cfg.fps as f32, attack, decay);
+        }
+        if rules.md3_shader_fft {
+            self.md3.advance_fft(self.analyzer.frame());
+        }
+    }
+
     /// The mouse for the following frames (see [`MouseState`]). The engine samples it once per rendered frame;
     /// MilkDrop 3 reads it as the shader constant `_c14`, MilkDrop 2 as `mousex .. mouseclick` and BeatDrop's `_c14`;
     /// ignored (but harmless) under projectM.

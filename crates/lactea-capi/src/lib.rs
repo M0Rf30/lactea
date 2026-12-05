@@ -888,6 +888,25 @@ pub unsafe extern "C" fn lactea_push_pcm_f32(
     push_pcm(engine, samples, frames, channels, Engine::push_pcm_f32)
 }
 
+/// Advance the audio analysis by `dt` seconds without rendering a frame: the next `lactea_render*`
+/// continues from the resulting waveform, spectrum and bands. Hosts that keep an engine alive while
+/// it is not drawing (pre-warming a preset before a transition) push PCM and call this once per
+/// frame. Does not run preset code and does not move `lactea_last_frame_time`. A negative or
+/// non-finite `dt` is `InvalidArgument`.
+///
+/// # Safety
+/// `engine` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_advance_audio(engine: *mut LacteaEngine, dt: f64) -> LacteaStatus {
+    with_engine_mut(engine, |e| {
+        if !dt.is_finite() || dt < 0.0 {
+            return fail(LacteaStatus::InvalidArgument, "dt must be finite and >= 0");
+        }
+        e.engine.advance_audio(dt);
+        LacteaStatus::Ok
+    })
+}
+
 /// Change the render size (clears the feedback image; the loaded preset keeps running). A size the
 /// device cannot allocate (see `LACTEA_MAX_DIMENSION`) is `InvalidArgument`.
 ///
@@ -2202,6 +2221,36 @@ mod tests {
         assert_eq!(v, format!("{a}.{b}.{c}"));
         unsafe { lactea_version_components(null_mut(), null_mut(), null_mut()) };
         assert_eq!(lactea_pcm_max_samples(), 576);
+    }
+
+    #[test]
+    fn advance_audio_moves_the_analysis_but_not_the_frame_clock() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        unsafe {
+            let pcm = [0.5f32; 2 * 735];
+            assert_eq!(
+                lactea_push_pcm_f32(e, pcm.as_ptr(), 735, 2),
+                LacteaStatus::Ok
+            );
+            let before = (*e).engine.audio_frame().vol;
+            assert_eq!(lactea_advance_audio(e, 1.0 / 60.0), LacteaStatus::Ok);
+            let after = (*e).engine.audio_frame().vol;
+            assert_ne!(before, after);
+            assert_eq!(lactea_last_frame_time(e), 0.0);
+            assert_eq!(
+                lactea_advance_audio(e, f64::NAN),
+                LacteaStatus::InvalidArgument
+            );
+            assert_eq!(lactea_advance_audio(e, -1.0), LacteaStatus::InvalidArgument);
+            assert_eq!(
+                lactea_advance_audio(null_mut(), 0.1),
+                LacteaStatus::InvalidArgument
+            );
+            lactea_destroy(e);
+        }
     }
 
     #[test]

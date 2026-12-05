@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **engine:** `Engine::advance_audio(dt)` and `lactea_advance_audio` advance the audio analysis (waveform,
+  spectrum, bands and the mode's shader FFT) one frame without rendering; hosts with more than one engine use it
+  to keep a preset's analysis current while it is not drawing.
+
 ## [0.2.3] - 2026-11-30
 
 ### Added

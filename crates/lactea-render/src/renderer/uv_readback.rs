@@ -97,6 +97,10 @@ impl UvReadback {
         vu: &WarpVsUniforms,
         toff: [f32; 2],
     ) {
+        let Some(pipeline) = &pipes.warp_uv_readback else {
+            self.pending = None;
+            return;
+        };
         queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(verts));
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(vu));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -116,7 +120,7 @@ impl UvReadback {
                 })],
                 ..Default::default()
             });
-            rp.set_pipeline(&pipes.warp_uv_readback);
+            rp.set_pipeline(pipeline);
             rp.set_bind_group(0, &self.bind_group, &[]);
             rp.set_vertex_buffer(0, self.vertices.slice(..));
             rp.draw(0..self.w * self.h, 0..1);

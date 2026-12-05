@@ -1,13 +1,17 @@
-# cargo-deny policy: `cargo deny check` (CI job `deny`).
+# cargo-deny policy: `cargo deny check` (workflow `security.yml`).
 
 [graph]
 all-features = false
 
 [advisories]
 version = 2
-yanked = "deny"
-# Transitive through winit (sctk-adwaita -> ab_glyph) in the unpublished app; no upgrade exists.
-ignore = ["RUSTSEC-2026-0192"]
+# Vulnerabilities always fail. "Unmaintained" and "unsound" notices only count for crates we
+# depend on directly: transitive ones have no fix on our side. Yanked releases only warn; Dependabot
+# version updates refresh the lock file and its alerts cover vulnerabilities published between
+# lock file changes.
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "warn"
 
 [licenses]
 version = 2

@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "lactea"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gif",
  "lactea-abi",
@@ -326,29 +326,29 @@ dependencies = [
 
 [[package]]
 name = "lactea-abi"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "lactea-audio"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "lactea-eel"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "lactea-hlsl"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "lactea-abi",
 ]
 
 [[package]]
 name = "lactea-host"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "image",
  "lactea",
@@ -359,15 +359,15 @@ dependencies = [
 
 [[package]]
 name = "lactea-jpeg"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "lactea-preset"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "lactea-render"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytemuck",
  "lactea-abi",
@@ -634,9 +634,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "png"

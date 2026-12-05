@@ -199,18 +199,17 @@ warp_51=`  s += float3(0.01, 0.015, 0.03)*bld;
 warp_52=`  ret = prev*(0.80 + 0.12*q2) + s*0.30;
 warp_53=`  ret = max(ret - 0.003, 0.0);
 warp_54=`}
-comp_1=`sampler sampler_fc_main;
-comp_2=`shader_body
-comp_3=`{
-comp_4=`  float2 c = uv - 0.5;
-comp_5=`  float ab = 0.002 + 0.010*q2;
-comp_6=`  float3 col;
-comp_7=`  col.x = tex2D(sampler_fc_main, uv + c*ab).x;
-comp_8=`  col.y = GetPixel(uv).y;
-comp_9=`  col.z = tex2D(sampler_fc_main, uv - c*ab).z;
-comp_10=`  float3 bloom = GetBlur1(uv)*0.9 + GetBlur2(uv)*0.7 + GetBlur3(uv)*0.5;
-comp_11=`  col += bloom*(0.6 + 0.5*q2);
-comp_12=`  col *= 0.94 + 0.06*sin(uv.y*texsize.y*1.5);
-comp_13=`  col *= 1.0 - 0.7*dot(c, c)*2.0;
-comp_14=`  ret = 1.0 - exp(-col*1.8);
-comp_15=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 c = uv - 0.5;
+comp_4=`  float ab = 0.002 + 0.010*q2;
+comp_5=`  float3 col;
+comp_6=`  col.x = tex2D(sampler_fc_main, uv + c*ab).x;
+comp_7=`  col.y = GetPixel(uv).y;
+comp_8=`  col.z = tex2D(sampler_fc_main, uv - c*ab).z;
+comp_9=`  float3 bloom = GetBlur1(uv)*0.9 + GetBlur2(uv)*0.7 + GetBlur3(uv)*0.5;
+comp_10=`  col += bloom*(0.6 + 0.5*q2);
+comp_11=`  col *= 0.94 + 0.06*sin(uv.y*texsize.y*1.5);
+comp_12=`  col *= 1.0 - 0.7*dot(c, c)*2.0;
+comp_13=`  ret = 1.0 - exp(-col*1.8);
+comp_14=`}

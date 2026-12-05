@@ -32,10 +32,12 @@ projectM and 3 have HLSL that projectM cannot parse (it renders its default shad
 
 | set | step | free |
 |---|---|---|
-| starter (36 presets, 640x360, 120 frames, frame 0 included) | 36/36 | 36/36 |
-| corpus-s400 (seeded random 400, 320x180, 30 frames) | 399/400 | 399/400 |
-| s400-f120 (the same 400, 120 frames) | 399/400 | 397/400 |
-| full collection (4169 comparable, 320x180, 30 frames; last run before the GL varying fold and shape fill ties) | 4162/4169 (99.8 %) | 4148/4169 (99.5 %) |
+| starter (36 presets, 640x360, 120 frames, frame 0 included; previous pin) | 36/36 | 36/36 |
+| corpus-s400 (seeded random 400, 320x180, 30 frames; previous pin) | 399/400 | 399/400 |
+| starter, pin `9e26f5b5`, Mesa Intel Iris Xe (same counts at the previous pin on this adapter) | 33/36 | 27/36 |
+| corpus-s400, pin `9e26f5b5`, Mesa Intel Iris Xe (same counts at the previous pin on this adapter) | 324/400 | 285/400 |
+| s400-f120 (the same 400, 120 frames; last run at the previous pin, not re-run) | 399/400 | 397/400 |
+| full collection (4169 comparable, 320x180, 30 frames; last run before the GL varying fold and shape fill ties, at the previous pin, not re-run) | 4162/4169 (99.8 %) | 4148/4169 (99.5 %) |
 
 The 30-frame gate hides drift: before the GL varying fold and shape fill ties `s400-f120` gave free 394/400 against
 398/400 at 30 frames (four presets tripped between frames 76 and 102: `Geiss - Cauldron - Tendrils`, `martin - baby one
@@ -44,6 +46,17 @@ full-collection free figure (30 frames) overstates the long-run pass rate; the f
 frames. Last change (`fix/fidelity`), corpus-s400 before -> after: step 120 frames 398 -> 399, free 120 frames 394 -> 397,
 step 30 frames 398 -> 399, free 30 frames 398 -> 399; presets with every stage minimum >= 90 dB (step / free, 120 frames)
 299 -> 303 / 283 -> 287; starter 22 -> 24 / 21 -> 23. No stage minimum fell by more than 0.5 dB in any set.
+
+The rows `starter` and `corpus-s400` were measured against the oracle pinned at projectM `9e26f5b5` (blur textures no
+longer shifted by Direct3D's half-pixel offset, a2c56d2; failed equation code dropped, 5661e7b) on Mesa Intel Iris Xe
+(RPL-P), reference and `fdrender` on the same adapter. The same sets against the previous pin `7b6b04d` with the
+previous lactea (blur bias on) give identical counts: starter 33/27, corpus-s400 324/285 (gate frames 1.., frame 0 on its
+own: 393/400 both times). In step mode the only movements are single-pixel one-level ties in `blur3` (3 presets), `main`/`final`
+minima within 1.7 dB, and 12 improvements; in free mode one preset drifts (`flexi + stahlregen - a car crash you can't
+defocus_2`, 92 -> 76 dB) and 12 improve. Every one of the 76 corpus-s400 step failures is a single frame that falls just
+below the gate (about 39-40 dB) and is identical at both pins, so the drop from the earlier 399/400 and 36/36
+belongs to this adapter, not to the re-pin (`[INFERENCE]`: not verified on the hardware of the earlier runs). Compare runs
+on one adapter only.
 
 Component checks:
 

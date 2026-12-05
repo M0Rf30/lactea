@@ -1,5 +1,5 @@
 diff --git a/src/libprojectM/CMakeLists.txt b/src/libprojectM/CMakeLists.txt
-index 024fdfd..87819da 100644
+index 024fdfd8..87819da8 100644
 --- a/src/libprojectM/CMakeLists.txt
 +++ b/src/libprojectM/CMakeLists.txt
 @@ -17,6 +17,8 @@ add_subdirectory(UserSprites)
@@ -13,7 +13,7 @@ index 024fdfd..87819da 100644
          Preset.hpp
 diff --git a/src/libprojectM/FdOracle.cpp b/src/libprojectM/FdOracle.cpp
 new file mode 100644
-index 0000000..539219b
+index 00000000..cdd1998c
 --- /dev/null
 +++ b/src/libprojectM/FdOracle.cpp
 @@ -0,0 +1,509 @@
@@ -528,7 +528,7 @@ index 0000000..539219b
 +}
 diff --git a/src/libprojectM/FdOracle.hpp b/src/libprojectM/FdOracle.hpp
 new file mode 100644
-index 0000000..dfdfcfc
+index 00000000..88e0f74d
 --- /dev/null
 +++ b/src/libprojectM/FdOracle.hpp
 @@ -0,0 +1,94 @@
@@ -627,7 +627,7 @@ index 0000000..dfdfcfc
 +} // namespace FdOracle
 +} // namespace libprojectM
 diff --git a/src/libprojectM/MilkdropPreset/BlurTexture.cpp b/src/libprojectM/MilkdropPreset/BlurTexture.cpp
-index 219c22e..4146ad6 100644
+index fb78ecdf..fd0005a6 100644
 --- a/src/libprojectM/MilkdropPreset/BlurTexture.cpp
 +++ b/src/libprojectM/MilkdropPreset/BlurTexture.cpp
 @@ -1,6 +1,7 @@
@@ -650,7 +650,7 @@ index 219c22e..4146ad6 100644
  
  namespace libprojectM {
  namespace MilkdropPreset {
-@@ -105,10 +111,22 @@ auto BlurTexture::GetDescriptorsForBlurLevel(BlurTexture::BlurLevel blurLevel) c
+@@ -110,10 +116,22 @@ auto BlurTexture::GetDescriptorsForBlurLevel(BlurTexture::BlurLevel blurLevel) c
  
  void BlurTexture::Update(const Renderer::Texture& sourceTexture, const PerFrameContext& perFrameContext)
  {
@@ -674,7 +674,7 @@ index 219c22e..4146ad6 100644
  
      if (sourceTexture.Width() == 0 ||
          sourceTexture.Height() == 0)
-@@ -118,7 +136,7 @@ void BlurTexture::Update(const Renderer::Texture& sourceTexture, const PerFrameC
+@@ -123,7 +141,7 @@ void BlurTexture::Update(const Renderer::Texture& sourceTexture, const PerFrameC
  
      AllocateTextures(sourceTexture);
  
@@ -683,7 +683,7 @@ index 219c22e..4146ad6 100644
      auto const blur1EdgeDarken = static_cast<float>(*perFrameContext.blur1_edge_darken);
  
      const std::array<float, 8> weights = {4.0f, 3.8f, 3.5f, 2.9f, 1.9f, 1.2f, 0.7f, 0.3f}; //<- user can specify these
-@@ -266,6 +284,17 @@ void BlurTexture::Update(const Renderer::Texture& sourceTexture, const PerFrameC
+@@ -271,6 +289,17 @@ void BlurTexture::Update(const Renderer::Texture& sourceTexture, const PerFrameC
      Renderer::Mesh::Unbind();
      Renderer::BlendMode::Set(false, Renderer::BlendMode::Function::SourceAlpha, Renderer::BlendMode::Function::OneMinusSourceAlpha);
  
@@ -702,10 +702,10 @@ index 219c22e..4146ad6 100644
      glBindFramebuffer(GL_READ_FRAMEBUFFER, origReadFramebuffer);
      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, origDrawFramebuffer);
 diff --git a/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp b/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
-index ef17161..2b9903f 100755
+index 99f4f720..7490789d 100755
 --- a/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
 +++ b/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
-@@ -27,6 +27,21 @@
+@@ -27,8 +27,22 @@
  
  #include <Logging.hpp>
  
@@ -713,7 +713,8 @@ index ef17161..2b9903f 100755
 +
 +#include <algorithm>
 +#include <cctype>
-+
+ #include <cstring>
+ 
 +#ifndef FD_FLIP_WARPSRC
 +#define FD_FLIP_WARPSRC true
 +#endif
@@ -727,7 +728,7 @@ index ef17161..2b9903f 100755
  namespace libprojectM {
  namespace MilkdropPreset {
  
-@@ -89,6 +104,8 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
+@@ -131,6 +145,8 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
  
      m_state.mainTexture = m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0);
  
@@ -736,7 +737,7 @@ index ef17161..2b9903f 100755
      // First evaluate per-frame code
      PerFrameUpdate();
  
-@@ -102,6 +119,13 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
+@@ -144,6 +160,13 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
          m_motionVectors.Draw(m_perFrameContext, m_motionVectorUVMap->Texture());
      }
  
@@ -750,7 +751,7 @@ index ef17161..2b9903f 100755
      // y-flip the previous frame and assign the flipped texture as "main"
      m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0), nullptr, true, false);
      m_state.mainTexture = m_flipTexture.Texture();
-@@ -118,6 +142,13 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
+@@ -160,6 +183,13 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
      // Remove the u/v texture from the framebuffer.
      m_framebuffer.RemoveColorAttachment(m_currentFrameBuffer, 1);
  
@@ -764,7 +765,7 @@ index ef17161..2b9903f 100755
      // Update blur textures
      {
          const auto warpedImage = m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0);
-@@ -143,6 +174,13 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
+@@ -185,6 +215,13 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
      }
      m_border.Draw(m_perFrameContext);
  
@@ -778,7 +779,7 @@ index ef17161..2b9903f 100755
      // y-flip the image for final compositing again
      m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_currentFrameBuffer, 0), nullptr, true, false);
      m_state.mainTexture = m_flipTexture.Texture();
-@@ -163,6 +201,8 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
+@@ -205,6 +242,8 @@ void MilkdropPreset::RenderFrame(const libprojectM::Audio::FrameAudioData& audio
      std::swap(m_currentFrameBuffer, m_previousFrameBuffer);
  
      m_isFirstFrame = false;
@@ -786,8 +787,8 @@ index ef17161..2b9903f 100755
 +    FdOracle::FlushVars(static_cast<int>(renderContext.frame));
  }
  
- auto MilkdropPreset::OutputTexture() const -> std::shared_ptr<Renderer::Texture>
-@@ -199,6 +239,39 @@ void MilkdropPreset::PerFrameUpdate()
+ void MilkdropPreset::UpdateColorFormat(const Renderer::ColorFormat& colorFormat)
+@@ -259,6 +298,39 @@ void MilkdropPreset::PerFrameUpdate()
      // Clamp gamma and echo zoom values
      *m_perFrameContext.gamma = std::max(0.0, std::min(8.0, *m_perFrameContext.gamma));
      *m_perFrameContext.echo_zoom = std::max(0.001, std::min(1000.0, *m_perFrameContext.echo_zoom));
@@ -828,7 +829,7 @@ index ef17161..2b9903f 100755
  
  void MilkdropPreset::Load(const std::string& pathname)
 diff --git a/src/libprojectM/MilkdropPreset/MilkdropShader.cpp b/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
-index 10cf919..9955f18 100644
+index 1a8fca68..4880471e 100644
 --- a/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
 +++ b/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
 @@ -1,6 +1,7 @@
@@ -839,13 +840,16 @@ index 10cf919..9955f18 100644
  #include "Utils.hpp"
  
  #include <MilkdropStaticShaders.hpp>
-@@ -21,12 +22,15 @@ namespace MilkdropPreset {
+@@ -21,15 +22,18 @@ namespace MilkdropPreset {
  
  using libprojectM::MilkdropPreset::MilkdropStaticShaders;
  
 -static auto floatRand = []() { return static_cast<float>(rand() % 7381) / 7380.0f; };
 +// lactea oracle: with FD_SEED set, every shader instance draws from its own deterministic stream
 +// ("shader_warp" / "shader_comp"); otherwise the original libc rand() is used.
+ 
+ static const std::regex samplerDeclaration("sampler(2D|3D|)(\\s+|\\().*");
+ static const std::regex texSizeDeclaration("float4\\s+texsize_.*");
  
  MilkdropShader::MilkdropShader(ShaderType type)
      : m_type(type)
@@ -857,7 +861,7 @@ index 10cf919..9955f18 100644
      unsigned int index = 0;
      do
      {
-@@ -48,6 +52,15 @@ MilkdropShader::MilkdropShader(ShaderType type)
+@@ -51,6 +55,15 @@ MilkdropShader::MilkdropShader(ShaderType type)
      } while (index < sizeof(m_randTranslation) / sizeof(m_randTranslation[0]));
  }
  
@@ -873,7 +877,7 @@ index 10cf919..9955f18 100644
  void MilkdropShader::LoadCode(const std::string& presetShaderCode)
  {
      m_fragmentShaderCode = presetShaderCode;
-@@ -165,10 +178,9 @@ void MilkdropShader::LoadVariables(const PresetState& presetState, const PerFram
+@@ -168,10 +181,9 @@ void MilkdropShader::LoadVariables(const PresetState& presetState, const PerFram
  
      m_shader.SetUniformMat4x4("vertex_transformation", PresetState::orthogonalProjection);
  
@@ -887,7 +891,7 @@ index 10cf919..9955f18 100644
      m_shader.SetUniformFloat4("rand_preset", {m_randValues[0],
                                                m_randValues[1],
                                                m_randValues[2],
-@@ -267,6 +279,34 @@ void MilkdropShader::LoadVariables(const PresetState& presetState, const PerFram
+@@ -270,6 +282,34 @@ void MilkdropShader::LoadVariables(const PresetState& presetState, const PerFram
          tempMatrices[i] = rotationY * tempMatrices[i];
      }
  
@@ -923,7 +927,7 @@ index 10cf919..9955f18 100644
      m_shader.SetUniformMat3x4("rot_s2", tempMatrices[1]);
      m_shader.SetUniformMat3x4("rot_s3", tempMatrices[2]);
 diff --git a/src/libprojectM/MilkdropPreset/MilkdropShader.hpp b/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
-index 2997a82..4c18ad1 100644
+index 2997a820..3b155e56 100644
 --- a/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
 +++ b/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
 @@ -8,6 +8,7 @@
@@ -947,7 +951,7 @@ index 2997a82..4c18ad1 100644
      std::string m_preprocessedCode;            //!< The preprocessed preset shader code.
  
 diff --git a/src/libprojectM/MilkdropPreset/PresetState.cpp b/src/libprojectM/MilkdropPreset/PresetState.cpp
-index 72c0f61..180fcf8 100644
+index 72c0f61c..f6b8a890 100644
 --- a/src/libprojectM/MilkdropPreset/PresetState.cpp
 +++ b/src/libprojectM/MilkdropPreset/PresetState.cpp
 @@ -7,6 +7,8 @@
@@ -986,7 +990,7 @@ index 72c0f61..180fcf8 100644
  
  PresetState::~PresetState()
 diff --git a/src/libprojectM/ProjectM.cpp b/src/libprojectM/ProjectM.cpp
-index 5693bf2..5851498 100644
+index 12531ab9..74e9c6d3 100644
 --- a/src/libprojectM/ProjectM.cpp
 +++ b/src/libprojectM/ProjectM.cpp
 @@ -21,7 +21,9 @@
@@ -999,7 +1003,7 @@ index 5693bf2..5851498 100644
  #include "Preset.hpp"
  #include "PresetFactoryManager.hpp"
  #include "TimeKeeper.hpp"
-@@ -181,7 +183,9 @@ void ProjectM::RenderFrame(uint32_t targetFramebufferObject /*= 0*/)
+@@ -184,7 +186,9 @@ void ProjectM::RenderFrame(uint32_t targetFramebufferObject /*= 0*/)
          }
          else
          {
@@ -1009,7 +1013,7 @@ index 5693bf2..5851498 100644
          }
      }
  
-@@ -205,6 +209,17 @@ void ProjectM::RenderFrame(uint32_t targetFramebufferObject /*= 0*/)
+@@ -208,6 +212,17 @@ void ProjectM::RenderFrame(uint32_t targetFramebufferObject /*= 0*/)
  
      if (m_transition != nullptr && m_transitioningPreset != nullptr)
      {
@@ -1027,7 +1031,7 @@ index 5693bf2..5851498 100644
          m_transition->Draw(*m_activePreset, *m_transitioningPreset, renderContext, audioData, m_timeKeeper->GetFrameTime());
      }
      else
-@@ -318,6 +333,20 @@ void ProjectM::StartPresetTransition(std::unique_ptr<Preset>&& preset, bool hard
+@@ -349,6 +364,20 @@ void ProjectM::StartPresetTransition(std::unique_ptr<Preset>&& preset, bool hard
          m_transitioningPreset = std::move(preset);
          m_timeKeeper->StartSmoothing();
          m_transition = std::make_unique<Renderer::PresetTransition>(m_transitionShaderManager->RandomTransition(), m_softCutDuration, m_timeKeeper->GetFrameTime());
@@ -1049,7 +1053,7 @@ index 5693bf2..5851498 100644
  }
  
 diff --git a/src/libprojectM/Renderer/MilkdropNoise.cpp b/src/libprojectM/Renderer/MilkdropNoise.cpp
-index 20d5f0b..d192c09 100644
+index 20d5f0bd..e7bee113 100644
 --- a/src/libprojectM/Renderer/MilkdropNoise.cpp
 +++ b/src/libprojectM/Renderer/MilkdropNoise.cpp
 @@ -1,5 +1,6 @@
@@ -1126,7 +1130,7 @@ index 20d5f0b..d192c09 100644
                  dst[x2] = dst[x1];
                  dst[x1] = temp;
 diff --git a/src/libprojectM/Renderer/PresetTransition.cpp b/src/libprojectM/Renderer/PresetTransition.cpp
-index e706086..d4b5be3 100644
+index e7060861..977da11d 100644
 --- a/src/libprojectM/Renderer/PresetTransition.cpp
 +++ b/src/libprojectM/Renderer/PresetTransition.cpp
 @@ -1,5 +1,7 @@
@@ -1159,7 +1163,7 @@ index e706086..d4b5be3 100644
  
  auto PresetTransition::IsDone(double currentFrameTime) const -> bool
 diff --git a/src/libprojectM/Renderer/PresetTransition.hpp b/src/libprojectM/Renderer/PresetTransition.hpp
-index 1822811..7a4f9cd 100644
+index 1822811a..be2788d5 100644
 --- a/src/libprojectM/Renderer/PresetTransition.hpp
 +++ b/src/libprojectM/Renderer/PresetTransition.hpp
 @@ -44,6 +44,11 @@ public:
@@ -1175,7 +1179,7 @@ index 1822811..7a4f9cd 100644
       * @brief Updates the transition variables and renders the shader quad to the current FBO.
       * @param oldPreset A reference to the old (fading out) preset.
 diff --git a/src/libprojectM/Renderer/Shader.hpp b/src/libprojectM/Renderer/Shader.hpp
-index 79b2f15..15ac6c0 100644
+index 79b2f15c..8a10eb36 100644
 --- a/src/libprojectM/Renderer/Shader.hpp
 +++ b/src/libprojectM/Renderer/Shader.hpp
 @@ -16,6 +16,9 @@
@@ -1197,7 +1201,7 @@ index 79b2f15..15ac6c0 100644
  
      virtual ~ShaderException() = default;
 diff --git a/src/libprojectM/Renderer/Texture.cpp b/src/libprojectM/Renderer/Texture.cpp
-index 962ee12..88cefdc 100644
+index 8e2fd03a..87a39d56 100644
 --- a/src/libprojectM/Renderer/Texture.cpp
 +++ b/src/libprojectM/Renderer/Texture.cpp
 @@ -1,6 +1,10 @@
@@ -1211,7 +1215,7 @@ index 962ee12..88cefdc 100644
  
  namespace libprojectM {
  namespace Renderer {
-@@ -148,13 +152,21 @@ void Texture::CreateNewTexture()
+@@ -157,13 +161,21 @@ void Texture::CreateNewTexture()
  {
      glGenTextures(1, &m_textureId);
      glBindTexture(m_target, m_textureId);
@@ -1236,7 +1240,7 @@ index 962ee12..88cefdc 100644
          default:
              // Unsupported, do nothing.
 diff --git a/src/libprojectM/Renderer/TextureAttachment.cpp b/src/libprojectM/Renderer/TextureAttachment.cpp
-index 4851520..f9675cb 100644
+index 49213daf..2971f83f 100644
 --- a/src/libprojectM/Renderer/TextureAttachment.cpp
 +++ b/src/libprojectM/Renderer/TextureAttachment.cpp
 @@ -1,5 +1,9 @@
@@ -1249,7 +1253,7 @@ index 4851520..f9675cb 100644
  // OpenGL ES might not define this constant in its headers, e.g. in the iOS and Emscripten SDKs.
  #ifndef GL_STENCIL_INDEX
  #define GL_STENCIL_INDEX 0x1901
-@@ -109,7 +113,13 @@ void TextureAttachment::ReplaceTexture(int width, int height)
+@@ -133,7 +137,13 @@ void TextureAttachment::ReplaceTexture(int width, int height, bool force)
      GLuint textureId;
      glGenTextures(1, &textureId);
      glBindTexture(GL_TEXTURE_2D, textureId);
@@ -1265,7 +1269,7 @@ index 4851520..f9675cb 100644
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 diff --git a/src/libprojectM/Renderer/TextureManager.cpp b/src/libprojectM/Renderer/TextureManager.cpp
-index ed6a138..0dc264c 100644
+index ed6a1387..60c149c1 100644
 --- a/src/libprojectM/Renderer/TextureManager.cpp
 +++ b/src/libprojectM/Renderer/TextureManager.cpp
 @@ -12,6 +12,9 @@
@@ -1328,7 +1332,7 @@ index ed6a138..0dc264c 100644
      }
  
 diff --git a/src/libprojectM/Renderer/TransitionShaderManager.cpp b/src/libprojectM/Renderer/TransitionShaderManager.cpp
-index 638e3c8..6201e35 100644
+index 638e3c84..6201e354 100644
 --- a/src/libprojectM/Renderer/TransitionShaderManager.cpp
 +++ b/src/libprojectM/Renderer/TransitionShaderManager.cpp
 @@ -1,5 +1,7 @@
@@ -1356,7 +1360,7 @@ index 638e3c8..6201e35 100644
  
  auto TransitionShaderManager::CompileTransitionShader(const std::string& shaderBodyCode) -> std::shared_ptr<Shader>
 diff --git a/src/libprojectM/Renderer/TransitionShaderManager.hpp b/src/libprojectM/Renderer/TransitionShaderManager.hpp
-index cc5c3b0..1e9d8b4 100644
+index cc5c3b0e..352ae308 100644
 --- a/src/libprojectM/Renderer/TransitionShaderManager.hpp
 +++ b/src/libprojectM/Renderer/TransitionShaderManager.hpp
 @@ -21,6 +21,11 @@ public:
@@ -1380,7 +1384,7 @@ index cc5c3b0..1e9d8b4 100644
  
  } // namespace Renderer
 diff --git a/src/libprojectM/TimeKeeper.cpp b/src/libprojectM/TimeKeeper.cpp
-index 6c1817b..25282a5 100644
+index 6c1817b8..a0771580 100644
 --- a/src/libprojectM/TimeKeeper.cpp
 +++ b/src/libprojectM/TimeKeeper.cpp
 @@ -1,5 +1,7 @@
@@ -1406,7 +1410,7 @@ index 6c1817b..25282a5 100644
          auto currentTime = std::chrono::high_resolution_clock::now();
          currentFrameTime = std::chrono::duration<double>(currentTime - m_startTime).count();
 diff --git a/src/libprojectM/TimeKeeper.hpp b/src/libprojectM/TimeKeeper.hpp
-index 949bcf5..ce723cf 100644
+index 949bcf5c..ce723cfa 100644
 --- a/src/libprojectM/TimeKeeper.hpp
 +++ b/src/libprojectM/TimeKeeper.hpp
 @@ -1,5 +1,7 @@

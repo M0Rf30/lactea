@@ -346,6 +346,48 @@ fn first_frame_overlays_are_lost_only_with_native_blur() {
     );
 }
 
+/// The horizontal blur passes sample one source texel right and below the pixel centre only where
+/// `blur_halfpixel_bias` is set (MD2). A mirror-symmetric source (an outer border) therefore blurs
+/// to a mirror-symmetric image under projectM and to a shifted one under MD2.
+#[test]
+fn blur_source_offset_follows_compat() {
+    let (device, queue) = gpu_or_skip!();
+    let (w, h) = (64u32, 64u32);
+    let (_t, view) = target(&device, w, h, wgpu::TextureFormat::Rgba8Unorm);
+    let mut f = quiet_input();
+    f.borders.ob_size = 0.2;
+    f.borders.ob_rgba = [1.0, 0.0, 0.0, 1.0];
+    // worst mirror error (x and y) of the red channel of blur level 1
+    let asymmetry = |compat: Compat| {
+        let mut c = cfg(w, h);
+        c.compat = compat;
+        let mut r = Renderer::new(&device, &queue, c).unwrap();
+        r.set_min_blur_levels(1);
+        render(&mut r, &device, &queue, &f, &view);
+        let mut f1 = f.clone();
+        f1.frame = 1;
+        render(&mut r, &device, &queue, &f1, &view);
+        let (bw, bh, px) = r.read_stage(Stage::Blur1).unwrap();
+        let red = |x: u32, y: u32| i32::from(px[4 * (y * bw + x) as usize]);
+        let mut worst = 0;
+        for y in 0..bh {
+            for x in 0..bw {
+                worst = worst
+                    .max((red(x, y) - red(bw - 1 - x, y)).abs())
+                    .max((red(x, y) - red(x, bh - 1 - y)).abs());
+            }
+        }
+        worst
+    };
+    let pm = asymmetry(Compat::ProjectM);
+    let md2 = asymmetry(Compat::MilkDrop2);
+    assert!(pm <= 1, "projectM blur is centred, asymmetry {pm}");
+    assert!(
+        md2 >= 8,
+        "MD2 blur keeps its +1 texel bias, asymmetry {md2}"
+    );
+}
+
 fn busy_input(frame: u32) -> FrameInput {
     let mut f = FrameInput::default();
     f.frame = frame;

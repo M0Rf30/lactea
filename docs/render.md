@@ -77,12 +77,15 @@ layer onto an `Rgba8Unorm` view. `burn_sprites(encoder, draws)` draws only the `
 not cleared; its own sprite pipelines when that format is not `Rgba8Unorm`), so the engine can put user sprites over a soft cut's blend and still burn them
 into both presets' feedback.
 
-## Blur / source choices (identical in MD2 and projectM)
+## Blur / source choices
 * blur chain input is the *previous* image (MD2 `m_lpVS[0]` / projectM previous framebuffer), after
   motion vectors were drawn onto it; the comp shader therefore sees blur one frame old.
 * blur levels computed = max(`max_blur_level` of warp, comp) of the *current* frame (MD2 lags comp
   usage by one frame because of `m_nHighestBlurTexUsedThisFrame`).
 * `GetSafeBlurMinMax` typo (`max = avg - 0.05`) kept.
+* the horizontal pass's `+1 source texel` offset (MD2 `blur1_ps`) is the rule `blur_halfpixel_bias`: off in projectM (a2c56d2:
+  OpenGL samples pixel centres, so the offset would shift each level up and left), on in MD2 / MD3 (`docs/divergences.md`).
+  Taps, weights, scale / bias and the edge darkening are identical in both.
 
 ## Strokes (1-px lines and points): `StrokeRaster`, `stroke.rs`
 

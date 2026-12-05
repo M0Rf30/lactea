@@ -77,8 +77,7 @@ engine.force_next_frame(Some(ForcedFrame { vars, prev_main }));          // teac
 3. Contexts: per-frame, per-vertex, and for **all** 16 waves / 16 shapes their own (per-frame,
    per-point / per-frame). Code is compiled with `Context::compile` from `code_to_source(..)`.
    Compile errors in per-frame/per-vertex/enabled wave/shape code drop that part with a warning and the load goes on
-   (`CompatRules::drop_failed_code`, all modes; projectM 7b6b04d refuses
-   such presets); in a *disabled* wave/shape they are warnings (projectM would fail too).
+   (`CompatRules::drop_failed_code`, all modes; projectM master 5661e7b, the oracle pin, does the same); in a *disabled* wave/shape they are warnings (projectM would fail too).
 4. Init order (`CompileCodeAndRunInitExpressions`): per-frame **init** code runs once with the builtins loaded
    at load time (time = last clock, audio 0), `q_after_init` snapshot = `q1..q32`; then per-frame/per-vertex
    compile; each wave: load state (q from the preset context), run its init code, snapshot `t1..t8`, compile

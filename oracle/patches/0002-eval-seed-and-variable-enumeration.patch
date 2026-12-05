@@ -45,7 +45,7 @@ index ba76251..81e1ec0 100644
  #ifndef __STDC_LIMIT_MACROS
  #define __STDC_LIMIT_MACROS 1
 diff --git a/projectm-eval/TreeFunctions.c b/projectm-eval/TreeFunctions.c
-index ddd1d82..f1de069 100644
+index ddd1d82..169eb09 100644
 --- a/projectm-eval/TreeFunctions.c
 +++ b/projectm-eval/TreeFunctions.c
 @@ -9,6 +9,7 @@
@@ -93,7 +93,7 @@ index ee6abab..5b2de8b 100644
  {
      return (struct projectm_eval_code*) prjm_eval_compile_code(ctx, code);
 diff --git a/projectm-eval/api/projectm-eval.h b/projectm-eval/api/projectm-eval.h
-index ab90e51..b696458 100644
+index ab90e51..413a9dd 100644
 --- a/projectm-eval/api/projectm-eval.h
 +++ b/projectm-eval/api/projectm-eval.h
 @@ -124,6 +124,14 @@ void projectm_eval_context_reset_variables(struct projectm_eval_context* ctx);

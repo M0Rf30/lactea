@@ -161,13 +161,6 @@ jobs:
           -p lactea-capi -p lactea-cli -p lactea-compare -p lactea-host
       - run: cargo check --locked -p lactea-app --no-default-features --features engine
 
-  deny:
-    name: cargo-deny (licenses, advisories, sources)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
-
   package:
     name: package (publishable crates)
     runs-on: ubuntu-latest

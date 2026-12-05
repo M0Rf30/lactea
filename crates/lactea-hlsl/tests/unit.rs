@@ -842,3 +842,50 @@ fn d3d9_rules_pin_edge_cases() {
     assert!(on("ret = asin(uv.x * 2);").contains("0.39269908169872415f"));
     assert!(!off("ret = asin(uv.x * 2);").contains("0.39269908169872415f"));
 }
+
+/// D3DX rejects a user shader that redeclares a sampler `include.fx` declares; projectM accepts it.
+#[test]
+fn include_sampler_redeclaration_is_rejected_only_with_the_rule() {
+    let on = |b: bool| {
+        let mut o = Options::default();
+        o.reject_include_sampler_redeclaration = b;
+        o
+    };
+    for decl in [
+        "sampler sampler_noise_lq;",
+        "sampler2D sampler_noise_lq;",
+        "sampler2D sampler_fc_main;",
+        "sampler sampler_FC_main;",
+        "sampler3D sampler_noisevol_lq;",
+    ] {
+        let src = body_src(decl, "ret = tex2D(sampler_noise_lq, uv).xyz;");
+        translate(PassKind::Comp, &src, &on(false)).unwrap_or_else(|e| panic!("{decl}: {e}"));
+        let err = translate_err(src, on(true));
+        let name = decl
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(';');
+        assert!(
+            err.contains("redefinition") && err.contains(name),
+            "{decl}: {err}"
+        );
+    }
+    // an own sampler, a mere use, and a commented declaration are fine with the rule on
+    let src = body_src(
+        "sampler sampler_mine;\n// sampler sampler_noise_lq;\n",
+        "ret = tex2D(sampler_noise_lq, uv).xyz + tex2D(sampler_mine, uv).xyz;",
+    );
+    translate(PassKind::Comp, &src, &on(true)).unwrap();
+}
+
+/// The MD3 prelude's own samplers count as `include.fx` ones when it is active, and only then.
+#[test]
+fn md3_prelude_sampler_redeclaration_follows_the_prelude() {
+    let src = body_src("sampler sampler_fft;", "ret = tex2D(sampler_fft, uv).xyz;");
+    let mut o = Options::default();
+    o.reject_include_sampler_redeclaration = true;
+    translate(PassKind::Comp, &src, &o).unwrap();
+    o.md3 = true;
+    assert!(translate_err(src, o).contains("sampler_fft"));
+}

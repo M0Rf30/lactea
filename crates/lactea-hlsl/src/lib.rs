@@ -141,6 +141,10 @@ pub struct Options {
     /// adds in the fragment stage, which differs by about one ulp. With this flag [`Translated::folds`] lists the
     /// per-vertex values and the fragment shader reads them as extra varyings. Default `false`.
     pub gl_varying_fold: bool,
+    /// Reject a user shader that declares a sampler `include.fx` (or the active MD3 / BeatDrop prelude) already declares
+    /// (`sampler sampler_noise_lq;`, `sampler sampler_fc_main;`): [`translate`] fails with a [`TranslateError::Type`]
+    /// naming the sampler, as D3DX does ("redefinition"). Default `false`: the redeclaration is ignored (projectM).
+    pub reject_include_sampler_redeclaration: bool,
     /// Highest `randNN` sampler slot that is a random texture (projectM 15, MD2 99; default 99). Used to match
     /// `texsize_randNN` to the sampler bound to the same slot.
     pub rand_max_slot: u8,
@@ -159,6 +163,7 @@ impl Default for Options {
             md3: false,
             beatdrop: false,
             gl_varying_fold: false,
+            reject_include_sampler_redeclaration: false,
             rand_max_slot: 99,
             rand_strict_name: true,
         }
@@ -227,6 +232,13 @@ impl Options {
 /// Translate one MD2 warp/composite shader (`src` = the preset's `warp_N=` / `comp_N=` lines
 /// joined with `\n`, one leading backtick per line already removed).
 pub fn translate(kind: PassKind, src: &str, opts: &Options) -> Result<Translated, TranslateError> {
+    if opts.reject_include_sampler_redeclaration
+        && let Some(name) = wrap::redeclared_include_sampler(src, opts.prelude())
+    {
+        return Err(TranslateError::Type(format!(
+            "redefinition of sampler `{name}`: include.fx already declares it"
+        )));
+    }
     let decls = wrap::implicit_declarations(src, opts.prelude());
     let full = if decls.is_empty() {
         wrap::wrapped_with(kind, src, opts.prelude(), opts.projectm_flavor)?

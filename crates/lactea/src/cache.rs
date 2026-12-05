@@ -197,6 +197,7 @@ struct ShaderKey {
     md3: bool,
     beatdrop: bool,
     gl_varying_fold: bool,
+    reject_include_sampler_redeclaration: bool,
     rand_max_slot: u8,
     rand_strict_name: bool,
 }
@@ -231,6 +232,7 @@ impl ShaderCache {
             md3: opts.md3,
             beatdrop: opts.beatdrop,
             gl_varying_fold: opts.gl_varying_fold,
+            reject_include_sampler_redeclaration: opts.reject_include_sampler_redeclaration,
             rand_max_slot: opts.rand_max_slot,
             rand_strict_name: opts.rand_strict_name,
         };

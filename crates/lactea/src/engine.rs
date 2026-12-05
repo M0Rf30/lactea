@@ -2743,6 +2743,7 @@ fn translate_shaders(
     opts.md3 = rules.md3_shader_prelude;
     opts.beatdrop = rules.md2_shader_inputs;
     opts.gl_varying_fold = rules.gl_varying_fold;
+    opts.reject_include_sampler_redeclaration = rules.reject_include_sampler_redeclaration;
     opts.rand_max_slot = rules.max_rand_slot;
     opts.rand_strict_name = !rules.rand_filter_raw_name;
     let to_compiled = |t: &lactea_hlsl::Translated, report: &mut PresetReport| {

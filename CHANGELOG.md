@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-05
+
+### Fixed
+
+- **render:** Re-pin the projectM oracle to 9e26f5b5 and drop the blur half-pixel bias ([#46](https://github.com/M0Rf30/lactea/pull/46))
+- Harden against hostile input, MD2/projectM conformity, opt-in output options ([#44](https://github.com/M0Rf30/lactea/pull/44))
+
+
 ## [0.2.3] - 2026-11-30
 
 ### Added

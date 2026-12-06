@@ -31,7 +31,7 @@
 
 use std::ffi::{c_char, c_void};
 
-use crate::{LacteaConfig, LacteaEngine, LacteaStatus, fail, guard};
+use crate::{HostApi, HostTarget, LacteaConfig, LacteaEngine, LacteaStatus, fail, guard};
 
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
@@ -84,14 +84,6 @@ pub struct LacteaVulkanRequirements {
     pub device_pnext: *const c_void,
     /// Owner of the memory above.
     pub private_data: *mut c_void,
-}
-
-/// Engine state of `lactea_create_vulkan` engines.
-pub(crate) struct VulkanState {
-    /// Format of the images `lactea_render_to_vk_image` accepts. Read only by the Vulkan `imp`;
-    /// without `lactea_vulkan` (Apple targets) `open_device` always fails, so no engine holds one.
-    #[cfg_attr(not(lactea_vulkan), expect(dead_code))]
-    pub format: wgpu::TextureFormat,
 }
 
 fn format_from_vk(vk_format: u32) -> Option<wgpu::TextureFormat> {
@@ -182,7 +174,16 @@ pub unsafe extern "C" fn lactea_create_vulkan(
                     crate::set_error(msg);
                     return std::ptr::null_mut();
                 }
-                crate::build_engine(cfg, device, queue, None, Some(VulkanState { format }))
+                crate::build_engine(
+                    cfg,
+                    device,
+                    queue,
+                    None,
+                    Some(HostTarget {
+                        api: HostApi::Vulkan,
+                        format,
+                    }),
+                )
             }
             Err(e) => {
                 crate::set_error(e);
@@ -218,30 +219,15 @@ pub unsafe extern "C" fn lactea_render_to_vk_image(
         let Some(e) = (unsafe { engine.as_mut() }) else {
             return fail(LacteaStatus::InvalidArgument, "engine is NULL");
         };
-        if e.vulkan.is_none() {
-            return fail(
-                LacteaStatus::InvalidArgument,
-                "engine was not created with lactea_create_vulkan: use lactea_render / lactea_render_to_buffer",
-            );
-        }
+        let format = match HostTarget::format_for(e, HostApi::Vulkan) {
+            Ok(f) => f,
+            Err(status) => return status,
+        };
         if image == 0 {
             return fail(LacteaStatus::InvalidArgument, "image is VK_NULL_HANDLE");
         }
-        imp::render_to_image(e, image, time, frame, wait)
+        imp::render_to_image(e, image, format, time, frame, wait)
     })
-}
-
-impl Drop for LacteaEngine {
-    fn drop(&mut self) {
-        // Host images and the host's device must outlive the GPU work lactea submitted. The wait is
-        // bounded so a lost device cannot hang `lactea_destroy`.
-        if self.vulkan.is_some() {
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(5)),
-            });
-        }
-    }
 }
 
 #[cfg(not(lactea_vulkan))]
@@ -260,7 +246,14 @@ mod imp {
         Err(NO_VULKAN.into())
     }
 
-    pub fn render_to_image(_: &mut LacteaEngine, _: u64, _: f64, _: u32, _: bool) -> LacteaStatus {
+    pub fn render_to_image(
+        _: &mut LacteaEngine,
+        _: u64,
+        _: wgpu::TextureFormat,
+        _: f64,
+        _: u32,
+        _: bool,
+    ) -> LacteaStatus {
         fail(LacteaStatus::Gpu, NO_VULKAN)
     }
 }
@@ -269,16 +262,14 @@ mod imp {
 mod imp {
     use std::ffi::CStr;
 
-    use ash::vk::{self, Handle};
-    use wgpu::hal::api::Vulkan;
-    use wgpu::hal::vulkan as hal;
+    use lactea_host::vulkan::{self as host_vk, VulkanHost, VulkanRequirements};
 
     use super::*;
 
     /// Heap behind [`LacteaVulkanRequirements::private_data`].
     struct RequirementsData {
-        /// Keeps the feature structs the `pNext` chain points into alive.
-        _features: Box<hal::PhysicalDeviceFeatures>,
+        /// Owns the extension names and the feature structs the pointers point into.
+        _requirements: VulkanRequirements,
         _names: Vec<*const c_char>,
     }
 
@@ -299,122 +290,53 @@ mod imp {
             .collect())
     }
 
-    /// The host's instance as a wgpu-hal instance (never destroyed by us) and its adapter.
-    unsafe fn open_instance(
+    /// Run `f` on `host` as the Rust interop's description of it.
+    unsafe fn with_host<T>(
         host: &LacteaVulkanHost,
-    ) -> Result<(hal::Instance, wgpu::hal::ExposedAdapter<Vulkan>), String> {
-        if host.get_instance_proc_addr.is_null()
-            || host.instance.is_null()
-            || host.physical_device.is_null()
-        {
-            return Err(
-                "host.get_instance_proc_addr, instance and physical_device must be set".into(),
-            );
-        }
-        // SAFETY: the host promises `get_instance_proc_addr` is a valid
-        // `PFN_vkGetInstanceProcAddr`; data and function pointers have the same size on every
-        // platform with a Vulkan loader.
-        let get_instance_proc_addr = unsafe {
-            std::mem::transmute::<*const c_void, vk::PFN_vkGetInstanceProcAddr>(
-                host.get_instance_proc_addr,
-            )
-        };
-        let static_fn = || ash::StaticFn {
-            get_instance_proc_addr,
-        };
-        let entry = unsafe { ash::Entry::from_static_fn(static_fn()) };
-        let raw_instance = unsafe {
-            ash::Instance::load(
-                &static_fn(),
-                vk::Instance::from_raw(host.instance as usize as u64),
-            )
-        };
-        // wgpu-hal wants `&'static CStr` names and only ever looks for the ones it knows: hand it its
-        // own list of what it would enable, restricted to what the host enabled.
-        let host_extensions =
+        read_device_extensions: bool,
+        f: impl FnOnce(&VulkanHost<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let instance_extensions =
             unsafe { host_names(host.instance_extensions, host.instance_extension_count) }?;
-        let api_version = if host.api_version == 0 {
-            vk::API_VERSION_1_0
+        let device_extensions = if read_device_extensions {
+            unsafe { host_names(host.device_extensions, host.device_extension_count) }?
         } else {
-            host.api_version
+            Vec::new()
         };
-        let flags = wgpu::InstanceFlags::empty();
-        let mut extensions = hal::Instance::desired_extensions(&entry, api_version, flags)
-            .map_err(|e| format!("enumerating instance extensions: {e}"))?;
-        extensions.retain(|e| host_extensions.contains(e));
-        let instance = unsafe {
-            hal::Instance::from_raw(
-                entry,
-                raw_instance,
-                api_version,
-                0,
-                None,
-                extensions,
-                flags,
-                wgpu::MemoryBudgetThresholds::default(),
-                false,
-                // The engine renders off-screen and never creates a swapchain.
-                wgpu::VulkanSwapchainKind::Native,
-                None,
-                // The host owns the VkInstance.
-                Some(Box::new(|| {})),
-            )
-        }
-        .map_err(|e| format!("wrapping the VkInstance: {e}"))?;
-        let phd = vk::PhysicalDevice::from_raw(host.physical_device as usize as u64);
-        // wgpu-hal assumes the device exposes every version the physical device reports; a lower
-        // instance apiVersion hides the newer core functions (the loader returns NULL for them).
-        let device_version = unsafe {
-            instance
-                .shared_instance()
-                .raw_instance()
-                .get_physical_device_properties(phd)
-        }
-        .api_version;
-        let (have, need) = (
-            (
-                vk::api_version_major(api_version),
-                vk::api_version_minor(api_version),
-            ),
-            (
-                vk::api_version_major(device_version),
-                vk::api_version_minor(device_version),
-            ),
-        );
-        if have < need {
-            return Err(format!(
-                "the VkInstance was created with apiVersion {}.{} but the physical device is {}.{}: create it with \
-                 apiVersion >= {}.{} (e.g. the value of vkEnumerateInstanceVersion)",
-                have.0, have.1, need.0, need.1, need.0, need.1
-            ));
-        }
-        let adapter = instance
-            .expose_adapter(phd)
-            .ok_or("wgpu cannot use this VkPhysicalDevice (below its minimum requirements)")?;
-        Ok((instance, adapter))
+        f(&VulkanHost {
+            get_instance_proc_addr: host.get_instance_proc_addr,
+            instance: host.instance,
+            physical_device: host.physical_device,
+            device: host.device,
+            queue_family_index: host.queue_family_index,
+            queue_index: host.queue_index,
+            api_version: host.api_version,
+            instance_extensions: &instance_extensions,
+            device_extensions: &device_extensions,
+        })
     }
 
     pub fn requirements(host: &LacteaVulkanHost) -> Result<Box<LacteaVulkanRequirements>, String> {
-        let (_instance, adapter) = unsafe { open_instance(host) }?;
-        let features = wgpu::Features::empty();
-        let exts = adapter.adapter.required_device_extensions(features);
-        let mut phd_features = Box::new(adapter.adapter.physical_device_features(&exts, features));
-        let (enabled_features, device_pnext) = {
-            let info = phd_features.add_to_device_create(vk::DeviceCreateInfo::default());
-            (info.p_enabled_features.cast::<c_void>(), info.p_next)
+        let requirements = unsafe { with_host(host, false, |h| host_vk::requirements(h)) }?;
+        let names: Vec<*const c_char> = requirements
+            .device_extensions()
+            .iter()
+            .map(|e| e.as_ptr())
+            .collect();
+        let out = LacteaVulkanRequirements {
+            device_extensions: names.as_ptr(),
+            device_extension_count: names.len() as u32,
+            enabled_features: requirements.enabled_features(),
+            device_pnext: requirements.device_pnext(),
+            private_data: std::ptr::null_mut(),
         };
-        let names: Vec<*const c_char> = exts.iter().map(|e| e.as_ptr()).collect();
-        let (names_ptr, count) = (names.as_ptr(), names.len() as u32);
         let data = Box::new(RequirementsData {
-            _features: phd_features,
+            _requirements: requirements,
             _names: names,
         });
         Ok(Box::new(LacteaVulkanRequirements {
-            device_extensions: names_ptr,
-            device_extension_count: count,
-            enabled_features,
-            device_pnext,
             private_data: Box::into_raw(data).cast(),
+            ..out
         }))
     }
 
@@ -427,53 +349,13 @@ mod imp {
     pub unsafe fn open_device(
         host: &LacteaVulkanHost,
     ) -> Result<(wgpu::Device, wgpu::Queue), String> {
-        if host.device.is_null() {
-            return Err("host.device is NULL".into());
-        }
-        let (instance, exposed) = unsafe { open_instance(host) }?;
-        let features = wgpu::Features::empty();
-        // Exactly what wgpu itself enables on a device it opens for these features.
-        let enabled = exposed.adapter.required_device_extensions(features);
-        let host_extensions =
-            unsafe { host_names(host.device_extensions, host.device_extension_count) }?;
-        if let Some(missing) = enabled.iter().find(|e| !host_extensions.contains(e)) {
-            return Err(format!(
-                "the VkDevice must enable {} (see lactea_vulkan_requirements)",
-                missing.to_string_lossy()
-            ));
-        }
-        let raw_device = unsafe {
-            ash::Device::load(
-                instance.shared_instance().raw_instance().fp_v1_0(),
-                vk::Device::from_raw(host.device as usize as u64),
-            )
-        };
-        // wgpu's default limits: the baseline every device wgpu accepts must meet.
-        let open = unsafe {
-            exposed.adapter.device_from_raw(
-                raw_device,
-                // The host owns the VkDevice.
-                Some(Box::new(|| {})),
-                &enabled,
-                features,
-                &wgpu::Limits::default(),
-                &wgpu::MemoryHints::default(),
-                host.queue_family_index,
-                host.queue_index,
-            )
-        }
-        .map_err(|e| format!("wrapping the VkDevice: {e}"))?;
-        let wgpu_instance = unsafe { wgpu::Instance::from_hal::<Vulkan>(instance) };
-        let adapter = unsafe { wgpu_instance.create_adapter_from_hal::<Vulkan>(exposed) };
-        unsafe {
-            adapter.create_device_from_hal::<Vulkan>(open, &wgpu::DeviceDescriptor::default())
-        }
-        .map_err(|e| format!("create_device_from_hal: {e}"))
+        unsafe { with_host(host, true, |h| host_vk::open_device(h)) }
     }
 
     pub fn render_to_image(
         e: &mut LacteaEngine,
         image: u64,
+        format: wgpu::TextureFormat,
         time: f64,
         frame: u32,
         wait: bool,
@@ -481,72 +363,9 @@ mod imp {
         if let Err(status) = crate::check_finite(&[("time", time)]) {
             return status;
         }
-        let Some(format) = e.vulkan.as_ref().map(|v| v.format) else {
-            return fail(LacteaStatus::InvalidArgument, "not a Vulkan engine");
-        };
-        let size = wgpu::Extent3d {
-            width: e.width,
-            height: e.height,
-            depth_or_array_layers: 1,
-        };
-        let hal_desc = wgpu::hal::TextureDescriptor {
-            label: Some("lactea host image"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUses::COLOR_TARGET,
-            memory_flags: wgpu::hal::MemoryFlags::empty(),
-            view_formats: Vec::new(),
-            texture_binding_view_dimension: None,
-        };
-        let Some(hal_device) = (unsafe { e.device.as_hal::<Vulkan>() }) else {
-            return fail(
-                LacteaStatus::Gpu,
-                "the engine's device is not a Vulkan device",
-            );
-        };
-        // A fresh wrapper per call: wgpu then assumes an undefined layout, discards the old contents
-        // and does not remember the layout the host moved the image to between frames.
-        let hal_texture = unsafe {
-            hal_device.texture_from_raw(
-                vk::Image::from_raw(image),
-                &hal_desc,
-                // The host owns the VkImage.
-                Some(Box::new(|| {})),
-                hal::TextureMemory::External,
-            )
-        };
-        drop(hal_device);
-        let texture = unsafe {
-            e.device.create_texture_from_hal::<Vulkan>(
-                hal_texture,
-                &wgpu::TextureDescriptor {
-                    label: Some("lactea host image"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                },
-                wgpu::TextureUses::UNINITIALIZED,
-                // The host's image holds defined contents: no lazy clear (wgpu 30 behaviour).
-                true,
-            )
-        };
-        let view = texture.create_view(&Default::default());
-        let (enc, request) = crate::encode_frame(e, &view, time, frame);
-        e.queue.submit(Some(enc.finish()));
-        drop(view);
-        drop(texture);
-        crate::notify_switch(e, request);
-        if wait && let Err(err) = e.device.poll(wgpu::PollType::wait_indefinitely()) {
-            return fail(LacteaStatus::Gpu, format!("poll: {err:?}"));
+        match unsafe { host_vk::wrap_image(&e.device, image, e.width, e.height, format) } {
+            Ok(texture) => crate::render_to_host_texture(e, texture, time, frame, wait),
+            Err(err) => fail(LacteaStatus::Gpu, err),
         }
-        LacteaStatus::Ok
     }
 }

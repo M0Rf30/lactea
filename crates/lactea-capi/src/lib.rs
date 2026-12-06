@@ -3,7 +3,8 @@
 //! Self-contained mode: `lactea_create` makes its own wgpu instance/device (Vulkan, Metal, DX12
 //! or GL, whichever wgpu picks) and an internal `Rgba8Unorm` render target. The host feeds PCM and
 //! presets, calls `lactea_render` (GPU only) or `lactea_render_to_buffer` (render + read-back
-//! into caller memory, tightly packed RGBA8, row 0 = top).
+//! into caller memory, tightly packed RGBA8, row 0 = top). `lactea_render_async` +
+//! `lactea_read_frame` read back without waiting for the GPU: the frames arrive a frame or two later.
 //!
 //! Threading: an engine handle must be used from one thread at a time. Error strings
 //! (`lactea_last_error`) are thread-local. Nothing here unwinds across the C boundary: panics
@@ -21,6 +22,8 @@
 //!
 //! Vulkan interop: `lactea_create_vulkan` runs the engine on the host's `VkDevice` and
 //! `lactea_render_to_vk_image` renders straight into a host `VkImage` (see `src/vulkan.rs`).
+//! Metal interop, the same on Apple targets: `lactea_create_metal` and
+//! `lactea_render_to_mtl_texture` (see `src/metal.rs`).
 
 #![warn(missing_docs)]
 
@@ -33,6 +36,7 @@ use lactea::{Compat, Engine, EngineConfig, FrameClock, PresetControl, SwitchRequ
 
 mod events;
 mod extras;
+mod metal;
 mod playlist;
 mod vulkan;
 
@@ -115,10 +119,41 @@ const MAX_DIMENSION: u32 = LACTEA_MAX_DIMENSION;
 const MD3_TIME_BETWEEN_PRESETS_RAND: f64 = 10.0;
 
 /// The engine's own render target (self-contained mode; absent for engines made by
-/// `lactea_create_vulkan`, which render into host images).
+/// `lactea_create_vulkan` / `lactea_create_metal`, which render into host images).
 struct InternalTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+/// Graphics API of an engine running on the host's device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostApi {
+    Vulkan,
+    Metal,
+}
+
+/// Engines rendering into host images instead of an internal target.
+#[derive(Clone, Copy, Debug)]
+struct HostTarget {
+    api: HostApi,
+    /// Format of the host images the engine renders into.
+    format: wgpu::TextureFormat,
+}
+
+impl HostTarget {
+    /// The format to render into, or an error status unless the engine runs on `api`.
+    fn format_for(e: &LacteaEngine, api: HostApi) -> Result<wgpu::TextureFormat, LacteaStatus> {
+        match e.host_target {
+            Some(t) if t.api == api => Ok(t.format),
+            _ => Err(fail(
+                LacteaStatus::InvalidArgument,
+                match api {
+                    HostApi::Vulkan => "engine was not created with lactea_create_vulkan",
+                    HostApi::Metal => "engine was not created with lactea_create_metal",
+                },
+            )),
+        }
+    }
 }
 
 /// Opaque engine handle.
@@ -140,10 +175,11 @@ pub struct LacteaEngine {
     /// `control`'s soft-cut duration while a `lactea_load_preset_ex` soft cut overrides it; put back
     /// when that soft cut ends.
     restore_soft_cut: Option<f64>,
-    /// Set for engines created by `lactea_create_vulkan`.
-    vulkan: Option<vulkan::VulkanState>,
-    /// Read-back staging buffer for `lactea_render_to_buffer`, sized for the current target.
-    readback: Option<wgpu::Buffer>,
+    /// Set for engines created by `lactea_create_vulkan` / `lactea_create_metal`.
+    host_target: Option<HostTarget>,
+    /// Read-back ring of `lactea_render_to_buffer` / `lactea_render_async`, sized for the current
+    /// target; made on first use.
+    readback: Option<lactea_host::FrameReader>,
     /// MilkDrop 3 `TimeBetweenPresetsRand` as the host last set it (`lactea_set_switch_settings`);
     /// kept here because `control` only holds it under `LACTEA_COMPAT_MILKDROP3`.
     md3_time_rand: f64,
@@ -493,7 +529,7 @@ fn build_engine(
     device: wgpu::Device,
     queue: wgpu::Queue,
     target: Option<InternalTarget>,
-    vulkan: Option<vulkan::VulkanState>,
+    host_target: Option<HostTarget>,
 ) -> *mut LacteaEngine {
     let engine = match Engine::new(&device, &queue, cfg.clone()) {
         Ok(e) => e,
@@ -516,7 +552,7 @@ fn build_engine(
         events: CCallbacks::default(),
         outbox: Outbox::default(),
         restore_soft_cut: None,
-        vulkan,
+        host_target,
         readback: None,
         md3_time_rand: MD3_TIME_BETWEEN_PRESETS_RAND,
         textures: Default::default(),
@@ -945,6 +981,40 @@ fn encode_frame(
     (enc, request)
 }
 
+/// Render one frame into a wrapped host image or texture and submit it; `wait` blocks until the
+/// GPU has finished it.
+fn render_to_host_texture(
+    e: &mut LacteaEngine,
+    texture: wgpu::Texture,
+    time: f64,
+    frame: u32,
+    wait: bool,
+) -> LacteaStatus {
+    let view = texture.create_view(&Default::default());
+    let (enc, request) = encode_frame(e, &view, time, frame);
+    e.queue.submit(Some(enc.finish()));
+    drop(view);
+    drop(texture);
+    notify_switch(e, request);
+    if wait && let Err(err) = e.device.poll(wgpu::PollType::wait_indefinitely()) {
+        return fail(LacteaStatus::Gpu, format!("poll: {err:?}"));
+    }
+    LacteaStatus::Ok
+}
+
+impl Drop for LacteaEngine {
+    fn drop(&mut self) {
+        // Host images and the host's device must outlive the GPU work lactea submitted. The wait is
+        // bounded so a lost device cannot hang `lactea_destroy`.
+        if self.host_target.is_some() {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(5)),
+            });
+        }
+    }
+}
+
 /// Queue the host notification for `request`; the callback runs after the call, see
 /// [`deliver_events`].
 fn notify_switch(e: &mut LacteaEngine, request: Option<SwitchRequest>) {
@@ -957,109 +1027,86 @@ fn notify_switch(e: &mut LacteaEngine, request: Option<SwitchRequest>) {
     }
 }
 
-fn render_inner(
-    e: &mut LacteaEngine,
-    time: f64,
-    frame: u32,
-    out: Option<&mut [u8]>,
-) -> LacteaStatus {
+/// What a rendered frame does with its pixels.
+enum Readback<'a> {
+    /// Nothing: the frame stays in the internal target.
+    None,
+    /// Copy it to the host's memory, waiting for the GPU.
+    Blocking(&'a mut [u8]),
+    /// Queue a copy that `lactea_read_frame` collects later.
+    Queued,
+}
+
+/// Staging buffers per engine: enough to keep the GPU busy at a steady frame rate.
+const READBACK_DEPTH: usize = 3;
+
+fn render_inner(e: &mut LacteaEngine, time: f64, frame: u32, readback: Readback) -> LacteaStatus {
     if let Err(status) = check_finite(&[("time", time)]) {
         return status;
     }
     let Some(t) = e.target.as_ref() else {
         return fail(
             LacteaStatus::InvalidArgument,
-            "this engine has no internal target (created with lactea_create_vulkan): use lactea_render_to_vk_image",
+            "this engine has no internal target (created with lactea_create_vulkan / lactea_create_metal): use lactea_render_to_vk_image / lactea_render_to_mtl_texture",
         );
     };
     let (view, target) = (t.view.clone(), t.texture.clone());
     let (mut enc, request) = encode_frame(e, &view, time, frame);
-    let Some(out) = out else {
+    if matches!(readback, Readback::None) {
         e.queue.submit(Some(enc.finish()));
         notify_switch(e, request);
         return LacteaStatus::Ok;
-    };
+    }
 
-    let (w, h) = (e.width, e.height);
-    let bpr = (w * 4).div_ceil(256) * 256;
-    let size = u64::from(bpr) * u64::from(h);
     // Reused across frames; recreated only when the render size changes.
-    let buf = match &e.readback {
-        Some(b) if b.size() == size => b.clone(),
-        _ => {
-            let b = e.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("lactea readback"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            e.readback = Some(b.clone());
-            b
-        }
+    let reader = match &mut e.readback {
+        Some(r) if (r.width(), r.height()) == (e.width, e.height) => r,
+        slot => slot.insert(lactea_host::FrameReader::new(
+            &e.device,
+            e.width,
+            e.height,
+            READBACK_DEPTH,
+        )),
     };
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &target,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bpr),
-                rows_per_image: Some(h),
-            },
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
+    let mut copied = reader.copy(&mut enc, &target);
+    if !copied {
+        // Every buffer still waits for the GPU. Collect what finished meanwhile; the blocking path
+        // lets the GPU finish, then they are free again.
+        let poll = if matches!(readback, Readback::Blocking(_)) {
+            wgpu::PollType::wait_indefinitely()
+        } else {
+            wgpu::PollType::Poll
+        };
+        if let Err(err) = e.device.poll(poll) {
+            e.readback = None;
+            return fail(LacteaStatus::Gpu, format!("poll: {err:?}"));
+        }
+        let reader = e.readback.as_mut().expect("made above");
+        copied = reader.copy(&mut enc, &target);
+    }
     e.queue.submit(Some(enc.finish()));
+    let reader = e.readback.as_mut().expect("made above");
+    reader.submitted();
     // Queued before the fallible read-back steps so an error return still reports the request
     // (`pending_switch` is already stored).
     notify_switch(e, request);
-    let slice = buf.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    // A failed read-back may leave the buffer mapped or with a map request in flight, and the next
-    // frame would then copy into it: drop it so it is recreated.
-    if let Err(err) = e.device.poll(wgpu::PollType::wait_indefinitely()) {
-        e.readback = None;
-        return fail(LacteaStatus::Gpu, format!("poll: {err:?}"));
-    }
-    match rx.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            e.readback = None;
-            return fail(LacteaStatus::Gpu, format!("map: {err}"));
-        }
-        Err(err) => {
-            e.readback = None;
-            return fail(LacteaStatus::Gpu, format!("map: {err}"));
-        }
-    }
-    let data = match slice.get_mapped_range() {
-        Ok(d) => d,
-        Err(err) => {
-            buf.unmap();
-            e.readback = None;
-            return fail(LacteaStatus::Gpu, format!("mapped range: {err}"));
-        }
+    let Readback::Blocking(out) = readback else {
+        // A queued frame the GPU is too far behind for is skipped, like a dropped frame.
+        return LacteaStatus::Ok;
     };
-    let row = (w * 4) as usize;
-    for y in 0..h as usize {
-        out[y * row..(y + 1) * row]
-            .copy_from_slice(&data[y * bpr as usize..y * bpr as usize + row]);
+    if !copied {
+        return fail(LacteaStatus::Gpu, "no read-back buffer became free");
     }
-    drop(data);
-    buf.unmap();
-    LacteaStatus::Ok
+    let reader = e.readback.as_mut().expect("made above");
+    match reader.read_blocking(&e.device, out) {
+        Ok(true) => LacteaStatus::Ok,
+        Ok(false) => fail(LacteaStatus::Gpu, "the frame was not read back"),
+        Err(err) => {
+            // A poll error may leave map requests in flight: start over with fresh buffers.
+            e.readback = None;
+            fail(LacteaStatus::Gpu, err)
+        }
+    }
 }
 
 /// Render one frame into the internal target (GPU work is submitted, no read-back).
@@ -1074,11 +1121,12 @@ pub unsafe extern "C" fn lactea_render(
     time: f64,
     frame: u32,
 ) -> LacteaStatus {
-    with_engine_delivering(engine, |e| render_inner(e, time, frame, None))
+    with_engine_delivering(engine, |e| render_inner(e, time, frame, Readback::None))
 }
 
 /// Render one frame and copy it to `out` as tightly packed RGBA8 (`width * height * 4` bytes,
-/// row 0 = top). `out_len` must be at least that (`lactea_width` / `lactea_height`).
+/// row 0 = top). `out_len` must be at least that (`lactea_width` / `lactea_height`). Waits for the
+/// GPU; `lactea_render_async` + `lactea_read_frame` do not.
 ///
 /// # Safety
 /// `engine` valid; `out` points to `out_len` writable bytes.
@@ -1099,7 +1147,66 @@ pub unsafe extern "C" fn lactea_render_to_buffer(
             );
         }
         let out = unsafe { std::slice::from_raw_parts_mut(out, need) };
-        render_inner(e, time, frame, Some(out))
+        render_inner(e, time, frame, Readback::Blocking(out))
+    })
+}
+
+/// Render one frame and queue its read-back without waiting for the GPU; `lactea_read_frame`
+/// collects it once the GPU has finished, usually a frame or two later. When the GPU is that far
+/// behind that every read-back buffer is still busy, the frame is rendered but not read back.
+/// `time` and `frame` as in `lactea_render`.
+///
+/// # Safety
+/// `engine` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_render_async(
+    engine: *mut LacteaEngine,
+    time: f64,
+    frame: u32,
+) -> LacteaStatus {
+    with_engine_delivering(engine, |e| render_inner(e, time, frame, Readback::Queued))
+}
+
+/// Copy the newest frame `lactea_render_async` queued and the GPU has finished to `out`, as in
+/// `lactea_render_to_buffer`, without waiting. `*written` is set to whether a new frame was
+/// written: older finished frames are dropped, and a frame is handed out once. A frame of a
+/// previous size (before `lactea_resize`) is never returned.
+///
+/// # Safety
+/// `engine` valid; `out` points to `out_len` writable bytes; `written` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_read_frame(
+    engine: *mut LacteaEngine,
+    out: *mut u8,
+    out_len: usize,
+    written: *mut bool,
+) -> LacteaStatus {
+    with_engine_mut(engine, |e| {
+        let need = e.width as usize * e.height as usize * 4;
+        if out.is_null() || out_len < need || written.is_null() {
+            return fail(
+                LacteaStatus::InvalidArgument,
+                format!(
+                    "written must be set and the output buffer hold {need} bytes (got {out_len})"
+                ),
+            );
+        }
+        unsafe { written.write(false) };
+        let Some(reader) = e
+            .readback
+            .as_mut()
+            .filter(|r| (r.width(), r.height()) == (e.width, e.height))
+        else {
+            return LacteaStatus::Ok;
+        };
+        let out = unsafe { std::slice::from_raw_parts_mut(out, need) };
+        match reader.read_latest(&e.device, out) {
+            Ok(got) => {
+                unsafe { written.write(got) };
+                LacteaStatus::Ok
+            }
+            Err(err) => fail(LacteaStatus::Gpu, err),
+        }
     })
 }
 
@@ -3081,6 +3188,82 @@ mod tests {
             assert!(msg.contains("time must be finite"), "{msg}");
             assert_eq!(lactea_render(e, 0.0, 0), LacteaStatus::Ok);
             lactea_destroy(e);
+        }
+    }
+
+    /// The non-blocking path hands out the same pixels as the blocking one, never a frame of an old
+    /// size, and leaves the blocking path working when its frames are not collected.
+    #[test]
+    fn async_read_back_matches_the_blocking_one() {
+        let (Some(sync), Some(asynch)) = (engine(), engine()) else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        // 50 px rows are not a multiple of the 256-byte copy alignment: the rows get unpadded.
+        let (w, h) = (50usize, 30usize);
+        let mut expected = vec![0u8; w * h * 4];
+        let mut got = vec![0u8; w * h * 4];
+        let mut written = false;
+        unsafe {
+            assert_eq!(lactea_resize(sync, w as u32, h as u32), LacteaStatus::Ok);
+            assert_eq!(lactea_resize(asynch, w as u32, h as u32), LacteaStatus::Ok);
+            for frame in 0..8u32 {
+                let time = f64::from(frame) / 60.0;
+                assert_eq!(
+                    lactea_render_to_buffer(
+                        sync,
+                        time,
+                        frame,
+                        expected.as_mut_ptr(),
+                        expected.len()
+                    ),
+                    LacteaStatus::Ok
+                );
+                assert_eq!(lactea_render_async(asynch, time, frame), LacteaStatus::Ok);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                assert_eq!(
+                    lactea_read_frame(asynch, got.as_mut_ptr(), got.len(), &mut written),
+                    LacteaStatus::Ok
+                );
+                // The newest finished frame: once the GPU is idle, the last one rendered.
+                if written && got == expected {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the last frame never arrived"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Handed out once.
+            assert_eq!(
+                lactea_read_frame(asynch, got.as_mut_ptr(), got.len(), &mut written),
+                LacteaStatus::Ok
+            );
+            assert!(!written);
+
+            // Queued frames of the old size are not returned after a resize.
+            assert_eq!(lactea_render_async(asynch, 1.0, 60), LacteaStatus::Ok);
+            assert_eq!(lactea_resize(asynch, 40, 20), LacteaStatus::Ok);
+            let mut small = vec![0u8; 40 * 20 * 4];
+            assert_eq!(
+                lactea_read_frame(asynch, small.as_mut_ptr(), small.len(), &mut written),
+                LacteaStatus::Ok
+            );
+            assert!(!written);
+
+            // Uncollected frames do not starve the blocking path.
+            for frame in 0..6u32 {
+                assert_eq!(lactea_render_async(asynch, 2.0, frame), LacteaStatus::Ok);
+            }
+            assert_eq!(
+                lactea_render_to_buffer(asynch, 2.1, 7, small.as_mut_ptr(), small.len()),
+                LacteaStatus::Ok
+            );
+            lactea_destroy(sync);
+            lactea_destroy(asynch);
         }
     }
 

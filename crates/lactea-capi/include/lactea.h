@@ -186,6 +186,17 @@ typedef struct {
 // while the engine is in use: it must **not** call any lactea function on that engine.
 typedef bool (*LacteaTextureLoadFn)(const char *name, void *user_data, LacteaImage *out);
 
+// The host's Metal objects.
+typedef struct {
+  // `id<MTLDevice>`.
+  void *device;
+  // `id<MTLCommandQueue>` created from `device`; lactea commits its command buffers to it.
+  void *command_queue;
+  // `MTLPixelFormat` of the textures given to `lactea_render_to_mtl_texture`:
+  // `MTLPixelFormatRGBA8Unorm` (70) or `MTLPixelFormatBGRA8Unorm` (80).
+  uint64_t pixel_format;
+} LacteaMetalHost;
+
 // A preset was switched to (`projectm_playlist_preset_switched_event`). Not raised when a load
 // callback handled the load.
 typedef void (*LacteaPlaylistSwitchedFn)(bool is_hard_cut, uint32_t index, void *user_data);
@@ -442,7 +453,8 @@ LacteaStatus lactea_resize(LacteaEngine *engine, uint32_t width, uint32_t height
 LacteaStatus lactea_render(LacteaEngine *engine, double time, uint32_t frame);
 
 // Render one frame and copy it to `out` as tightly packed RGBA8 (`width * height * 4` bytes,
-// row 0 = top). `out_len` must be at least that (`lactea_width` / `lactea_height`).
+// row 0 = top). `out_len` must be at least that (`lactea_width` / `lactea_height`). Waits for the
+// GPU; `lactea_render_async` + `lactea_read_frame` do not.
 //
 // # Safety
 // `engine` valid; `out` points to `out_len` writable bytes.
@@ -451,6 +463,24 @@ LacteaStatus lactea_render_to_buffer(LacteaEngine *engine,
                                      uint32_t frame,
                                      uint8_t *out,
                                      size_t out_len);
+
+// Render one frame and queue its read-back without waiting for the GPU; `lactea_read_frame`
+// collects it once the GPU has finished, usually a frame or two later. When the GPU is that far
+// behind that every read-back buffer is still busy, the frame is rendered but not read back.
+// `time` and `frame` as in `lactea_render`.
+//
+// # Safety
+// `engine` valid.
+LacteaStatus lactea_render_async(LacteaEngine *engine, double time, uint32_t frame);
+
+// Copy the newest frame `lactea_render_async` queued and the GPU has finished to `out`, as in
+// `lactea_render_to_buffer`, without waiting. `*written` is set to whether a new frame was
+// written: older finished frames are dropped, and a frame is handed out once. A frame of a
+// previous size (before `lactea_resize`) is never returned.
+//
+// # Safety
+// `engine` valid; `out` points to `out_len` writable bytes; `written` valid.
+LacteaStatus lactea_read_frame(LacteaEngine *engine, uint8_t *out, size_t out_len, bool *written);
 
 // Current render width in pixels (0 for a NULL engine).
 //
@@ -925,6 +955,30 @@ LacteaStatus lactea_set_log_level(LacteaLogLevel level);
 LacteaStatus lactea_set_texture_load_callback(LacteaEngine *engine,
                                               LacteaTextureLoadFn callback,
                                               void *user_data);
+
+// Create an engine on the host's `MTLDevice` (see the module documentation). `config` may be NULL
+// for defaults; its `width`/`height` are the size of the textures later given to
+// `lactea_render_to_mtl_texture`. The engine has no internal target: use only
+// `lactea_render_to_mtl_texture` to render. Returns NULL on failure (`lactea_last_error`).
+//
+// # Safety
+// `config` NULL or valid; `host` valid, its `device` an `id<MTLDevice>` and `command_queue` an
+// `id<MTLCommandQueue>` of it.
+LacteaEngine *lactea_create_metal(const LacteaConfig *config, const LacteaMetalHost *host);
+
+// Render one frame into `texture`, an `id<MTLTexture>` of the engine's device: 2D, the engine's
+// size, the `pixel_format` given to `lactea_create_metal`, one mip level, usage including
+// `MTLTextureUsageRenderTarget`. Its contents are overwritten. `wait` blocks until the GPU finished
+// the frame; without it the work is only committed to the host's queue. `time` and `frame` as in
+// `lactea_render`.
+//
+// # Safety
+// `engine` from `lactea_create_metal`; `texture` an `id<MTLTexture>` of the engine's device.
+LacteaStatus lactea_render_to_mtl_texture(LacteaEngine *engine,
+                                          void *texture,
+                                          double time,
+                                          uint32_t frame,
+                                          bool wait);
 
 // `projectm_playlist_create`: an empty playlist, connected to `engine` unless that is NULL. The
 // shuffle sequence is seeded from the clock. Free with `lactea_playlist_destroy`; the playlist and

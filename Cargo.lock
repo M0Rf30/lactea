@@ -1250,7 +1250,6 @@ dependencies = [
  "clap",
  "cpal",
  "env_logger",
- "fastrand",
  "image",
  "lactea",
  "lactea-abi",
@@ -1277,7 +1276,6 @@ dependencies = [
 name = "lactea-capi"
 version = "0.3.1"
 dependencies = [
- "ash",
  "cbindgen",
  "lactea",
  "lactea-host",
@@ -1307,7 +1305,6 @@ dependencies = [
 name = "lactea-compare"
 version = "0.3.1"
 dependencies = [
- "anyhow",
  "clap",
  "image",
  "lactea-abi",
@@ -1350,9 +1347,12 @@ dependencies = [
 name = "lactea-host"
 version = "0.3.1"
 dependencies = [
+ "ash",
  "image",
  "lactea",
  "lactea-jpeg",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "pollster",
  "wgpu",
 ]

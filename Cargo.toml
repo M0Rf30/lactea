@@ -24,8 +24,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/M0Rf30/lactea"
-homepage = "https://github.com/M0Rf30/lactea"
-authors = ["The Lactea Authors"]
 
 [workspace.dependencies]
 lactea-abi = { path = "crates/lactea-abi", version = "0.3.1" }

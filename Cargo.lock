@@ -1250,7 +1250,6 @@ dependencies = [
  "clap",
  "cpal",
  "env_logger",
- "fastrand",
  "image",
  "lactea",
  "lactea-abi",

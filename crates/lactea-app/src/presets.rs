@@ -316,6 +316,26 @@ impl PresetBrowser {
     }
 }
 
+/// SplitMix64, the engine-less browser's only randomness (shuffle picks, MD3 display time).
+#[cfg(not(feature = "engine"))]
+struct SplitMix64(u64);
+
+#[cfg(not(feature = "engine"))]
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `0..n` (multiply-shift; the bias is below 2^-32 for any `n` used here).
+    fn below(&mut self, n: usize) -> usize {
+        ((u128::from(self.next()) * n as u128) >> 64) as usize
+    }
+}
+
 #[cfg(not(feature = "engine"))]
 pub struct PresetBrowser {
     entries: Vec<PresetEntry>,
@@ -325,7 +345,7 @@ pub struct PresetBrowser {
     shuffle: bool,
     duration: Duration,
     loaded_at: Instant,
-    rng: fastrand::Rng,
+    rng: SplitMix64,
     /// MD3 display time (`BlendTimeAuto`, `TimeBetweenPresetsRand` in seconds); `None` = `duration` alone.
     md3_time: Option<(Duration, f64)>,
     /// Random part of the current preset's MD3 display time, drawn by `commit`.
@@ -345,7 +365,7 @@ impl PresetBrowser {
             shuffle,
             duration,
             loaded_at: Instant::now(),
-            rng: fastrand::Rng::with_seed(seed),
+            rng: SplitMix64(seed),
             md3_time: None,
             md3_extra: Duration::ZERO,
             stalled: false,
@@ -432,7 +452,7 @@ impl PresetBrowser {
         }
         let Some(cur) = self.current else {
             return Some(if self.shuffle && nav != Nav::Prev {
-                self.rng.usize(..n)
+                self.rng.below(n)
             } else {
                 0
             });
@@ -449,7 +469,7 @@ impl PresetBrowser {
         if n == 1 {
             return 0;
         }
-        let mut i = self.rng.usize(..n - 1);
+        let mut i = self.rng.below(n - 1);
         if i >= cur {
             i += 1;
         }
@@ -486,7 +506,7 @@ impl PresetBrowser {
         self.loaded_at = now;
         self.stalled = false;
         if let Some((_, rand)) = self.md3_time {
-            let secs = f64::from(self.rng.u32(..1000)) * rand * 0.001;
+            let secs = self.rng.below(1000) as f64 * rand * 0.001;
             self.md3_extra = Duration::try_from_secs_f64(secs).unwrap_or(Duration::ZERO);
         }
     }

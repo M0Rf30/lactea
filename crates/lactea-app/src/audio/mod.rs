@@ -48,6 +48,7 @@ pub struct SourceShared {
 }
 
 impl SourceShared {
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
     pub fn set_detail(&self, s: impl Into<String>) {
         *self.detail.lock() = s.into();
     }

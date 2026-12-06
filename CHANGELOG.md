@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-06
+
+### Fixed
+
+- **host:** Vulkan interop tolerates missing presentation and import extensions ([#54](https://github.com/M0Rf30/lactea/pull/54))
+
+
 ## [0.3.2] - 2026-12-06
 
 ### Added

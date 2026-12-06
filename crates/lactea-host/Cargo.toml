@@ -1,14 +1,15 @@
 [package]
 name = "lactea-host"
-description = "Host-side helpers for embedding lactea: directory texture provider, image decoding, headless GPU setup, non-blocking frame read-back, rendering on the host's own Vulkan device, WAV reading."
+description = "Host-side helpers for embedding lactea: directory texture provider, image decoding, headless GPU setup, non-blocking frame read-back, rendering on the host's own Vulkan or Metal device, WAV reading."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+readme = "README.md"
 keywords = ["milkdrop", "projectm", "wgpu", "vulkan", "visualizer"]
 categories = ["graphics", "multimedia", "rendering"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
 
 [dependencies]
 lactea = { workspace = true }

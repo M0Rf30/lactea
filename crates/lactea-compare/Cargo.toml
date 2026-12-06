@@ -21,7 +21,6 @@ lactea-abi = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-anyhow.workspace = true
 image.workspace = true
 clap.workspace = true
 

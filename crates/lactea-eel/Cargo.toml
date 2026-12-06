@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["milkdrop", "expression", "ns-eel", "projectm", "interpreter"]
 categories = ["compilers", "parser-implementations"]

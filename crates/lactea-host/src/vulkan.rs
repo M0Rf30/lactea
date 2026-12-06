@@ -42,6 +42,22 @@ pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 /// `VK_FORMAT_B8G8R8A8_UNORM`.
 pub const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
 
+/// Device extensions wgpu enables when available but uses only to present (swapchains) or to import
+/// external memory, checking each against the device's enabled list at that point. The engine does
+/// neither, so a host device without them still runs it; a wgpu of another version opens its
+/// devices with a different set of these.
+const UNUSED_BY_ENGINE: &[&CStr] = &[
+    ash::khr::swapchain::NAME,
+    ash::khr::swapchain_mutable_format::NAME,
+    ash::khr::incremental_present::NAME,
+    ash::google::display_timing::NAME,
+    ash::khr::external_memory_fd::NAME,
+    ash::ext::external_memory_dma_buf::NAME,
+    ash::ext::image_drm_format_modifier::NAME,
+    ash::khr::external_memory_win32::NAME,
+    ash::khr::external_semaphore_win32::NAME,
+];
+
 /// The image formats lactea renders into, by `VkFormat`; `None` for any other.
 pub fn format_from_vk(vk_format: u32) -> Option<wgpu::TextureFormat> {
     match vk_format {
@@ -231,8 +247,11 @@ pub unsafe fn open_device(host: &VulkanHost<'_>) -> Result<(wgpu::Device, wgpu::
     }
     let (instance, exposed) = unsafe { open_instance(host) }?;
     let features = wgpu::Features::empty();
-    // Exactly what wgpu itself enables on a device it opens for these features.
-    let enabled = exposed.adapter.required_device_extensions(features);
+    // What wgpu itself enables on a device it opens for these features, less the ones the engine
+    // never uses when the host left them off. Everything else must be on, since wgpu derives what
+    // it may use from what the adapter supports, not from this list.
+    let mut enabled = exposed.adapter.required_device_extensions(features);
+    enabled.retain(|e| !UNUSED_BY_ENGINE.contains(e) || host.device_extensions.contains(e));
     if let Some(missing) = enabled.iter().find(|e| !host.device_extensions.contains(e)) {
         return Err(format!(
             "the VkDevice must enable {} (see the Vulkan interop requirements)",

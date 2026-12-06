@@ -1353,6 +1353,8 @@ dependencies = [
  "image",
  "lactea",
  "lactea-jpeg",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "pollster",
  "wgpu",
 ]

@@ -21,3 +21,12 @@ pollster = { workspace = true }
 # `wgpu::hal::vulkan`, whose API is ash types. Same ash version as wgpu-hal.
 [target.'cfg(any(windows, all(unix, not(target_vendor = "apple"))))'.dependencies]
 ash = { version = "0.38", default-features = false }
+
+# Metal interop (`metal`): the host's objects go through `wgpu::hal::metal`, whose API is objc2
+# types. Same versions as wgpu-hal.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLCommandQueue", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes"] }
+
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLCommandQueue", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes"] }

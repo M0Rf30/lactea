@@ -22,6 +22,8 @@
 //!
 //! Vulkan interop: `lactea_create_vulkan` runs the engine on the host's `VkDevice` and
 //! `lactea_render_to_vk_image` renders straight into a host `VkImage` (see `src/vulkan.rs`).
+//! Metal interop, the same on Apple targets: `lactea_create_metal` and
+//! `lactea_render_to_mtl_texture` (see `src/metal.rs`).
 
 #![warn(missing_docs)]
 
@@ -34,6 +36,7 @@ use lactea::{Compat, Engine, EngineConfig, FrameClock, PresetControl, SwitchRequ
 
 mod events;
 mod extras;
+mod metal;
 mod playlist;
 mod vulkan;
 
@@ -116,10 +119,41 @@ const MAX_DIMENSION: u32 = LACTEA_MAX_DIMENSION;
 const MD3_TIME_BETWEEN_PRESETS_RAND: f64 = 10.0;
 
 /// The engine's own render target (self-contained mode; absent for engines made by
-/// `lactea_create_vulkan`, which render into host images).
+/// `lactea_create_vulkan` / `lactea_create_metal`, which render into host images).
 struct InternalTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+/// Graphics API of an engine running on the host's device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostApi {
+    Vulkan,
+    Metal,
+}
+
+/// Engines rendering into host images instead of an internal target.
+#[derive(Clone, Copy, Debug)]
+struct HostTarget {
+    api: HostApi,
+    /// Format of the host images the engine renders into.
+    format: wgpu::TextureFormat,
+}
+
+impl HostTarget {
+    /// The format to render into, or an error status unless the engine runs on `api`.
+    fn format_for(e: &LacteaEngine, api: HostApi) -> Result<wgpu::TextureFormat, LacteaStatus> {
+        match e.host_target {
+            Some(t) if t.api == api => Ok(t.format),
+            _ => Err(fail(
+                LacteaStatus::InvalidArgument,
+                match api {
+                    HostApi::Vulkan => "engine was not created with lactea_create_vulkan",
+                    HostApi::Metal => "engine was not created with lactea_create_metal",
+                },
+            )),
+        }
+    }
 }
 
 /// Opaque engine handle.
@@ -141,8 +175,8 @@ pub struct LacteaEngine {
     /// `control`'s soft-cut duration while a `lactea_load_preset_ex` soft cut overrides it; put back
     /// when that soft cut ends.
     restore_soft_cut: Option<f64>,
-    /// Set for engines created by `lactea_create_vulkan`.
-    vulkan: Option<vulkan::VulkanState>,
+    /// Set for engines created by `lactea_create_vulkan` / `lactea_create_metal`.
+    host_target: Option<HostTarget>,
     /// Read-back ring of `lactea_render_to_buffer` / `lactea_render_async`, sized for the current
     /// target; made on first use.
     readback: Option<lactea_host::FrameReader>,
@@ -495,7 +529,7 @@ fn build_engine(
     device: wgpu::Device,
     queue: wgpu::Queue,
     target: Option<InternalTarget>,
-    vulkan: Option<vulkan::VulkanState>,
+    host_target: Option<HostTarget>,
 ) -> *mut LacteaEngine {
     let engine = match Engine::new(&device, &queue, cfg.clone()) {
         Ok(e) => e,
@@ -518,7 +552,7 @@ fn build_engine(
         events: CCallbacks::default(),
         outbox: Outbox::default(),
         restore_soft_cut: None,
-        vulkan,
+        host_target,
         readback: None,
         md3_time_rand: MD3_TIME_BETWEEN_PRESETS_RAND,
         textures: Default::default(),
@@ -947,6 +981,40 @@ fn encode_frame(
     (enc, request)
 }
 
+/// Render one frame into a wrapped host image or texture and submit it; `wait` blocks until the
+/// GPU has finished it.
+fn render_to_host_texture(
+    e: &mut LacteaEngine,
+    texture: wgpu::Texture,
+    time: f64,
+    frame: u32,
+    wait: bool,
+) -> LacteaStatus {
+    let view = texture.create_view(&Default::default());
+    let (enc, request) = encode_frame(e, &view, time, frame);
+    e.queue.submit(Some(enc.finish()));
+    drop(view);
+    drop(texture);
+    notify_switch(e, request);
+    if wait && let Err(err) = e.device.poll(wgpu::PollType::wait_indefinitely()) {
+        return fail(LacteaStatus::Gpu, format!("poll: {err:?}"));
+    }
+    LacteaStatus::Ok
+}
+
+impl Drop for LacteaEngine {
+    fn drop(&mut self) {
+        // Host images and the host's device must outlive the GPU work lactea submitted. The wait is
+        // bounded so a lost device cannot hang `lactea_destroy`.
+        if self.host_target.is_some() {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(5)),
+            });
+        }
+    }
+}
+
 /// Queue the host notification for `request`; the callback runs after the call, see
 /// [`deliver_events`].
 fn notify_switch(e: &mut LacteaEngine, request: Option<SwitchRequest>) {
@@ -979,7 +1047,7 @@ fn render_inner(e: &mut LacteaEngine, time: f64, frame: u32, readback: Readback)
     let Some(t) = e.target.as_ref() else {
         return fail(
             LacteaStatus::InvalidArgument,
-            "this engine has no internal target (created with lactea_create_vulkan): use lactea_render_to_vk_image",
+            "this engine has no internal target (created with lactea_create_vulkan / lactea_create_metal): use lactea_render_to_vk_image / lactea_render_to_mtl_texture",
         );
     };
     let (view, target) = (t.view.clone(), t.texture.clone());

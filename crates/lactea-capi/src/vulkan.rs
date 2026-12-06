@@ -31,7 +31,7 @@
 
 use std::ffi::{c_char, c_void};
 
-use crate::{LacteaConfig, LacteaEngine, LacteaStatus, fail, guard};
+use crate::{HostApi, HostTarget, LacteaConfig, LacteaEngine, LacteaStatus, fail, guard};
 
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
@@ -84,14 +84,6 @@ pub struct LacteaVulkanRequirements {
     pub device_pnext: *const c_void,
     /// Owner of the memory above.
     pub private_data: *mut c_void,
-}
-
-/// Engine state of `lactea_create_vulkan` engines.
-pub(crate) struct VulkanState {
-    /// Format of the images `lactea_render_to_vk_image` accepts. Read only by the Vulkan `imp`;
-    /// without `lactea_vulkan` (Apple targets) `open_device` always fails, so no engine holds one.
-    #[cfg_attr(not(lactea_vulkan), expect(dead_code))]
-    pub format: wgpu::TextureFormat,
 }
 
 fn format_from_vk(vk_format: u32) -> Option<wgpu::TextureFormat> {
@@ -182,7 +174,16 @@ pub unsafe extern "C" fn lactea_create_vulkan(
                     crate::set_error(msg);
                     return std::ptr::null_mut();
                 }
-                crate::build_engine(cfg, device, queue, None, Some(VulkanState { format }))
+                crate::build_engine(
+                    cfg,
+                    device,
+                    queue,
+                    None,
+                    Some(HostTarget {
+                        api: HostApi::Vulkan,
+                        format,
+                    }),
+                )
             }
             Err(e) => {
                 crate::set_error(e);
@@ -218,30 +219,15 @@ pub unsafe extern "C" fn lactea_render_to_vk_image(
         let Some(e) = (unsafe { engine.as_mut() }) else {
             return fail(LacteaStatus::InvalidArgument, "engine is NULL");
         };
-        if e.vulkan.is_none() {
-            return fail(
-                LacteaStatus::InvalidArgument,
-                "engine was not created with lactea_create_vulkan: use lactea_render / lactea_render_to_buffer",
-            );
-        }
+        let format = match HostTarget::format_for(e, HostApi::Vulkan) {
+            Ok(f) => f,
+            Err(status) => return status,
+        };
         if image == 0 {
             return fail(LacteaStatus::InvalidArgument, "image is VK_NULL_HANDLE");
         }
-        imp::render_to_image(e, image, time, frame, wait)
+        imp::render_to_image(e, image, format, time, frame, wait)
     })
-}
-
-impl Drop for LacteaEngine {
-    fn drop(&mut self) {
-        // Host images and the host's device must outlive the GPU work lactea submitted. The wait is
-        // bounded so a lost device cannot hang `lactea_destroy`.
-        if self.vulkan.is_some() {
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(5)),
-            });
-        }
-    }
 }
 
 #[cfg(not(lactea_vulkan))]
@@ -260,7 +246,14 @@ mod imp {
         Err(NO_VULKAN.into())
     }
 
-    pub fn render_to_image(_: &mut LacteaEngine, _: u64, _: f64, _: u32, _: bool) -> LacteaStatus {
+    pub fn render_to_image(
+        _: &mut LacteaEngine,
+        _: u64,
+        _: wgpu::TextureFormat,
+        _: f64,
+        _: u32,
+        _: bool,
+    ) -> LacteaStatus {
         fail(LacteaStatus::Gpu, NO_VULKAN)
     }
 }
@@ -362,6 +355,7 @@ mod imp {
     pub fn render_to_image(
         e: &mut LacteaEngine,
         image: u64,
+        format: wgpu::TextureFormat,
         time: f64,
         frame: u32,
         wait: bool,
@@ -369,23 +363,9 @@ mod imp {
         if let Err(status) = crate::check_finite(&[("time", time)]) {
             return status;
         }
-        let Some(format) = e.vulkan.as_ref().map(|v| v.format) else {
-            return fail(LacteaStatus::InvalidArgument, "not a Vulkan engine");
-        };
-        let texture =
-            match unsafe { host_vk::wrap_image(&e.device, image, e.width, e.height, format) } {
-                Ok(t) => t,
-                Err(err) => return fail(LacteaStatus::Gpu, err),
-            };
-        let view = texture.create_view(&Default::default());
-        let (enc, request) = crate::encode_frame(e, &view, time, frame);
-        e.queue.submit(Some(enc.finish()));
-        drop(view);
-        drop(texture);
-        crate::notify_switch(e, request);
-        if wait && let Err(err) = e.device.poll(wgpu::PollType::wait_indefinitely()) {
-            return fail(LacteaStatus::Gpu, format!("poll: {err:?}"));
+        match unsafe { host_vk::wrap_image(&e.device, image, e.width, e.height, format) } {
+            Ok(texture) => crate::render_to_host_texture(e, texture, time, frame, wait),
+            Err(err) => fail(LacteaStatus::Gpu, err),
         }
-        LacteaStatus::Ok
     }
 }

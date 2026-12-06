@@ -1,10 +1,12 @@
 //! Host-side helpers shared by the lactea binaries, the C API and Rust hosts embedding the engine.
 //! The engine crates never touch the filesystem or open a GPU; the hosts do, and they all need the
 //! same pieces: a directory-backed [`lactea::TextureProvider`], image decoding, headless GPU setup,
-//! frame read-back ([`readback`]), running on the host's own Vulkan device ([`vulkan`]) and a WAV
-//! reader.
+//! frame read-back ([`readback`]), running on the host's own Vulkan or Metal device (`vulkan`,
+//! `metal`) and a WAV reader.
 
 pub mod gpu;
+#[cfg(target_vendor = "apple")]
+pub mod metal;
 pub mod presets;
 pub mod readback;
 pub mod textures;

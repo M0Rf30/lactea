@@ -757,6 +757,7 @@ mod tests {
         assert_eq!(b.after_failure(failed, Nav::Prev, 1), Some(1));
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_loops_and_aliases_are_scanned_once() {
         let d = std::env::temp_dir().join(format!("lactea-presets-loop-{}", std::process::id()));

@@ -199,9 +199,13 @@ impl Uploads {
             return Uploaded { buffer, size: 16 };
         };
         let buffer = self.buffer(slot, size.get()).clone();
-        self.belt
-            .write_buffer(encoder, &buffer, 0, size)
-            .copy_from_slice(bytes);
+        let align = NonZeroU64::new(wgpu::COPY_BUFFER_ALIGNMENT).expect("constant");
+        let slice = self.belt.allocate(size, align);
+        // a lost device maps nothing: the frame draws stale data and the host rebuilds the renderer
+        if let Ok(mut view) = slice.get_mapped_range_mut() {
+            view.copy_from_slice(bytes);
+            encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), &buffer, 0, size.get());
+        }
         self.pending = true;
         Uploaded {
             buffer,

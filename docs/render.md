@@ -13,11 +13,18 @@ pass order and `src/config.rs` for the full MD2-vs-projectM table (`Compat`, def
 * Lines / points: see "Strokes" below. `Compat::MilkDrop2` draws D3D9 thin quads (`geom::push_line` /
   `push_point`); `Compat::ProjectM` (default) emulates the oracle's GL rasterisation exactly.
 * Per-frame buffers: the geometry builders (custom waves, main wave, overlay, motion vectors, borders, darken centre) fill a
-  reusable `FrameScratch`, so a warm frame allocates nothing there. The vertex / uniform buffers handed to the GPU are still fresh per
-  frame, because `render_frame` records into a host-owned encoder: two frames recorded into one encoder would share a
-  `queue.write_buffer` slot and see the last write. Two cached exceptions, both dropped on `resize`: the blit uniform + bind group
-  (`blit_bg`) and the uniform + bind group of blur passes 1.. (`blur_bg`, keyed by pass index and the exact uniform values; pass 0 reads a
-  different source view every frame and is not cached). The encoder must be submitted before `read_stage`.
+  reusable `FrameScratch`, so a warm frame allocates nothing there. The vertex / uniform data handed to the GPU goes into a few buffers
+  that live as long as the renderer (`Uploads`, one per kind of data, `Slot`). `render_frame` records into a host-owned encoder, so the data
+  is not written with `queue.write_buffer` (two frames recorded into one encoder would both see the last write) but staged in a
+  `StagingBelt` and copied into the slot by a command recorded right before the pass that reads it: one slot serves every pass of a frame
+  and every frame of an encoder. The belt's chunks come back for reuse once the host has submitted the encoder
+  (`finish_and_recall_on_submit`). Bind groups go through a cache keyed by layout and bound resources; an entry unused for a few frames
+  is dropped (the ping-pong images alternate every frame, and a cached group keeps the images it binds alive). A warm frame creates no
+  buffer and no bind group (`tests/gpu.rs`, `steady_frames_create_no_buffers_or_bind_groups`). Two caches of their own, both dropped on
+  `resize`: the blit uniform + bind group (`blit_bg`) and the uniform + bind group of blur passes 1.. (`blur_bg`, keyed by pass index and
+  the exact uniform values). A
+  batch over 16 MiB, or over the device's `max_buffer_size`, gets buffers of its own for the frame (`Chunked`). The encoder must be
+  submitted before `read_stage`.
 * No-shader composite hue tint (`CompatRules::shade_top_first`, `echo_diag_flipped`): MD2's `v3[0..1]` have `y = +1 + 1/H` (the "+H" side), which
   `support.cpp:179`'s `D3DXMatrixOrthoLH(2, -2)` puts at the **bottom** of the image, so `shade[0..1]` sit at the bottom corners and the
   echo quad's diagonal is not flipped (`false` for MD2); projectM has both `true`. The flat white filter quads have projectM's split too but
@@ -29,6 +36,7 @@ pass order and `src/config.rs` for the full MD2-vs-projectM table (`Compat`, def
 |---|---|
 | `mod.rs` | `Renderer` (resources, size / mesh checks, user textures, sprite images, FFT texture), the public API (`new`, `resize`, `set_mesh_size`, `render_frame[_to_output]`, `read_stage`, sprite calls), `readback_rgba8`, `Blend` (`Blend::ALL`), `FrameScratch`, the `Pipelines` struct |
 | `pipelines.rs` | pipeline, layout and sampler construction: the `tex` / `flat` pipeline maps are keyed over every `Blend::ALL` mode (`blend_state` is the exhaustive match, so a new mode cannot miss its pipeline), sprite pipelines per output format, `with_uv_output` |
+| `uploads.rs` | `Uploads`: the slot buffers a frame's uniforms and vertices are copied into, the staging belt, the bind group cache |
 | `uv_readback.rs` | GPU warp UV readback (persistent buffers, own small submission, collected by the next frame's motion-vector pass) |
 | `orchestrate.rs` | `render_frame_inner`: the pass sequence of one frame |
 | `passes.rs` | pass execution: fixed-function batches, user shader passes, MD2 warp / composite, blur chain, blit (nearest, or bilinear at a render scale), feedback resample, sprite passes, FFT uploads |

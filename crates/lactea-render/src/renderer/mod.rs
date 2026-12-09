@@ -33,9 +33,11 @@ mod fixed;
 mod orchestrate;
 mod passes;
 mod pipelines;
+mod uploads;
 mod uv_readback;
 
 use pipelines::*;
+use uploads::{Slot, Uploaded, Uploads};
 use uv_readback::UvReadback;
 
 const INTERNAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -382,7 +384,7 @@ const CHUNK_OVERLAP: u64 = 6;
 /// `max_buffer_size`): a larger buffer is invalid and `create_buffer_init` panics on it. Chunk `k` holds elements
 /// `k * stride .. k * stride + stride + CHUNK_OVERLAP`; [`chunk_pieces`] splits a draw over the chunks.
 struct Chunked {
-    bufs: Vec<wgpu::Buffer>,
+    bufs: Vec<Uploaded>,
     stride: u64,
 }
 
@@ -401,7 +403,8 @@ impl Chunked {
             .map(|k| {
                 let a = (k * stride) as usize;
                 let b = (k * stride + stride + CHUNK_OVERLAP).min(len) as usize;
-                buffer_init(device, label, &data[a..b], wgpu::BufferUsages::VERTEX)
+                let usage = wgpu::BufferUsages::VERTEX;
+                Uploaded::whole(buffer_init(device, label, &data[a..b], usage))
             })
             .collect();
         Chunked { bufs, stride }
@@ -1003,6 +1006,8 @@ pub struct Renderer {
     flash: Option<FlashState>,
     /// Bind groups of blur passes 1.. keyed by their uniform values (see `Renderer::run_blur`); dropped on `resize`.
     blur_bg: std::cell::RefCell<Vec<Option<BlurBindGroup>>>,
+    /// The frame's uniforms and vertices, and the bind groups over them ([`Uploads`]).
+    uploads: std::cell::RefCell<Uploads>,
     rot: RotParams,
     pipes: std::sync::Arc<Pipelines>,
     /// `m_lpVS[0..2]` ping-pong; `main[main_idx]` holds the latest `main` image.
@@ -1099,6 +1104,12 @@ impl Renderer {
         self.write_rgba8(&t, rgba8, "inject_comp_source")?;
         self.comp_source_override = Some(t);
         Ok(())
+    }
+
+    /// Buffers and bind groups the renderer has created for its frames' uniforms, vertices and passes. Once a
+    /// steady run of frames is under way it stays constant: frames reuse them instead of creating new ones.
+    pub fn frame_objects_created(&self) -> u64 {
+        self.uploads.borrow().created()
     }
 
     /// Make the next frame's motion-vector pass use this warp UV grid (the previous frame's UVs).
@@ -1288,6 +1299,7 @@ impl Renderer {
             capture_warped: cfg!(feature = "diagnostics"),
             flash: None,
             blur_bg: Default::default(),
+            uploads: std::cell::RefCell::new(Uploads::new(device)),
             rot,
             pipes,
             main,
@@ -1496,6 +1508,7 @@ impl Renderer {
         self.final_tex = create_target(d, width, height, "final");
         *self.blit_bg.borrow_mut() = Default::default();
         self.blur_bg.borrow_mut().clear();
+        self.uploads.get_mut().forget_groups();
         self.blur = blur::blur_tex_sizes(width, height)
             .iter()
             .enumerate()
@@ -2226,8 +2239,9 @@ impl Renderer {
 
     /// Record one frame into `encoder`, ending with the composite blitted to `target`.
     ///
-    /// All per-frame GPU data is baked into buffers at record time, so frames may be recorded in
-    /// any order, but the encoder must be submitted before [`Renderer::read_stage`] is called.
+    /// All per-frame GPU data is copied into the renderer's buffers by commands recorded into `encoder`, so frames may
+    /// be recorded in any order and several into one encoder, but the encoder must be submitted before
+    /// [`Renderer::read_stage`] is called.
     /// `target` must be a view of an [`Renderer::output_size`] texture of `cfg.output_format` (the internal image is
     /// upsampled to it when the render scale is not 1).
     ///

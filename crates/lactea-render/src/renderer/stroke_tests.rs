@@ -35,6 +35,7 @@ fn draw(r: &Renderer, batch: &Batch) -> Vec<u8> {
         None,
         "stroke test",
     );
+    r.uploads.borrow_mut().finish(&enc);
     r.queue.submit(Some(enc.finish()));
     r.read_texture(&r.main[0]).unwrap().2
 }

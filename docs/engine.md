@@ -114,6 +114,10 @@ engine.force_next_frame(Some(ForcedFrame { vars, prev_main }));          // teac
    projectM's order (its mesh row 0 is the top of the image, ours the bottom) with `x,y,rad,ang` as
    `MeshGeometry::{pv_x,pv_y,rad,ang}` (same values as projectM's `-angle`, derived from the projectM source),
    `aspectx/y` non-inverse in this context; UVs from `warp_mesh::warp_vertex_uv` with `WarpAnim::projectm`.
+   The vertices go through `Context::run_lanes` (custom wave points too): code in which no vertex can see an
+   earlier vertex's variables (no `rand`, memory, register writes or loops, every variable read before it is
+   written is an input or never written) runs 64 vertices at a time, node by node, bit-identical to the
+   vertex-by-vertex loop; other code runs that loop.
 4. Fixed-function inputs, projectM quirks included: `gamma`, `echo_*`, `brighten/darken/solarize/invert` of the
    no-shader composite and the main wave's `mode`, `dots`, `thick`, `additive`, `scale`, `smoothing` come from the
    **preset's initial values**, not from the per-frame variables (projectM's `VideoEcho`/`Waveform` read

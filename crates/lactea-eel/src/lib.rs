@@ -38,6 +38,7 @@
 mod context;
 mod eval;
 mod fast;
+mod lanes;
 mod lexer;
 mod memory;
 mod ns;
@@ -47,6 +48,7 @@ mod rng;
 mod tree;
 
 pub use context::{CompileError, Context, Program, Var};
+pub use lanes::Lane;
 pub use memory::{GlobalMemory, MEM_ITEMS};
 pub use ns::Dialect;
 pub use rng::PROJECTM_DEFAULT_SEED;

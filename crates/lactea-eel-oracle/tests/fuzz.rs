@@ -2,8 +2,10 @@
 //! functions, nesting, loops and memory, plus token / literal soup for the scanner & parser.
 //! `LACTEA_FUZZ_CASES=<n>` sets the proptest case count (default 3000).
 
+use lactea_eel::{Context, GlobalMemory, Lane};
 use lactea_eel_oracle::diff::{CompileOutcome, Pair, Rng};
 use proptest::prelude::*;
+use std::sync::Arc;
 
 fn cases() -> u32 {
     match std::env::var("LACTEA_FUZZ_CASES") {
@@ -46,6 +48,75 @@ fn differential(code: &str, iters: usize, seed: u64) -> Result<(), TestCaseError
             Ok(())
         }
     }
+}
+
+/// `Context::run_lanes` against the scalar loop it stands for: same outputs and the same
+/// variables, registers and megabuf afterwards, bit for bit.  Every generator variable but `q1`
+/// is an input, so many programs qualify for lane-parallel evaluation.
+fn lanes_vs_scalar(code: &str, seed: u64) -> Result<(), TestCaseError> {
+    const INPUTS: [&str; 6] = ["x", "y", "a", "b", "c", "d"];
+    let side = || {
+        let mut ctx = Context::new(Arc::new(GlobalMemory::new()));
+        let vars = INPUTS.map(|n| ctx.var(n));
+        ctx.compile(code).ok().map(|p| (ctx, vars, p))
+    };
+    let (Some((mut s, sv, sp)), Some((mut l, lv, lp))) = (side(), side()) else {
+        return Ok(());
+    };
+    let state = |c: &Context| {
+        let mut v: Vec<u64> = c.vars().map(|(_, x)| x.to_bits()).collect();
+        v.extend((0..100).map(|i| c.global().reg(i).to_bits()));
+        v.extend((0..32).map(|i| c.megabuf(i).to_bits()));
+        v
+    };
+    let mut rng = Rng::new(seed);
+    let lanes = 1 + rng.below(140) as usize;
+    // odd inputs differ per lane, even ones are the same in every lane
+    let cols: Vec<Vec<f64>> = (0..INPUTS.len())
+        .map(|i| {
+            let all = rng.range(-3.0, 3.0);
+            (0..lanes)
+                .map(|_| {
+                    if i % 2 == 0 {
+                        rng.range(-3.0, 3.0)
+                    } else {
+                        all
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let outputs = [2, 0, 5];
+    let mut want = Vec::new();
+    for lane in 0..lanes {
+        for (v, c) in sv.iter().zip(&cols) {
+            s.set(*v, c[lane]);
+        }
+        s.run(&sp);
+        want.push(outputs.map(|o| s.get(sv[o]).to_bits()));
+    }
+    let inputs: Vec<_> = lv
+        .iter()
+        .zip(&cols)
+        .enumerate()
+        .map(|(i, (v, c))| {
+            (
+                *v,
+                if i % 2 == 0 {
+                    Lane::Each(c)
+                } else {
+                    Lane::All(c[0])
+                },
+            )
+        })
+        .collect();
+    let mut got = Vec::new();
+    l.run_lanes(&lp, lanes, &inputs, &outputs.map(|o| lv[o]), |_, v| {
+        got.push([v[0].to_bits(), v[1].to_bits(), v[2].to_bits()])
+    });
+    prop_assert_eq!(got, want, "outputs differ\n{}", code);
+    prop_assert_eq!(state(&l), state(&s), "state differs\n{}", code);
+    Ok(())
 }
 
 // ---------- structured generator ----------
@@ -391,6 +462,11 @@ proptest! {
     #[test]
     fn structured_programs(code in arb_program(), seed in any::<u64>()) {
         differential(&code, 6, seed)?;
+    }
+
+    #[test]
+    fn lanes_match_scalar(code in arb_program(), seed in any::<u64>()) {
+        lanes_vs_scalar(&code, seed)?;
     }
 
     /// Token soup: random token sequences must be accepted/rejected identically and, when

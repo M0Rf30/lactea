@@ -14,7 +14,7 @@ use crate::{
 };
 use lactea_abi::{PassKind, ShaderInterface, TexSource};
 use lactea_audio::{Analyzer, AudioFrame};
-use lactea_eel::GlobalMemory;
+use lactea_eel::{GlobalMemory, Lane};
 use lactea_hlsl::{Options as HlslOptions, default_comp_shader, default_warp_shader};
 use lactea_preset::{
     BaseValues, Flavor, MAX_CUSTOM_SHAPES, MAX_CUSTOM_WAVES, Preset, code_to_source,
@@ -2494,6 +2494,8 @@ fn push_waves(
     let audio = cx.audio;
     // `m_fWaveScale.eval(-1)`: the unblended value
     let wave_scale = l.preset.base.wave_scale;
+    // `sample`, `value1`, `value2`, `x`, `y` of every point
+    let mut lanes: [Vec<f64>; 5] = Default::default();
     for wv in l.waves.iter_mut() {
         if !wv.enabled() {
             continue;
@@ -2536,26 +2538,45 @@ fn push_waves(
             wv.pf.get(wv.pfv.a),
         );
         let mut points = Vec::with_capacity(n);
+        let pv = &wv.ppv;
+        let [sample, value1, value2, x, y] = &mut lanes;
+        for v in [&mut *sample, &mut *value1, &mut *value2, &mut *x, &mut *y] {
+            v.clear();
+        }
         for (i, [v1, v2]) in values.iter().enumerate() {
-            let pv = &wv.ppv;
-            wv.pp.set(pv.sample, f64::from(i as f32 * mult));
-            wv.pp.set(pv.value1, f64::from(*v1));
-            wv.pp.set(pv.value2, f64::from(*v2));
-            wv.pp.set(pv.x, f64::from(0.5 + *v1));
-            wv.pp.set(pv.y, f64::from(0.5 + *v2));
-            wv.pp.set(pv.r, r);
-            wv.pp.set(pv.g, g);
-            wv.pp.set(pv.b, b);
-            wv.pp.set(pv.a, a);
-            if let Some(p) = &wv.pp_prog {
-                wv.pp.run(p);
-            }
-            let c = |x| wv.pp.get(x) as f32;
+            sample.push(f64::from(i as f32 * mult));
+            value1.push(f64::from(*v1));
+            value2.push(f64::from(*v2));
+            x.push(f64::from(0.5 + *v1));
+            y.push(f64::from(0.5 + *v2));
+        }
+        let inputs = [
+            (pv.sample, Lane::Each(sample)),
+            (pv.value1, Lane::Each(value1)),
+            (pv.value2, Lane::Each(value2)),
+            (pv.x, Lane::Each(x)),
+            (pv.y, Lane::Each(y)),
+            (pv.r, Lane::All(r)),
+            (pv.g, Lane::All(g)),
+            (pv.b, Lane::All(b)),
+            (pv.a, Lane::All(a)),
+        ];
+        let outputs = [pv.x, pv.y, pv.r, pv.g, pv.b, pv.a];
+        let mut emit = |_: usize, o: &[f64]| {
             points.push(WavePoint {
-                x: wv.pp.get(pv.x),
-                y: wv.pp.get(pv.y),
-                rgba: [c(pv.r), c(pv.g), c(pv.b), c(pv.a)],
-            });
+                x: o[0],
+                y: o[1],
+                rgba: [o[2] as f32, o[3] as f32, o[4] as f32, o[5] as f32],
+            })
+        };
+        match &wv.pp_prog {
+            Some(p) => wv.pp.run_lanes(p, n, &inputs, &outputs, emit),
+            // nothing else reads the per-point context
+            None => {
+                for i in 0..n {
+                    emit(i, &[x[i], y[i], r, g, b, a]);
+                }
+            }
         }
         out.push(RenderWave {
             points,
@@ -2641,65 +2662,76 @@ fn per_pixel_inputs(g: &MeshGeometry, x: u32, row_pm: u32) -> [f32; 4] {
 
 /// Per-vertex code over the mesh in projectM's iteration order (its mesh row 0 is the top of the
 /// image; ours is the bottom); the ten motion variables per vertex, stored at MD2 mesh indices.
+/// Runs lane-parallel when no vertex can see another one's variables (`Context::run_lanes`).
 fn per_pixel_vars(l: &mut Loaded, g: &MeshGeometry, out: &mut Vec<VertexVars>) {
     out.clear();
     out.resize(g.vertex_count(), VertexVars::default());
-    let pfv = &l.pf.v;
-    let get = |v| l.pf.ctx.get(v);
-    let frame_vals = [
-        get(pfv.zoom),
-        get(pfv.zoomexp),
-        get(pfv.rot),
-        get(pfv.warp),
-        get(pfv.cx),
-        get(pfv.cy),
-        get(pfv.dx),
-        get(pfv.dy),
-        get(pfv.sx),
-        get(pfv.sy),
-    ];
     let pp = &mut l.pp;
-    let prog = pp.prog.take();
-    let v = &pp.v;
+    let Some(prog) = pp.prog.take() else {
+        return;
+    };
+    let (row_len, rows) = (g.gx() as usize + 1, g.gy() as usize + 1);
+    let [xs, ys, rads, angs] = &mut pp.lanes;
+    for v in [&mut *xs, &mut *ys, &mut *rads, &mut *angs] {
+        v.clear();
+    }
     for row_pm in 0..=g.gy() {
-        let row = g.gy() - row_pm;
         for x in 0..=g.gx() {
-            let n = g.index(x, row);
-            let c = &mut pp.ctx;
             let [px, py, prad, pang] = per_pixel_inputs(g, x, row_pm);
-            c.set(v.x, f64::from(px));
-            c.set(v.y, f64::from(py));
-            c.set(v.rad, f64::from(prad));
-            c.set(v.ang, f64::from(pang));
-            c.set(v.zoom, frame_vals[0]);
-            c.set(v.zoomexp, frame_vals[1]);
-            c.set(v.rot, frame_vals[2]);
-            c.set(v.warp, frame_vals[3]);
-            c.set(v.cx, frame_vals[4]);
-            c.set(v.cy, frame_vals[5]);
-            c.set(v.dx, frame_vals[6]);
-            c.set(v.dy, frame_vals[7]);
-            c.set(v.sx, frame_vals[8]);
-            c.set(v.sy, frame_vals[9]);
-            if let Some(p) = &prog {
-                c.run(p);
-            }
-            let vv = VertexVars {
-                zoom: c.get(v.zoom) as f32,
-                zoomexp: c.get(v.zoomexp) as f32,
-                rot: c.get(v.rot) as f32,
-                warp: c.get(v.warp) as f32,
-                cx: c.get(v.cx) as f32,
-                cy: c.get(v.cy) as f32,
-                dx: c.get(v.dx) as f32,
-                dy: c.get(v.dy) as f32,
-                sx: c.get(v.sx) as f32,
-                sy: c.get(v.sy) as f32,
-            };
-            out[n] = vv;
+            xs.push(f64::from(px));
+            ys.push(f64::from(py));
+            rads.push(f64::from(prad));
+            angs.push(f64::from(pang));
         }
     }
-    pp.prog = prog;
+    let pfv = &l.pf.v;
+    let v = &pp.v;
+    let motion = [
+        v.zoom, v.zoomexp, v.rot, v.warp, v.cx, v.cy, v.dx, v.dy, v.sx, v.sy,
+    ];
+    let frame = [
+        pfv.zoom,
+        pfv.zoomexp,
+        pfv.rot,
+        pfv.warp,
+        pfv.cx,
+        pfv.cy,
+        pfv.dx,
+        pfv.dy,
+        pfv.sx,
+        pfv.sy,
+    ];
+    let mut inputs = vec![
+        (v.x, Lane::Each(xs)),
+        (v.y, Lane::Each(ys)),
+        (v.rad, Lane::Each(rads)),
+        (v.ang, Lane::Each(angs)),
+    ];
+    inputs.extend(
+        motion
+            .iter()
+            .zip(frame)
+            .map(|(m, f)| (*m, Lane::All(l.pf.ctx.get(f)))),
+    );
+    pp.ctx
+        .run_lanes(&prog, row_len * rows, &inputs, &motion, |lane, m| {
+            let (row_pm, x) = (lane / row_len, lane % row_len);
+            let n = g.index(x as u32, g.gy() - row_pm as u32);
+            let f = |i: usize| m[i] as f32;
+            out[n] = VertexVars {
+                zoom: f(0),
+                zoomexp: f(1),
+                rot: f(2),
+                warp: f(3),
+                cx: f(4),
+                cy: f(5),
+                dx: f(6),
+                dy: f(7),
+                sx: f(8),
+                sy: f(9),
+            };
+        });
+    pp.prog = Some(prog);
 }
 
 #[cfg(test)]

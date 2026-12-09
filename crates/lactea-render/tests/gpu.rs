@@ -1026,3 +1026,107 @@ fn absurd_gamma_is_bounded_and_saturates() {
         );
     }
 }
+
+/// Renderer with a warp shader and a composite shader that samples blur, so a frame runs every kind of pass.
+fn shader_renderer(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32) -> Renderer {
+    let mut r = Renderer::new(device, queue, cfg(w, h)).unwrap();
+    let warp = ShaderInterface {
+        textures: vec![binding(
+            "sampler_fw_main",
+            TexSource::Main,
+            TexDim::D2,
+            Address::Clamp,
+        )],
+        texsize_slots: vec![TexSource::Main],
+        max_blur_level: 0,
+    };
+    r.set_warp_shader(Some(CompiledShader {
+        wgsl: tex_shader_wgsl(
+            "return vec4<f32>(textureSample(t0, s0, in.uv.xy).rgb * 0.98 + vec3<f32>(mx.mouse.x, 0.0, 0.0), 1.0);",
+            "@group(1) @binding(1) var t0: texture_2d<f32>;\n@group(1) @binding(2) var s0: sampler;",
+        ),
+        interface: warp,
+        folds: Vec::new(),
+    }))
+    .unwrap();
+    let comp = ShaderInterface {
+        textures: vec![
+            binding("sampler_main", TexSource::Main, TexDim::D2, Address::Clamp),
+            binding(
+                "sampler_blur1",
+                TexSource::Blur(1),
+                TexDim::D2,
+                Address::Clamp,
+            ),
+        ],
+        texsize_slots: vec![TexSource::Main],
+        max_blur_level: 1,
+    };
+    r.set_comp_shader(Some(CompiledShader {
+        wgsl: tex_shader_wgsl(
+            "return vec4<f32>(textureSample(t0, s0, in.uv.xy).rgb * 0.5 + textureSample(t1, s1, in.uv.xy).rgb * 0.5 + vec3<f32>(0.0, mu.c[2].x * 0.01, 0.0), 1.0);",
+            "@group(1) @binding(1) var t0: texture_2d<f32>;\n@group(1) @binding(2) var s0: sampler;\n@group(1) @binding(3) var t1: texture_2d<f32>;\n@group(1) @binding(4) var s1: sampler;",
+        ),
+        interface: comp,
+        folds: Vec::new(),
+    }))
+    .unwrap();
+    r
+}
+
+/// `busy_input` with shader uniforms that change every frame.
+fn moving_input(frame: u32) -> FrameInput {
+    let mut f = busy_input(frame);
+    f.ext.mouse = [frame as f32 * 0.05, 0.0, 0.0, 0.0];
+    f
+}
+
+/// Frames whose uniforms and vertices change every frame reuse the renderer's upload buffers and bind groups
+/// instead of creating new ones (creating and freeing them cost a quarter of a frame's CPU time).
+#[test]
+fn steady_frames_create_no_buffers_or_bind_groups() {
+    let (device, queue) = gpu_or_skip!();
+    let (w, h) = (64, 48);
+    let mut r = shader_renderer(&device, &queue, w, h);
+    let (_t, view) = target(&device, w, h, wgpu::TextureFormat::Rgba8Unorm);
+    for n in 0..4 {
+        render(&mut r, &device, &queue, &moving_input(n), &view);
+    }
+    let warm = r.frame_objects_created();
+    assert!(warm > 0);
+    for n in 4..12 {
+        render(&mut r, &device, &queue, &moving_input(n), &view);
+    }
+    assert_eq!(r.frame_objects_created(), warm);
+}
+
+/// Several frames recorded into one encoder each read their own uploads, so they draw what the same frames draw
+/// when every one is submitted on its own.
+#[test]
+fn frames_in_one_encoder_read_their_own_uploads() {
+    let (device, queue) = gpu_or_skip!();
+    let (w, h) = (64, 48);
+    let (_ta, va) = target(&device, w, h, wgpu::TextureFormat::Rgba8Unorm);
+    let mut alone = shader_renderer(&device, &queue, w, h);
+    for n in 0..6 {
+        render(&mut alone, &device, &queue, &moving_input(n), &va);
+    }
+    let (_tb, vb) = target(&device, w, h, wgpu::TextureFormat::Rgba8Unorm);
+    let mut batched = shader_renderer(&device, &queue, w, h);
+    for first in [0, 2, 4] {
+        let mut enc = device.create_command_encoder(&Default::default());
+        for n in first..first + 2 {
+            batched
+                .render_frame(&mut enc, &moving_input(n), &vb)
+                .unwrap();
+        }
+        queue.submit(Some(enc.finish()));
+    }
+    for s in [Stage::Main, Stage::Final] {
+        assert_eq!(
+            alone.read_stage(s).unwrap().2,
+            batched.read_stage(s).unwrap().2,
+            "{s:?}"
+        );
+    }
+}

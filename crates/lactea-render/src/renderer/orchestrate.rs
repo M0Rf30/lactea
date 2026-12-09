@@ -14,6 +14,18 @@ impl Renderer {
         target: Option<&wgpu::TextureView>,
     ) -> Result<(), RenderError> {
         self.check_input(input)?;
+        self.record_frame(encoder, input, target);
+        // the uploads' staging memory must be unmapped before the host submits the encoder
+        self.uploads.get_mut().finish(encoder);
+        Ok(())
+    }
+
+    fn record_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &FrameInput,
+        target: Option<&wgpu::TextureView>,
+    ) {
         // before any pass is recorded: every shader of this frame (and of the old state of a blend) reads the new FFT
         if let Some(fft) = &input.ext.fft
             && !self.rules.md2_shader_inputs
@@ -453,6 +465,5 @@ impl Renderer {
         }
         self.main_idx = next_i;
         self.frames_since_resize += 1;
-        Ok(())
     }
 }

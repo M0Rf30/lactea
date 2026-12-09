@@ -15,17 +15,12 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         fft: &[f32; FFT_BINS],
     ) {
-        let staging = buffer_init(
-            &self.device,
-            "fft",
-            fft.as_slice(),
-            wgpu::BufferUsages::COPY_SRC,
-        );
+        let (staging, offset) = self.uploads.borrow_mut().stage(fft.as_slice());
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
                 buffer: &staging,
                 layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
+                    offset,
                     bytes_per_row: Some(FFT_BINS as u32 * 4),
                     rows_per_image: Some(1),
                 },
@@ -56,12 +51,7 @@ impl Renderer {
             return;
         };
         let texels = data.texels();
-        let staging = buffer_init(
-            &self.device,
-            "beatdrop",
-            texels.as_slice(),
-            wgpu::BufferUsages::COPY_SRC,
-        );
+        let (staging, base) = self.uploads.borrow_mut().stage(texels.as_slice());
         let copy = |encoder: &mut wgpu::CommandEncoder,
                     tex: &Tex,
                     first_texel: usize,
@@ -71,7 +61,7 @@ impl Renderer {
                 wgpu::TexelCopyBufferInfo {
                     buffer: &staging,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset: (first_texel * 4) as u64,
+                        offset: base + (first_texel * 4) as u64,
                         // the pitch of a copy of several rows must be a multiple of 256 bytes; one row has none
                         bytes_per_row: (rows > 1).then_some(tex.w * 4),
                         rows_per_image: (rows > 1).then_some(rows),
@@ -114,10 +104,10 @@ impl Renderer {
         view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tex"),
-            layout: &self.pipes.bgl_tex,
-            entries: &[
+        self.bind_group(
+            "tex",
+            &self.pipes.bgl_tex,
+            &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(view),
@@ -127,7 +117,46 @@ impl Renderer {
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
-        })
+        )
+    }
+
+    /// A bind group over `entries`, cached across frames ([`Uploads::bind_group`]).
+    pub(super) fn bind_group(
+        &self,
+        label: &str,
+        layout: &wgpu::BindGroupLayout,
+        entries: &[wgpu::BindGroupEntry<'_>],
+    ) -> wgpu::BindGroup {
+        self.uploads.borrow_mut().bind_group(label, layout, entries)
+    }
+
+    /// Record `data` into `slot`'s buffer for the next pass ([`Uploads::write`]).
+    pub(super) fn upload<T: bytemuck::Pod>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: Slot,
+        data: &[T],
+    ) -> uploads::Uploaded {
+        self.uploads.borrow_mut().write(encoder, slot, data)
+    }
+
+    /// Vertex data of a batch: in `slot`'s buffer, or in buffers of its own when it needs several ([`Chunked`]) or is
+    /// too large to keep around ([`uploads::MAX_SLOT_BYTES`]).
+    fn upload_chunked<T: bytemuck::Pod>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: Slot,
+        label: &str,
+        data: &[T],
+    ) -> Chunked {
+        let bytes = std::mem::size_of_val(data) as u64;
+        if data.is_empty() || bytes > uploads::MAX_SLOT_BYTES.min(self.max_buffer_bytes) {
+            return Chunked::new(&self.device, label, data, self.max_buffer_bytes);
+        }
+        Chunked {
+            bufs: vec![self.upload(encoder, slot, data)],
+            stride: data.len() as u64,
+        }
     }
 
     /// Execute a fixed-function batch in one render pass.
@@ -165,40 +194,27 @@ impl Renderer {
         leak_bg: Option<&wgpu::BindGroup>,
         label: &str,
     ) {
-        let max = self.max_buffer_bytes;
         let cmds = &batch.cmds[cmds];
         // upload and bind only what these commands draw (a batch is often one kind, and a range of it fewer still)
         let uses = |f: fn(Kind) -> bool| cmds.iter().any(|c| f(c.0));
-        let wf_buf = Chunked::new(
-            &self.device,
-            "wf",
-            if uses(|k| matches!(k, Kind::Flat)) {
-                &batch.wf
-            } else {
-                &[]
-            },
-            max,
-        );
-        let mesh_buf = Chunked::new(
-            &self.device,
-            "mesh",
-            if uses(|k| matches!(k, Kind::Tex | Kind::TexLeak | Kind::TexImage(_))) {
-                &batch.mesh
-            } else {
-                &[]
-            },
-            max,
-        );
-        let stroke_buf = Chunked::new(
-            &self.device,
-            "stroke",
-            if uses(|k| matches!(k, Kind::Stroke)) {
-                &batch.strokes
-            } else {
-                &[]
-            },
-            max,
-        );
+        let wf: &[_] = if uses(|k| matches!(k, Kind::Flat)) {
+            &batch.wf
+        } else {
+            &[]
+        };
+        let mesh: &[_] = if uses(|k| matches!(k, Kind::Tex | Kind::TexLeak | Kind::TexImage(_))) {
+            &batch.mesh
+        } else {
+            &[]
+        };
+        let strokes: &[_] = if uses(|k| matches!(k, Kind::Stroke)) {
+            &batch.strokes
+        } else {
+            &[]
+        };
+        let wf_buf = self.upload_chunked(encoder, Slot::BatchFlat, "wf", wf);
+        let mesh_buf = self.upload_chunked(encoder, Slot::BatchMesh, "mesh", mesh);
+        let stroke_buf = self.upload_chunked(encoder, Slot::BatchStroke, "stroke", strokes);
         // `image=` textures: projectM's built-in noise textures by name, else the user texture (a 1x1 black
         // placeholder when the host had none, like projectM's `TextureManager` placeholder) with the sampler its
         // prefix asks for (no mip chain: filter only)
@@ -282,7 +298,7 @@ impl Renderer {
                 }
             };
             for (k, first, n) in chunk_pieces(start, count, unit, buf.stride) {
-                pass.set_vertex_buffer(0, buf.bufs[k].slice(..));
+                pass.set_vertex_buffer(0, buf.bufs[k].slice());
                 if instanced {
                     // four quads (one per pixel parity class) per segment, see `shaders::STROKE_SRC`
                     pass.draw(0..24, first..first + n);
@@ -337,21 +353,20 @@ impl Renderer {
         }
     }
 
-    pub(super) fn warp_vs_bind_group(&self, vu: &WarpVsUniforms) -> wgpu::BindGroup {
-        let buf = buffer_init(
-            &self.device,
+    pub(super) fn warp_vs_bind_group(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        vu: &WarpVsUniforms,
+    ) -> wgpu::BindGroup {
+        let buf = self.upload(encoder, Slot::WarpVs, std::slice::from_ref(vu));
+        self.bind_group(
             "warp_vs",
-            std::slice::from_ref(vu),
-            wgpu::BufferUsages::UNIFORM,
-        );
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("warp_vs"),
-            layout: &self.pipes.bgl_warp_vs,
-            entries: &[wgpu::BindGroupEntry {
+            &self.pipes.bgl_warp_vs,
+            &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: buf.as_entire_binding(),
+                resource: buf.binding(),
             }],
-        })
+        )
     }
 
     /// `WarpedBlit_NoShaders` with the GPU vertex stage: `next = prev(uv) * decay`.
@@ -365,13 +380,8 @@ impl Renderer {
         target: &wgpu::TextureView,
     ) {
         let tex_bg = self.tex_bind_group(src, samp);
-        let vs_bg = self.warp_vs_bind_group(vu);
-        let vb = buffer_init(
-            &self.device,
-            "warp verts",
-            verts,
-            wgpu::BufferUsages::VERTEX,
-        );
+        let vs_bg = self.warp_vs_bind_group(encoder, vu);
+        let vb = self.upload(encoder, Slot::PassVerts, verts);
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("warp (no shader, gpu uv)"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -388,7 +398,7 @@ impl Renderer {
         rp.set_pipeline(&self.pipes.warp_tex[&self.rules.main_alpha]);
         rp.set_bind_group(0, &tex_bg, &[]);
         rp.set_bind_group(1, &vs_bg, &[]);
-        rp.set_vertex_buffer(0, vb.slice(..));
+        rp.set_vertex_buffer(0, vb.slice());
         if let Some((ib, n)) = &self.warp_indices {
             rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             rp.draw_indexed(0..*n, 0, 0..1);
@@ -440,32 +450,26 @@ impl Renderer {
         label: &str,
         warp_wrap: Option<Address>,
     ) {
-        let mu_buf = buffer_init(
-            &self.device,
-            "mu",
-            std::slice::from_ref(mu),
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let mx_buf = buffer_init(
-            &self.device,
-            "mx",
+        let mu_buf = self.upload(encoder, Slot::Milk, std::slice::from_ref(mu));
+        let mx_buf = self.upload(
+            encoder,
+            Slot::MilkExt,
             std::slice::from_ref(&ext.uniforms()),
-            wgpu::BufferUsages::UNIFORM,
         );
-        let bg0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mu"),
-            layout: &self.pipes.bgl_mu,
-            entries: &[
+        let bg0 = self.bind_group(
+            "mu",
+            &self.pipes.bgl_mu,
+            &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: mu_buf.as_entire_binding(),
+                    resource: mu_buf.binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: BINDING_MILK_EXT,
-                    resource: mx_buf.as_entire_binding(),
+                    resource: mx_buf.binding(),
                 },
             ],
-        });
+        );
 
         let mut pu = PassUniforms::default();
         for (i, src) in pass
@@ -477,16 +481,11 @@ impl Renderer {
         {
             pu.texsize[i] = self.texsize_of(src, user_tex);
         }
-        let pu_buf = buffer_init(
-            &self.device,
-            "pu",
-            std::slice::from_ref(&pu),
-            wgpu::BufferUsages::UNIFORM,
-        );
+        let pu_buf = self.upload(encoder, Slot::Pass, std::slice::from_ref(&pu));
 
         let mut entries: Vec<wgpu::BindGroupEntry> = vec![wgpu::BindGroupEntry {
             binding: lactea_abi::BINDING_PASS_UNIFORMS,
-            resource: pu_buf.as_entire_binding(),
+            resource: pu_buf.binding(),
         }];
         // projectM `WarpedBlit`: the per-frame `wrap` sampler replaces the one of the first `main` descriptor.
         let wrap_slot = warp_wrap.and_then(|_| {
@@ -551,22 +550,14 @@ impl Renderer {
                 )),
             });
         }
-        let bg1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pass"),
-            layout: &pass.pass_bgl,
-            entries: &entries,
-        });
+        let bg1 = self.bind_group("pass", &pass.pass_bgl, &entries);
 
         let (vb, count, vs_bg) = match &verts {
-            PassVerts::Mesh(v) => (
-                buffer_init(&self.device, "verts", v, wgpu::BufferUsages::VERTEX),
-                v.len(),
-                None,
-            ),
+            PassVerts::Mesh(v) => (self.upload(encoder, Slot::PassVerts, v), v.len(), None),
             PassVerts::Warp(v, vu) => (
-                buffer_init(&self.device, "warp verts", v, wgpu::BufferUsages::VERTEX),
+                self.upload(encoder, Slot::PassVerts, v),
                 v.len(),
-                Some(self.warp_vs_bind_group(vu)),
+                Some(self.warp_vs_bind_group(encoder, vu)),
             ),
         };
         // never read: a tiled GPU need not write it out to memory
@@ -619,7 +610,7 @@ impl Renderer {
         }
         rp.set_bind_group(0, &bg0, &[]);
         rp.set_bind_group(1, &bg1, &[]);
-        rp.set_vertex_buffer(0, vb.slice(..));
+        rp.set_vertex_buffer(0, vb.slice());
         match (&verts, &self.warp_indices) {
             (PassVerts::Mesh(_), _) => rp.draw(0..count as u32, 0..1),
             (PassVerts::Warp(..), Some((ib, n))) => {
@@ -960,20 +951,14 @@ impl Renderer {
                     [vt.w_div, 1.0, 0.0, 5.0]
                 };
             }
-            let make = || {
-                let ub = buffer_init(
-                    &self.device,
-                    "blur params",
-                    std::slice::from_ref(&p),
-                    wgpu::BufferUsages::UNIFORM,
-                );
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("blur"),
-                    layout: &self.pipes.bgl_blur,
-                    entries: &[
+            let make = |params: wgpu::BindingResource<'_>| {
+                self.bind_group(
+                    "blur",
+                    &self.pipes.bgl_blur,
+                    &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: ub.as_entire_binding(),
+                            resource: params,
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -984,12 +969,14 @@ impl Renderer {
                             resource: wgpu::BindingResource::Sampler(clamp_linear),
                         },
                     ],
-                })
+                )
             };
-            // Pass 0 reads the caller's source image; every later pass reads `blur[i - 1]`, so its bind group
-            // only changes with the uniform values (constant unless the preset's blur settings move).
+            // Pass 0 reads the caller's source image and the frame's blur range; every later pass reads
+            // `blur[i - 1]`, so its bind group only changes with the uniform values (constant unless the preset's
+            // blur settings move) and keeps a buffer of its own.
             let bg = if i == 0 {
-                make()
+                let ub = self.upload(encoder, Slot::Blur, std::slice::from_ref(&p));
+                make(ub.binding())
             } else {
                 let mut cache = self.blur_bg.borrow_mut();
                 if cache.len() <= i {
@@ -998,7 +985,13 @@ impl Renderer {
                 match &cache[i] {
                     Some((key, bg)) if *key == p => bg.clone(),
                     _ => {
-                        let bg = make();
+                        let ub = buffer_init(
+                            &self.device,
+                            "blur params",
+                            std::slice::from_ref(&p),
+                            wgpu::BufferUsages::UNIFORM,
+                        );
+                        let bg = make(ub.as_entire_binding());
                         cache[i] = Some((p, bg.clone()));
                         bg
                     }

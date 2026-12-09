@@ -1,6 +1,7 @@
 //! Public API: [`Context`], [`Var`], [`Program`], [`CompileError`].
 
 use crate::fast::FNode;
+use crate::lanes::{LaneState, Plan};
 use crate::memory::{GlobalMemory, LocalMem};
 use crate::ns::Dialect;
 use crate::tree::Loc;
@@ -14,7 +15,7 @@ static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Handle to a variable of one [`Context`]: a direct slot, resolved once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Var(u32);
+pub struct Var(pub(crate) u32);
 
 const REG_FLAG: u32 = 0x8000_0000;
 
@@ -67,6 +68,8 @@ impl std::error::Error for CompileError {}
 /// checks the owning context's id and panics on a mismatch.
 pub struct Program {
     pub(crate) root: Option<FNode>,
+    /// `Some` if [`Context::run_lanes`] may evaluate the program lane-parallel.
+    pub(crate) plan: Option<Plan>,
     pub(crate) nscratch: u32,
     pub(crate) ctx_id: u64,
 }
@@ -74,6 +77,10 @@ pub struct Program {
 impl Program {
     pub(crate) fn new(root: Option<FNode>, nscratch: u32, ctx_id: u64) -> Self {
         Program {
+            plan: match &root {
+                Some(r) => Plan::of(r),
+                None => Some(Plan::default()),
+            },
             root,
             nscratch,
             ctx_id,
@@ -109,6 +116,8 @@ pub struct Context {
     pub(crate) max_depth: u32,
     /// Loop iterations left in the current run (see `eval::LOOP_BUDGET`).
     pub(crate) loop_budget: i64,
+    /// Columns of [`run_lanes`](Self::run_lanes), allocated by its first lane-parallel run.
+    pub(crate) lanes: Option<LaneState>,
 }
 
 impl Context {
@@ -126,6 +135,7 @@ impl Context {
             mem: LocalMem::new(),
             max_depth,
             loop_budget: crate::eval::LOOP_BUDGET,
+            lanes: None,
         }
     }
 

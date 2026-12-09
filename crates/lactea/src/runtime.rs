@@ -271,6 +271,8 @@ pub struct PerPixel {
     pub prog: Option<Program>,
     /// BeatDrop's mouse / key variables, registered by [`PerPixel::extend_md2_inputs`].
     pub host: Option<crate::vars::HostVars>,
+    /// `x`, `y`, `rad`, `ang` of every vertex in evaluation order (kept to reuse the allocation).
+    pub lanes: [Vec<f64>; 4],
 }
 
 impl PerPixel {
@@ -283,6 +285,7 @@ impl PerPixel {
             v,
             prog: None,
             host: None,
+            lanes: Default::default(),
         }
     }
 

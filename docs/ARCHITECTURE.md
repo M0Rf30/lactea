@@ -20,7 +20,7 @@ lactea itself is `MIT OR Apache-2.0`.
 | Crate | Responsibility | Depends on |
 |---|---|---|
 | `lactea-abi` | Frozen contract: `MilkUniforms` (= `include.fx` registers), WGSL prelude, bind layout, `MeshVertex`, `ShaderInterface`, `RunConfig`, `pcm_range`, dump layout; `serde` is an optional feature (enabled by `lactea-cli` and `lactea-compare` for the dump types) | — |
-| `lactea-eel` | ns-eel2 language (projectm-eval semantics, f64), compile once / run many, pre-resolved var handles, shared gmegabuf | — |
+| `lactea-eel` | ns-eel2 language (projectm-eval semantics, f64), compile once / run many, pre-resolved var handles, shared gmegabuf, lane-parallel runs over mesh vertices / wave points (`run_lanes`) | — |
 | `lactea-jpeg` | JPEG decoder reproducing `stb_image` output byte for byte (projectM's texture decoder); the only JPEG decoder in the tree | — |
 | `lactea-eel-oracle` | projectm-eval via `cc`; differential + fuzz tests (publish = false) | eel |
 | `lactea-preset` | `.milk` parser with MD2 key/default/version/code-joining semantics; serializer | — |

@@ -1,15 +1,16 @@
 //! `cargo bench -p lactea-eel-oracle` : ns per evaluation of representative MilkDrop programs,
-//! lactea-eel vs projectm-eval (C interpreter).
+//! lactea-eel (one run per point, and `Context::run_lanes` over all points of a frame) vs
+//! projectm-eval (C interpreter).
 //!
 //! Per-vertex scenario: 49*37 mesh points x 600 frames = 1,087,800 evaluations; every
-//! evaluation sets x/y/rad/ang (like the engine does per vertex), runs the program and reads
-//! back the outputs.  Both sides use pre-resolved variable handles.
+//! evaluation sets x/y/rad/ang and the ten motion variables (like the engine does per vertex), runs
+//! the program and reads back the outputs.  Both sides use pre-resolved variable handles.
 //! Unix only: CPU time comes from `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`.
 
 #[cfg(not(unix))]
 compile_error!("eval_bench needs a Unix target (clock_gettime thread CPU time)");
 
-use lactea_eel::{Context, GlobalMemory};
+use lactea_eel::{Context, GlobalMemory, Lane};
 use lactea_eel_oracle::{OracleContext, OracleGlobals};
 use std::hint::black_box;
 use std::sync::Arc;
@@ -62,46 +63,31 @@ rot = rot + t * 0.001 + sin(y * 6) * 0.0005;
 
 struct Result {
     ns_rust: f64,
+    ns_lanes: f64,
+    lane_parallel: bool,
     ns_c: f64,
     checksum_equal: bool,
 }
 
+/// The motion variables the engine resets to the per-frame values before every vertex.
+const MOTION: [(&str, f64); 10] = [
+    ("zoom", 1.0),
+    ("zoomexp", 1.0),
+    ("rot", 0.0),
+    ("warp", 0.0),
+    ("cx", 0.5),
+    ("cy", 0.5),
+    ("dx", 0.0),
+    ("dy", 0.0),
+    ("sx", 1.0),
+    ("sy", 1.0),
+];
+/// Outputs summed into the checksum.
+const SUMMED: [&str; 4] = ["zoom", "rot", "dx", "dy"];
+const POINT: [&str; 4] = ["x", "y", "rad", "ang"];
+
 fn bench(code: &str) -> Result {
-    // --- Rust
-    let mut rctx = Context::new(Arc::new(GlobalMemory::new()));
-    let (x, y, rad, ang, time) = (
-        rctx.var("x"),
-        rctx.var("y"),
-        rctx.var("rad"),
-        rctx.var("ang"),
-        rctx.var("time"),
-    );
-    let (zoom, rot, dx, dy) = (
-        rctx.var("zoom"),
-        rctx.var("rot"),
-        rctx.var("dx"),
-        rctx.var("dy"),
-    );
-    let prog = rctx.compile(code).expect("rust compile");
-
-    // --- C
-    let mut cctx = OracleContext::new(OracleGlobals::new());
-    let cprog = cctx.compile(code).expect("C compile");
-    let (cx, cy, crad, cang, ctime) = (
-        cctx.handle("x"),
-        cctx.handle("y"),
-        cctx.handle("rad"),
-        cctx.handle("ang"),
-        cctx.handle("time"),
-    );
-    let (czoom, crot, cdx, cdy) = (
-        cctx.handle("zoom"),
-        cctx.handle("rot"),
-        cctx.handle("dx"),
-        cctx.handle("dy"),
-    );
-
-    // precomputed per-vertex inputs (same for both)
+    // precomputed per-vertex inputs (same for all)
     let mut pts = Vec::with_capacity(GX * GY);
     for j in 0..GY {
         for i in 0..GX {
@@ -109,54 +95,86 @@ fn bench(code: &str) -> Result {
             let py = j as f64 / (GY - 1) as f64;
             let (dxp, dyp) = (px - 0.5, py - 0.5);
             let r = (dxp * dxp + dyp * dyp).sqrt() * 2f64.sqrt();
-            pts.push((px, py, r, dyp.atan2(dxp)));
+            pts.push([px, py, r, dyp.atan2(dxp)]);
         }
     }
+    let cols: [Vec<f64>; 4] = std::array::from_fn(|k| pts.iter().map(|p| p[k]).collect());
 
-    let mut best_r = f64::MAX;
-    let mut best_c = f64::MAX;
-    let mut sum_r = 0.0;
-    let mut sum_c = 0.0;
+    // --- Rust, one run per point
+    let mut rctx = Context::new(Arc::new(GlobalMemory::new()));
+    let rpoint = POINT.map(|n| rctx.var(n));
+    let rmotion = MOTION.map(|(n, v)| (rctx.var(n), v));
+    let rsum = SUMMED.map(|n| rctx.var(n));
+    let rtime = rctx.var("time");
+    let prog = rctx.compile(code).expect("rust compile");
+
+    // --- Rust, all points of a frame at once
+    let mut lctx = Context::new(Arc::new(GlobalMemory::new()));
+    let mut inputs: Vec<(_, Lane<'_>)> = POINT
+        .iter()
+        .zip(&cols)
+        .map(|(n, c)| (lctx.var(n), Lane::Each(c)))
+        .collect();
+    inputs.extend(MOTION.map(|(n, v)| (lctx.var(n), Lane::All(v))));
+    let lsum = SUMMED.map(|n| lctx.var(n));
+    let ltime = lctx.var("time");
+    let lprog = lctx.compile(code).expect("rust compile");
+    let input_vars: Vec<_> = inputs.iter().map(|(v, _)| *v).collect();
+    let lane_parallel = lctx.is_lane_parallel(&lprog, &input_vars, &lsum);
+
+    // --- C
+    let mut cctx = OracleContext::new(OracleGlobals::new());
+    let cprog = cctx.compile(code).expect("C compile");
+    let cpoint = POINT.map(|n| cctx.handle(n));
+    let cmotion = MOTION.map(|(n, v)| (cctx.handle(n), v));
+    let csum = SUMMED.map(|n| cctx.handle(n));
+    let ctime = cctx.handle("time");
+
+    let (mut best_r, mut best_l, mut best_c) = (f64::MAX, f64::MAX, f64::MAX);
+    let (mut sum_r, mut sum_l, mut sum_c) = (0.0, 0.0, 0.0);
     for _round in 0..9 {
         sum_r = 0.0;
         let t0 = cpu_now();
         for f in 0..FRAMES {
-            let t = f as f64 / 60.0;
-            rctx.set(time, t);
-            for &(px, py, r, a) in &pts {
-                rctx.set(x, px);
-                rctx.set(y, py);
-                rctx.set(rad, r);
-                rctx.set(ang, a);
-                rctx.set(zoom, 1.0);
-                rctx.set(rot, 0.0);
-                rctx.set(dx, 0.0);
-                rctx.set(dy, 0.0);
+            rctx.set(rtime, f as f64 / 60.0);
+            for p in &pts {
+                for (var, v) in rpoint.iter().zip(p) {
+                    rctx.set(*var, *v);
+                }
+                for (var, v) in &rmotion {
+                    rctx.set(*var, *v);
+                }
                 rctx.run(black_box(&prog));
-                sum_r += rctx.get(zoom) + rctx.get(rot) + rctx.get(dx) + rctx.get(dy);
+                sum_r += rsum.iter().map(|v| rctx.get(*v)).sum::<f64>();
             }
         }
         best_r = best_r.min(cpu_now() - t0);
+
+        sum_l = 0.0;
+        let t0 = cpu_now();
+        for f in 0..FRAMES {
+            lctx.set(ltime, f as f64 / 60.0);
+            lctx.run_lanes(black_box(&lprog), pts.len(), &inputs, &lsum, |_, v| {
+                sum_l += v.iter().sum::<f64>()
+            });
+        }
+        best_l = best_l.min(cpu_now() - t0);
 
         sum_c = 0.0;
         let t0 = cpu_now();
         // SAFETY: every handle was obtained from `cctx` above and `cctx` outlives this loop.
         unsafe {
             for f in 0..FRAMES {
-                let t = f as f64 / 60.0;
-                cctx.set_h(ctime, t);
-                for &(px, py, r, a) in &pts {
-                    cctx.set_h(cx, px);
-                    cctx.set_h(cy, py);
-                    cctx.set_h(crad, r);
-                    cctx.set_h(cang, a);
-                    cctx.set_h(czoom, 1.0);
-                    cctx.set_h(crot, 0.0);
-                    cctx.set_h(cdx, 0.0);
-                    cctx.set_h(cdy, 0.0);
+                cctx.set_h(ctime, f as f64 / 60.0);
+                for p in &pts {
+                    for (h, v) in cpoint.iter().zip(p) {
+                        cctx.set_h(*h, *v);
+                    }
+                    for (h, v) in &cmotion {
+                        cctx.set_h(*h, *v);
+                    }
                     cctx.run(black_box(&cprog));
-                    sum_c +=
-                        cctx.get_h(czoom) + cctx.get_h(crot) + cctx.get_h(cdx) + cctx.get_h(cdy);
+                    sum_c += csum.iter().map(|h| cctx.get_h(*h)).sum::<f64>();
                 }
             }
         }
@@ -165,8 +183,12 @@ fn bench(code: &str) -> Result {
     let n = (GX * GY * FRAMES) as f64;
     Result {
         ns_rust: best_r / n * 1e9,
+        ns_lanes: best_l / n * 1e9,
+        lane_parallel,
         ns_c: best_c / n * 1e9,
-        checksum_equal: sum_r.to_bits() == sum_c.to_bits() || (sum_r.is_nan() && sum_c.is_nan()),
+        checksum_equal: [sum_l, sum_c]
+            .iter()
+            .all(|s| s.to_bits() == sum_r.to_bits() || (s.is_nan() && sum_r.is_nan())),
     }
 }
 
@@ -179,8 +201,8 @@ fn main() {
         FRAMES
     );
     println!(
-        "{:<14} {:>14} {:>14} {:>8}  results-bitwise-equal",
-        "program", "lactea-eel", "projectm-eval", "ratio"
+        "{:<14} {:>14} {:>14} {:>14} {:>8}  results-bitwise-equal",
+        "program", "lactea-eel", "run_lanes", "projectm-eval", "ratio"
     );
     for (name, code) in [
         ("harness-only", "zoom = zoom;"),
@@ -189,13 +211,18 @@ fn main() {
         ("megabuf+loop", MEMLOOP),
     ] {
         let r = bench(code);
+        let lanes = if r.lane_parallel { "" } else { "*" };
         println!(
-            "{:<14} {:>11.1} ns {:>11.1} ns {:>7.2}x  {}",
+            "{:<14} {:>11.1} ns {:>10.1}{lanes:1} ns {:>11.1} ns {:>7.2}x  {}",
             name,
             r.ns_rust,
+            r.ns_lanes,
             r.ns_c,
             r.ns_c / r.ns_rust,
             r.checksum_equal
         );
     }
+    println!(
+        "* run_lanes went lane by lane (the program carries state from one point to the next)"
+    );
 }

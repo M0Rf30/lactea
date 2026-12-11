@@ -52,6 +52,11 @@ pollster = "1"
 cc = "1"
 insta = "1"
 proptest = "1"
+toml = { version = "1", default-features = false, features = ["std", "parse", "display", "serde"] }
+sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [profile.dev.package."*"]
 opt-level = 2

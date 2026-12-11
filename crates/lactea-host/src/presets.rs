@@ -59,6 +59,46 @@ pub fn scan_preset_files(dir: &Path, recursive: bool, milk2: bool) -> Vec<PathBu
     files
 }
 
+/// Folders where a projectM or lactea preset pack is conventionally installed, most specific
+/// first. They are candidates: the caller keeps the ones that exist.
+///
+/// On Linux and the BSDs that is `lactea/presets` and `projectM/presets` below every entry of
+/// `$XDG_DATA_DIRS` (default `/usr/local/share:/usr/share`; a Flatpak puts `/app/share` there, so a
+/// bundled pack is found), then the fixed projectM locations. macOS adds the Homebrew prefix.
+/// Windows has no convention, so the list is empty and the host must be given a folder.
+pub fn system_preset_dirs() -> Vec<PathBuf> {
+    system_preset_dirs_in(std::env::var_os("XDG_DATA_DIRS").as_deref())
+}
+
+fn system_preset_dirs_in(xdg_data_dirs: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        return dirs;
+    }
+    let mut add = |d: PathBuf| {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    if cfg!(not(target_vendor = "apple")) {
+        let xdg = xdg_data_dirs.filter(|v| !v.is_empty());
+        let xdg = xdg.unwrap_or(std::ffi::OsStr::new("/usr/local/share:/usr/share"));
+        // Relative entries are invalid per the XDG spec and would depend on the working directory.
+        for base in std::env::split_paths(xdg).filter(|p| p.is_absolute()) {
+            add(base.join("lactea/presets"));
+            add(base.join("projectM/presets"));
+        }
+    }
+    for fixed in [
+        "/usr/share/projectM/presets",
+        "/usr/local/share/projectM/presets",
+        "/opt/homebrew/share/projectM/presets",
+    ] {
+        add(PathBuf::from(fixed));
+    }
+    dirs
+}
+
 /// Directory scanning for [`Playlist`] (the library crate cannot touch the filesystem).
 pub trait PlaylistFs {
     /// `projectm_playlist_add_path`: appends the presets [`scan_presets`] finds in `dir`, in sorted
@@ -124,6 +164,35 @@ mod tests {
                     .replace('\\', "/")
             })
             .collect()
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn system_dirs_follow_xdg_data_dirs() {
+        use std::ffi::OsStr;
+        let dirs = system_preset_dirs_in(Some(OsStr::new("/app/share:rel/share:/usr/share")));
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(
+            dirs,
+            [
+                p("/app/share/lactea/presets"),
+                p("/app/share/projectM/presets"),
+                p("/usr/share/lactea/presets"),
+                // listed once although the fixed list names it too
+                p("/usr/share/projectM/presets"),
+                p("/usr/local/share/projectM/presets"),
+                p("/opt/homebrew/share/projectM/presets"),
+            ]
+        );
+        // unset and empty both mean the spec's default
+        assert_eq!(
+            system_preset_dirs_in(None),
+            system_preset_dirs_in(Some(OsStr::new("")))
+        );
+        assert_eq!(
+            system_preset_dirs_in(None)[0],
+            p("/usr/local/share/lactea/presets")
+        );
     }
 
     #[test]

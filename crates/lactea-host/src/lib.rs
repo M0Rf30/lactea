@@ -2,11 +2,13 @@
 //! The engine crates never touch the filesystem or open a GPU; the hosts do, and they all need the
 //! same pieces: a directory-backed [`lactea::TextureProvider`], image decoding, headless GPU setup,
 //! frame read-back ([`readback`]), running on the host's own Vulkan or Metal device (`vulkan`,
-//! `metal`) and a WAV reader.
+//! `metal`), a WAV reader and, with the `packs` feature, downloadable preset packs ([`packs`]).
 
 pub mod gpu;
 #[cfg(target_vendor = "apple")]
 pub mod metal;
+#[cfg(feature = "packs")]
+pub mod packs;
 pub mod presets;
 pub mod readback;
 pub mod textures;
@@ -14,6 +16,8 @@ pub mod textures;
 pub mod vulkan;
 pub mod wav;
 
-pub use presets::{PlaylistFs, is_preset_file, scan_preset_files, scan_presets};
+pub use presets::{
+    PlaylistFs, is_preset_file, scan_preset_files, scan_presets, system_preset_dirs,
+};
 pub use readback::FrameReader;
 pub use textures::{DirTextures, TEXTURE_EXTENSIONS, decode_file, decode_image, decode_media};

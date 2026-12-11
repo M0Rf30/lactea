@@ -5,21 +5,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Directories where a projectM preset pack is usually installed, in the order they are tried.
-/// The first one that exists is the default for `--dir`. Windows has no conventional location, so
-/// the preset directory must be passed explicitly there.
-pub(crate) fn default_preset_dirs() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &[]
-    } else {
-        &[
-            "/usr/share/projectM/presets",
-            "/usr/local/share/projectM/presets",
-            "/opt/homebrew/share/projectM/presets",
-        ]
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct PresetEntry {
     pub path: PathBuf,

@@ -25,6 +25,8 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "MPL-2.0",
+    # webpki-roots (root certificates of `UreqFetch`, feature `packs-ureq`).
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 

@@ -91,3 +91,95 @@ homepage = "https://github.com/projectM-visualizer/presets-en-d"
 size = 2396920
 presets = ""
 textures = ["MD Episode 2 - out of Da club into da head/Textures"]
+
+[[packs]]
+id = "rpi5-fast"
+name = "Raspberry Pi 5 presets"
+description = "About 8,000 MilkDrop 2 presets from Cream of the Crop, Isosceles mashups, BLTC and En D that ran at 24 FPS or more on a Raspberry Pi 5, with textures."
+repo = "mickabrig7/projectM-presets-rpi5"
+rev = "60eaf82081cd247c466829a47713eeb19dc0d1fa"
+sha256 = "c610da61f1b3940d7ad10695c755be07a484db5905bef5caedc93773e6107388"
+license = "Custom: no license, presumed public domain (see LICENSE.md in the repository)"
+homepage = "https://github.com/mickabrig7/projectM-presets-rpi5"
+size = 12597751
+presets = ["presets"]
+textures = ["textures"]
+
+[[packs]]
+id = "flexi"
+name = "Flexi presets"
+description = "About 3,000 MilkDrop 2 presets collected from around the web, many by Flexi and Geiss."
+repo = "LeetCodes/milkdrop-preset-collection"
+rev = "65ea61e0e1f73fe60eeb8d548f1fcfeec393fcfb"
+sha256 = "2f5be3260fb1d30ed8339e6845c44137c05bb8881b60db76eb6b7729843f8e76"
+license = "WTFPL"
+homepage = "https://github.com/LeetCodes/milkdrop-preset-collection"
+size = 1639437
+presets = ["Flexis Mildrop preset collection"]
+textures = []
+
+[[packs]]
+id = "winamp-edits"
+name = "Winamp preset edits"
+description = "126 edited MilkDrop 2 presets, among them a set of butterfly presets."
+repo = "Vabbajack-Sandvich/winamp-milkdrop-preset-edits-repo"
+rev = "5678e47d1af0fab570fc1da3543aaae13081418a"
+sha256 = "36e40b2d94b171acbd309944ed389b6b1a1a49d72b3fc77902716f9aeda818b3"
+license = "GPL-3.0"
+homepage = "https://github.com/Vabbajack-Sandvich/winamp-milkdrop-preset-edits-repo"
+size = 611378
+# The repository root also holds a screenshot and a .rar copy of the presets.
+presets = ["winamp-milkdrop-preset-edits"]
+textures = []
+
+[[packs]]
+id = "jarema"
+name = "Jarema presets"
+description = "11 MilkDrop 2 presets by Jarema."
+repo = "0jar/milkdrop-presets"
+rev = "e08c516fce7a0a0e30d93f6877ffe45aef981e03"
+sha256 = "99b3fd4fdcc62bf8ddc164da2a0237294f190fd2b7a8571933b945b71ba2e335"
+license = "WTFPL"
+homepage = "https://github.com/0jar/milkdrop-presets"
+size = 11975
+presets = ["Jarema"]
+textures = []
+
+[[packs]]
+id = "jtopian"
+name = "jtopian presets"
+description = "16 MilkDrop presets by jt, two of them with shaders and two blank."
+repo = "jtopian/milkdrop-presets"
+rev = "339d9729e3fe1a008572af51f66d7e017b77928c"
+sha256 = "cd4bbe8b71377d5ca9f49a531d2785db9a69b853e1cbbb353e76cfeb480c33ed"
+license = "unknown"
+homepage = "https://github.com/jtopian/milkdrop-presets"
+size = 10737
+presets = ""
+textures = []
+
+[[packs]]
+id = "van-gogh-x"
+name = "Van Gogh X"
+description = "One psychedelic MilkDrop 2 preset, Van Gogh X 6.0, by sniff81."
+repo = "sniff81/Van-Gogh-X-Milkdrop-Preset"
+rev = "bccde82b24fa0cb0a8eed0b75f1662fdbe62876e"
+sha256 = "23c261e638f02071a13a267bf02e81b3be26eb4fd8d23bba29534a4f87327bdf"
+license = "unknown"
+homepage = "https://github.com/sniff81/Van-Gogh-X-Milkdrop-Preset"
+size = 2383
+presets = ""
+textures = []
+
+[[packs]]
+id = "guurilla-bounce"
+name = "Guurilla bounce"
+description = "One MilkDrop 2 preset, guurilla - bounce."
+repo = "elllusion/milkdrop-presets"
+rev = "020775ca4850d23ef276b9d61b5e39782ea2d93e"
+sha256 = "1e189e583e5f20fd366ed0cdac63f04494e3dd2e973679f2ddb07336be21f1c7"
+license = "LGPL-3.0"
+homepage = "https://github.com/elllusion/milkdrop-presets"
+size = 5753
+presets = ""
+textures = []

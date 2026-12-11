@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-11
+
+### Added
+
+- **host:** More preset packs in the catalog ([#58](https://github.com/M0Rf30/lactea/pull/58))
+
+
 ## [0.3.4] - 2026-12-11
 
 ### Added

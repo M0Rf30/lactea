@@ -9,6 +9,8 @@
 //! fdrender ... --teacher     out/ref/starter/x      # single-step mode (see below)
 //! ```
 //!
+//! `fdrender packs ...` is a separate command: downloadable preset packs, see [`packs`].
+//!
 //! `--teacher REF` renders every frame `n` from the oracle's state: before frame `n > 0` the
 //! reference `main[n-1]` becomes the image the warp samples, the reference per-frame variables
 //! of frame `n` (incl. `q*`, `reg*`, user variables, `audio.*`), the per-shader random state
@@ -17,6 +19,7 @@
 //! frame `n` isolates one pass.
 
 mod gpu;
+mod packs;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
@@ -970,6 +973,14 @@ fn write_info(dir: &Path, v: serde_json::Value) -> Result<()> {
 }
 
 fn main() {
+    // `packs` is not a flag of the renderer, so the renderer's parser never sees it.
+    if std::env::args().nth(1).as_deref() == Some("packs") {
+        if let Err(e) = packs::run(std::env::args().skip(2)) {
+            eprintln!("fdrender packs: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = match Args::try_parse() {
         Ok(a) => a,
         Err(e) => {

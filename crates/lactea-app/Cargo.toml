@@ -24,7 +24,7 @@ gles = ["wgpu/gles"]
 
 [dependencies]
 lactea-abi = { workspace = true }
-lactea-host = { workspace = true }
+lactea-host = { workspace = true, features = ["packs-ureq"] }
 lactea = { workspace = true, optional = true }
 
 anyhow = { workspace = true }

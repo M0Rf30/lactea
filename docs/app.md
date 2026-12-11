@@ -113,8 +113,10 @@ host switches this on or off after each successful load, following the preset's 
 ```text
 --preset FILE          show FILE first (alone unless --dir is also given)
 --dir DIR              recursive *.milk / *.prjm scan (*.milk2 too under auto / milkdrop3) (repeatable); default: first existing of
+                       lactea/presets and projectM/presets below each $XDG_DATA_DIRS entry (Linux, BSD),
                        /usr/share/projectM/presets, /usr/local/share/projectM/presets,
-                       /opt/homebrew/share/projectM/presets (none on Windows: pass --dir)
+                       /opt/homebrew/share/projectM/presets (none on Windows: pass --dir), plus installed preset packs
+--no-download          never download preset packs (see "Preset packs" below)
 --duration S           auto-advance period (30; 0 = never)      --shuffle
 --transition-duration S  soft cut length (3; 0 = hard cuts)
 --auto-hard-cut N      MD3 AutoHardCutMode 0..7 (0 = off; 1..6 hard cuts, 7 composite effects; MilkDrop 3 mode only; F8 cycles)
@@ -143,6 +145,14 @@ host switches this on or off after each successful load, following the preset's 
 
 Logging: `RUST_LOG` (default `info`). `RUST_LOG=lactea=debug` adds per-second fps and audio
 stats, `RUST_LOG=lactea::level=trace` prints `epoch_ms peak frames` per frame, `lactea::title` logs every title.
+
+## Preset packs
+
+With the default preset sources (no `--preset`, no `--dir`) the app also plays the packs installed in
+`lactea/packs` of the user data directory (`fdrender packs install cream-of-the-crop`, see
+[`integration/rust.md`](integration/rust.md#preset-packs-lactea-host-feature-packs)). When there is no preset at all
+and no pack installed it downloads the default packs once (`lactea_host::packs::PackStore::ensure_defaults`,
+logged at `info`); `--no-download` turns that off. The pack texture folders join the texture search path.
 
 ## Window and GPU (`src/gfx.rs`, `src/app.rs`)
 

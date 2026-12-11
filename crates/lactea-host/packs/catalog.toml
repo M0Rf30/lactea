@@ -1,0 +1,93 @@
+# Built-in preset pack catalog (`lactea_host::packs::Catalog::builtin`).
+#
+# Every pack is a GitHub repository pinned to one commit (`rev`) and verified against the SHA-256 of
+# its codeload tarball (`https://codeload.github.com/<repo>/tar.gz/<rev>`), so a moved branch or a
+# rewritten tag can neither change nor break an install. To bump a pack: take the new commit sha,
+# download the tarball, and update `rev`, `sha256` and `size` (bytes) together.
+#
+# `presets` is the folder (or list of folders) of the archive that holds the presets ("" = the
+# archive root); `textures` lists the folders that hold textures the presets refer to; `exclude`
+# lists folders that are not installed.
+# `default = true` packs are installed on first run when a host finds no presets at all.
+
+[[packs]]
+id = "m0rf30"
+name = "M0Rf30 presets"
+description = "Original MilkDrop 2 presets with warp and comp shaders whose pictures follow the audio waveform."
+repo = "M0Rf30/projectm-presets"
+rev = "3c2c5170f4238363594f4c6bf2f4f0050ecfbc2a"
+sha256 = "fbf869a63deefa9b8ccc2754366b457c5ee7ee345a2cb5a0932955c39ea73f1d"
+license = "MIT"
+homepage = "https://github.com/M0Rf30/projectm-presets"
+size = 14240584
+# `milk2/src` holds the two halves of each double preset as plain .milk files, `tools` and
+# `previews` are development files: none of them belongs in a preset scan.
+presets = ["presets", "milk2"]
+textures = []
+exclude = ["milk2/src", "tools", "previews"]
+default = true
+
+[[packs]]
+id = "cream-of-the-crop"
+name = "Cream of the Crop"
+description = "About 9,800 of the best released MilkDrop presets, curated by ISOSCELES and sorted by theme; the default pack of projectM."
+repo = "projectM-visualizer/presets-cream-of-the-crop"
+rev = "0180df21f5e0bd39b9060cc5de420ed2f1f9e509"
+sha256 = "77ef8e527fb00343afdfb267f5a2e8d3d00430c563ca9f5ab2104fc306f5c674"
+license = "Custom: no license, presumed public domain (see LICENSE.md in the repository)"
+homepage = "https://github.com/projectM-visualizer/presets-cream-of-the-crop"
+size = 10847153
+presets = ""
+textures = []
+
+[[packs]]
+id = "milkdrop-textures"
+name = "MilkDrop texture pack"
+description = "The textures released with MilkDrop plus many more that presets use. Contains no presets: install it next to a preset pack."
+repo = "projectM-visualizer/presets-milkdrop-texture-pack"
+rev = "6368812f27bc747b517218fbf89d21d59afce4d9"
+sha256 = "6e6ea0a0363334a79cf15e5c79115e1b99a24993c4238f14d222d9eea91c52b7"
+license = "unknown"
+homepage = "https://github.com/projectM-visualizer/presets-milkdrop-texture-pack"
+size = 3465841
+presets = ""
+textures = ["textures"]
+
+[[packs]]
+id = "milkdrop-original"
+name = "Original MilkDrop presets"
+description = "The preset pack of the last official MilkDrop release (about 550 presets), without textures."
+repo = "projectM-visualizer/presets-milkdrop-original"
+rev = "e03b83e3338d8f1ed6cbcf908c719f249ef24288"
+sha256 = "7d77502c03a10bb989e69b4bb01a8e65a1710f8cc23e3b5eff73f2b54d882630"
+license = "unknown"
+homepage = "https://github.com/projectM-visualizer/presets-milkdrop-original"
+size = 634660
+presets = "Milkdrop-Original"
+textures = []
+
+[[packs]]
+id = "projectm-classic"
+name = "Classic projectM presets"
+description = "The preset collection projectM published until version 3.1.12 (about 4,200 presets)."
+repo = "projectM-visualizer/presets-projectm-classic"
+rev = "14a6244a7d32eb7e114e1a92d1cb93358cdcc54a"
+sha256 = "0c80809996327112f19dc8a94e56a2b38727b5841ff4614fd9d6568e8b8f22b0"
+license = "unknown"
+homepage = "https://github.com/projectM-visualizer/presets-projectm-classic"
+size = 4243581
+presets = ""
+textures = ["projectM", "stock", "tryptonaut"]
+
+[[packs]]
+id = "en-d"
+name = "En D presets"
+description = "About 50 presets created or remixed by En D."
+repo = "projectM-visualizer/presets-en-d"
+rev = "fff71ea81223109f3558351667eef851f2781c96"
+sha256 = "fa91e0fa4acd1d9fb6c42c50f12360ceee761826e2282c86bca6df19b2a22e0b"
+license = "Custom: no license, presumed public domain (see LICENSE.md in the repository)"
+homepage = "https://github.com/projectM-visualizer/presets-en-d"
+size = 2396920
+presets = ""
+textures = ["MD Episode 2 - out of Da club into da head/Textures"]

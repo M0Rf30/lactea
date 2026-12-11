@@ -140,10 +140,18 @@ pub struct Args {
 
     /// Preset directory, scanned recursively for *.milk (and, with --compat auto or milkdrop3, *.milk2
     /// double presets; repeatable). Default (when no --preset was given): the first existing of
+    /// lactea/presets and projectM/presets below each $XDG_DATA_DIRS entry (Linux, BSD),
     /// /usr/share/projectM/presets, /usr/local/share/projectM/presets and
-    /// /opt/homebrew/share/projectM/presets; none on Windows.
+    /// /opt/homebrew/share/projectM/presets; none on Windows. Preset packs installed with
+    /// `fdrender packs install` are added to the default list.
     #[arg(short, long, value_name = "DIR")]
     pub dir: Vec<PathBuf>,
+
+    /// Never download preset packs. Without it, a run that uses the default preset sources and
+    /// finds no preset and no installed pack downloads the default packs once (about 14 MB from
+    /// GitHub, into lactea/packs of the user data directory).
+    #[arg(long)]
+    pub no_download: bool,
 
     /// Seconds between automatic preset changes (0 = never); locked with L.
     #[arg(long, default_value_t = 30.0, value_name = "SECONDS")]

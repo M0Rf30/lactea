@@ -13,6 +13,7 @@ mod engine_vis;
 mod feed;
 mod gfx;
 mod input;
+mod packs;
 mod presets;
 mod textures;
 mod visualizer;

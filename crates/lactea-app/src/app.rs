@@ -87,7 +87,7 @@ pub struct App {
 }
 
 /// Preset list from the CLI: `--preset` first, then every `--dir` (or the first existing default
-/// directory, see [`presets::default_preset_dirs`], when neither was given).
+/// directory of [`lactea_host::system_preset_dirs`], when neither was given).
 pub(crate) fn collect_presets(args: &Args) -> Vec<PresetEntry> {
     let mut out: Vec<PresetEntry> = Vec::new();
     if let Some(p) = &args.preset {
@@ -96,9 +96,8 @@ pub(crate) fn collect_presets(args: &Args) -> Vec<PresetEntry> {
     let mut dirs = args.dir.clone();
     if dirs.is_empty() && args.preset.is_none() {
         dirs.extend(
-            presets::default_preset_dirs()
-                .iter()
-                .map(PathBuf::from)
+            lactea_host::system_preset_dirs()
+                .into_iter()
                 .find(|d| d.is_dir()),
         );
     }
@@ -154,13 +153,14 @@ fn check_inputs(args: &Args) -> Result<(), String> {
 pub fn run(args: Args) -> anyhow::Result<()> {
     args.validate().map_err(anyhow::Error::msg)?;
     check_inputs(&args).map_err(anyhow::Error::msg)?;
-    let presets_list = collect_presets(&args);
+    let mut presets_list = collect_presets(&args);
+    let pack_textures = crate::packs::add_pack_presets(&args, &mut presets_list);
     if presets_list.is_empty() && args.visualizer != VisualizerKind::Scope {
         if args.dir.is_empty() && args.preset.is_none() {
             log::warn!(
                 "no presets found (no --preset/--dir given; looked in the default directories {:?}): \
                  showing the idle preset",
-                presets::default_preset_dirs()
+                lactea_host::system_preset_dirs()
             );
         } else {
             log::warn!("no presets found: showing the idle preset");
@@ -184,7 +184,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
         Box::new(display),
     ));
-    let mut app = App::new(args, instance, presets_list, audio);
+    let mut app = App::new(args, instance, presets_list, pack_textures, audio);
     app.script = script;
     event_loop.run_app(&mut app)?;
     if let Some(e) = app.error.take() {
@@ -242,10 +242,16 @@ impl App {
         args: Args,
         instance: wgpu::Instance,
         entries: Vec<PresetEntry>,
+        pack_textures: Vec<PathBuf>,
         audio: AudioFeed,
     ) -> Self {
         let now = Instant::now();
         let mut texture_dirs = args.texture_dir.clone();
+        for d in pack_textures {
+            if !texture_dirs.contains(&d) {
+                texture_dirs.push(d);
+            }
+        }
         for d in crate::textures::default_dirs() {
             if !texture_dirs.contains(&d) {
                 texture_dirs.push(d);

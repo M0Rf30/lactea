@@ -274,6 +274,385 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// GPU rasteriser of 1-px strokes (`StrokeRaster::Emulated`): one instance per `stroke::StrokeSeg`, a quad covering
+/// every pixel whose centre is within half a pixel of the segment along its minor axis (plus half a pixel of slack),
+/// whose fragment shader lights its pixel exactly when `stroke::raster_segments` would and gives it the same colour.
+/// The quad is drawn four times (24 vertices per instance), each copy lighting one pixel parity class `(i & 1, j & 1)`:
+/// AMD RDNA blends the covered pixels of one primitive in a 2x2 quad together, and a near-opaque pixel next to a less
+/// opaque one then blends differently from the lone 1-px point of the CPU reference (`stroke_tests`).
+///
+/// The rules need products of up to 50 bits (end points up to 2^24 in 1/256 px), WGSL has 32-bit integers only:
+/// they are evaluated on two's complement 64-bit integers built from `vec2<u32>` (`x` = low word). The colour is
+/// `stroke::lerp_color`: `t` is the f64 quotient of two exact integers rounded to f32, reproduced by a bit-serial
+/// division with f64 rounding then f32 rounding, and the product is kept out of an FMA (Rust does not contract).
+pub const STROKE_SRC: &str = r#"
+struct SOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) p: vec4<i32>,
+    @location(1) @interpolate(flat) c0: vec4<f32>,
+    @location(2) @interpolate(flat) c1: vec4<f32>,
+    @location(3) @interpolate(flat) flags: u32,
+    @location(4) @interpolate(flat) parity: u32,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vi: u32,
+    @location(0) p: vec4<i32>,
+    @location(1) c0: vec4<f32>,
+    @location(2) c1: vec4<f32>,
+    @location(3) size: vec2<u32>,
+    @location(4) flags: u32,
+) -> SOut {
+    // four copies of the quad, one per pixel parity class; each is two triangles (0 1 2) (2 1 3) over the corners
+    // 0 = (start, -), 1 = (end, -), 2 = (start, +), 3 = (end, +)
+    let v = vi % 6u;
+    let along = v == 1u || v == 4u || v == 5u;
+    let side = select(-1.0, 1.0, v == 2u || v == 3u || v == 5u);
+    let a = vec2<f32>(p.xy) / 256.0;
+    let b = vec2<f32>(p.zw) / 256.0;
+    let d = b - a;
+    var q: vec2<f32>;
+    // Lit pixel centres are within 1/2 px of the segment's extent on the major axis and within 1/2 px of the line on
+    // the minor axis; the quad reaches 1 px further on both, so f32 rounding cannot drop one.
+    if abs(d.x) >= abs(d.y) {
+        let lo = select(a, b, b.x < a.x);
+        let hi = select(b, a, b.x < a.x);
+        let s = (hi.y - lo.y) / (hi.x - lo.x);
+        let e = select(lo - vec2<f32>(1.0, s), hi + vec2<f32>(1.0, s), along);
+        q = e + vec2<f32>(0.0, side);
+    } else {
+        let lo = select(a, b, b.y < a.y);
+        let hi = select(b, a, b.y < a.y);
+        let s = (hi.x - lo.x) / (hi.y - lo.y);
+        let e = select(lo - vec2<f32>(s, 1.0), hi + vec2<f32>(s, 1.0), along);
+        q = e + vec2<f32>(side, 0.0);
+    }
+    let sz = vec2<f32>(size);
+    var o: SOut;
+    o.position = vec4<f32>(q.x / sz.x * 2.0 - 1.0, 1.0 - q.y / sz.y * 2.0, 0.0, 1.0);
+    o.p = p;
+    o.c0 = c0;
+    o.c1 = c1;
+    o.flags = flags;
+    o.parity = vi / 6u;
+    return o;
+}
+
+// ---- two's complement 64-bit integers: vec2<u32>(low, high) ----
+
+fn i64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let lo = a.x + b.x;
+    return vec2<u32>(lo, a.y + b.y + select(0u, 1u, lo < a.x));
+}
+
+fn i64_neg(a: vec2<u32>) -> vec2<u32> {
+    let lo = ~a.x + 1u;
+    return vec2<u32>(lo, ~a.y + select(0u, 1u, lo == 0u));
+}
+
+fn i64_is_neg(a: vec2<u32>) -> bool {
+    return bitcast<i32>(a.y) < 0;
+}
+
+fn i64_abs(a: vec2<u32>) -> vec2<u32> {
+    return select(a, i64_neg(a), i64_is_neg(a));
+}
+
+/// a < b, signed
+fn i64_lt(a: vec2<u32>, b: vec2<u32>) -> bool {
+    let ah = bitcast<i32>(a.y);
+    let bh = bitcast<i32>(b.y);
+    return ah < bh || (ah == bh && a.x < b.x);
+}
+
+fn i64_eq(a: vec2<u32>, b: vec2<u32>) -> bool {
+    return a.x == b.x && a.y == b.y;
+}
+
+/// Exact product of two unsigned 32-bit values.
+fn u32_mul_wide(a: u32, b: u32) -> vec2<u32> {
+    let a0 = a & 0xffffu;
+    let a1 = a >> 16u;
+    let b0 = b & 0xffffu;
+    let b1 = b >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = p01 + p10;
+    let mid_carry = select(0u, 0x10000u, mid < p01);
+    let lo = p00 + (mid << 16u);
+    let hi = p11 + (mid >> 16u) + mid_carry + select(0u, 1u, lo < p00);
+    return vec2<u32>(lo, hi);
+}
+
+/// Exact product of two i32 values with |v| < 2^31.
+fn i64_mul(a: i32, b: i32) -> vec2<u32> {
+    let m = u32_mul_wide(bitcast<u32>(abs(a)), bitcast<u32>(abs(b)));
+    return select(m, i64_neg(m), (a < 0) != (b < 0));
+}
+
+// ---- unsigned 64-bit helpers of the division ----
+
+fn u64_shl1(a: vec2<u32>) -> vec2<u32> {
+    return vec2<u32>(a.x << 1u, (a.y << 1u) | (a.x >> 31u));
+}
+
+fn u64_ge(a: vec2<u32>, b: vec2<u32>) -> bool {
+    return a.y > b.y || (a.y == b.y && a.x >= b.x);
+}
+
+fn u64_sub(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    return vec2<u32>(a.x - b.x, a.y - b.y - select(0u, 1u, a.x < b.x));
+}
+
+/// `(n as f64 / d as f64) as f32` for integers `0 < n < 2^52`, `0 < d < 2^50`: the quotient rounded to 53
+/// significant bits (nearest even), then to 24 (nearest even), exactly like the CPU's double rounding.
+fn quotient_f64_f32(n: vec2<u32>, d: vec2<u32>) -> f32 {
+    var r = vec2<u32>(0u, 0u);
+    var q = vec2<u32>(0u, 0u);
+    var first = -1;
+    var bits = 0u;
+    // quotient bit `step` has weight 2^(51 - step); the first set one comes by step 101, 53 more follow
+    for (var step = 0; step < 160; step++) {
+        let k = 51 - step;
+        var nb = 0u;
+        if k >= 32 {
+            nb = (n.y >> u32(k - 32)) & 1u;
+        } else if k >= 0 {
+            nb = (n.x >> u32(k)) & 1u;
+        }
+        r = u64_shl1(r);
+        r.x = r.x | nb;
+        var qb = 0u;
+        if u64_ge(r, d) {
+            r = u64_sub(r, d);
+            qb = 1u;
+        }
+        if first < 0 && qb == 1u {
+            first = step;
+        }
+        if first >= 0 {
+            q = u64_shl1(q);
+            q.x = q.x | qb;
+            bits = bits + 1u;
+            if bits == 54u {
+                break;
+            }
+        }
+    }
+    // q: 54 significant bits, the last one is the round bit for 53; r != 0 is the sticky bit
+    var m = vec2<u32>((q.x >> 1u) | (q.y << 31u), q.y >> 1u);
+    if (q.x & 1u) == 1u && (r.x != 0u || r.y != 0u || (m.x & 1u) == 1u) {
+        m = i64_add(m, vec2<u32>(1u, 0u));
+    }
+    // 53 -> 24 bits (m may be 2^53 after the carry: then the low 29 bits are zero)
+    var m24 = (m.x >> 29u) | (m.y << 3u);
+    let rest = m.x & 0x1fffffffu;
+    if rest > 0x10000000u || (rest == 0x10000000u && (m24 & 1u) == 1u) {
+        m24 = m24 + 1u;
+    }
+    return ldexp(f32(m24), 28 - first);
+}
+
+// ---- the rules of stroke.rs ----
+
+/// `strip_segment`: does the non-smooth segment light pixel (i, j)?
+fn strip_lit(x0: i32, y0: i32, x1: i32, y1: i32, i: i32, j: i32) -> bool {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    if abs(dx) >= abs(dy) {
+        // column centre c in [lo, hi); row = floor(y(c) / 256), `ceil - 1` for a segment rising to the right.
+        // With E = num - j * den = dx (y0 - 256 j) + dy (c - x0), sign-normalised by dx:
+        // floor: 0 <= E < 256 |dx|, ceil - 1: 0 < E <= 256 |dx|.
+        let c = i * 256 + 128;
+        if c < min(x0, x1) || c >= max(x0, x1) {
+            return false;
+        }
+        let rising = dy != 0 && (dx > 0) != (dy > 0);
+        var e = i64_add(i64_mul(dx, y0 - 256 * j), i64_mul(dy, c - x0));
+        if dx < 0 {
+            e = i64_neg(e);
+        }
+        let den = i64_mul(256, abs(dx));
+        if rising {
+            return i64_lt(vec2<u32>(0u, 0u), e) && !i64_lt(den, e);
+        }
+        return !i64_is_neg(e) && i64_lt(e, den);
+    }
+    // row centre c in (lo, hi]; column = ceil(x(c) / 256) - 1: 0 < E <= 256 |dy| with
+    // E = dy (x0 - 256 i) + dx (c - y0), sign-normalised by dy
+    let c = j * 256 + 128;
+    if c <= min(y0, y1) || c > max(y0, y1) {
+        return false;
+    }
+    var e = i64_add(i64_mul(dy, x0 - 256 * i), i64_mul(dx, c - y0));
+    if dy < 0 {
+        e = i64_neg(e);
+    }
+    let den = i64_mul(256, abs(dy));
+    return i64_lt(vec2<u32>(0u, 0u), e) && !i64_lt(den, e);
+}
+
+/// n1 / d1 < n2 / d2 for d1, d2 > 0
+fn frac_lt(n1: i32, d1: i32, n2: i32, d2: i32) -> bool {
+    return i64_lt(i64_mul(n1, d2), i64_mul(n2, d1));
+}
+
+/// `in_diamond`: the pixel's diamond with its closed boundary half (upper edges and the right tip).
+fn in_diamond(ox: i32, oy: i32) -> bool {
+    let d = abs(ox) + abs(oy);
+    return d < 128 || (d == 128 && (oy < 0 || (oy == 0 && ox > 0)));
+}
+
+/// `diamond_lit`: does the smooth segment light pixel (i, j) under the diamond-exit rule?
+fn diamond_lit(x0: i32, y0: i32, x1: i32, y1: i32, i: i32, j: i32) -> bool {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let ox = x0 - (i * 256 + 128);
+    let oy = y0 - (j * 256 + 128);
+    // closed-diamond constraints a t <= b (half planes s1 (x - cx) + s2 (y - cy) <= 128); t in lo..hi as fractions
+    var has_lo = false;
+    var lo_n = 0;
+    var lo_d = 1;
+    var has_hi = false;
+    var hi_n = 0;
+    var hi_d = 1;
+    var edge = -1; // index of the half plane whose boundary line the segment lies on
+    for (var k = 0; k < 4; k++) {
+        let s1 = select(1, -1, k >= 2);
+        let s2 = select(1, -1, k == 1 || k == 3);
+        let a = s1 * dx + s2 * dy;
+        let b = 128 - (s1 * ox + s2 * oy);
+        if a == 0 {
+            if b < 0 {
+                return false;
+            }
+            if b == 0 {
+                edge = k;
+            }
+        } else {
+            let n = select(-b, b, a > 0);
+            let d = abs(a);
+            if a > 0 {
+                if !has_hi || frac_lt(n, d, hi_n, hi_d) {
+                    hi_n = n;
+                    hi_d = d;
+                    has_hi = true;
+                }
+            } else if !has_lo || frac_lt(lo_n, lo_d, n, d) {
+                lo_n = n;
+                lo_d = d;
+                has_lo = true;
+            }
+        }
+    }
+    if !has_lo || !has_hi || frac_lt(hi_n, hi_d, lo_n, lo_d) {
+        return false;
+    }
+    // closed intersection with [0, 1]
+    var tlo_n = 0;
+    var tlo_d = 1;
+    if frac_lt(0, 1, lo_n, lo_d) {
+        tlo_n = lo_n;
+        tlo_d = lo_d;
+    }
+    var thi_n = 1;
+    var thi_d = 1;
+    if frac_lt(hi_n, hi_d, 1, 1) {
+        thi_n = hi_n;
+        thi_d = hi_d;
+    }
+    if frac_lt(thi_n, thi_d, tlo_n, tlo_d) {
+        return false;
+    }
+    var intersects: bool;
+    if edge >= 0 {
+        // along the boundary: in D only on the closed upper edges, (1, -1) and (-1, -1)
+        intersects = edge == 1 || edge == 3;
+    } else if frac_lt(lo_n, lo_d, hi_n, hi_d) && frac_lt(0, 1, hi_n, hi_d) && frac_lt(lo_n, lo_d, 1, 1) {
+        intersects = true;
+    } else {
+        // tangent: the touching point belongs to D only on the closed half
+        let ex = i64_add(i64_mul(ox, tlo_d), i64_mul(tlo_n, dx));
+        let ey = i64_add(i64_mul(oy, tlo_d), i64_mul(tlo_n, dy));
+        let on_boundary = i64_eq(i64_add(i64_abs(ex), i64_abs(ey)), i64_mul(128, tlo_d));
+        let ey_zero = ey.x == 0u && ey.y == 0u;
+        intersects = on_boundary
+            && (i64_is_neg(ey) || (ey_zero && i64_lt(vec2<u32>(0u, 0u), ex)));
+    }
+    return intersects && !in_diamond(x1 - (i * 256 + 128), y1 - (j * 256 + 128));
+}
+
+// experiment: round a value in [0, 1] to the nearest f16 (ties even), as f32
+fn dbg_rte16(x: f32) -> f32 {
+    if x < 6.103515625e-05 {
+        // f16 subnormal range: multiples of 2^-24
+        return round(x * 16777216.0) / 16777216.0;
+    }
+    let b = bitcast<u32>(x);
+    let drop = 13u;
+    let half = 1u << (drop - 1u);
+    let rem = b & ((1u << drop) - 1u);
+    var r = b & ~((1u << drop) - 1u);
+    if rem > half || (rem == half && ((r >> drop) & 1u) == 1u) {
+        r = r + (1u << drop);
+    }
+    return bitcast<f32>(r);
+}
+
+@fragment
+fn fs_main(in: SOut) -> @location(0) vec4<f32> {
+    let i = i32(floor(in.position.x));
+    let j = i32(floor(in.position.y));
+    if u32(i & 1) != (in.parity & 1u) || u32(j & 1) != (in.parity >> 1u) {
+        discard;
+    }
+    let x0 = in.p.x;
+    let y0 = in.p.y;
+    let x1 = in.p.z;
+    let y1 = in.p.w;
+    var lit: bool;
+    if (in.flags & 1u) != 0u {
+        lit = diamond_lit(x0, y0, x1, y1, i, j);
+    } else {
+        lit = strip_lit(x0, y0, x1, y1, i, j);
+    }
+    if !lit {
+        discard;
+    }
+    return seg_color(in, i, j);
+}
+
+fn seg_color(in: SOut, i: i32, j: i32) -> vec4<f32> {
+    let x0 = in.p.x;
+    let y0 = in.p.y;
+    let x1 = in.p.z;
+    let y1 = in.p.w;
+    if (in.flags & 2u) != 0u {
+        return in.c0;
+    }
+    // lerp_color: t = ((px - x0) dx + (py - y0) dy) / (dx^2 + dy^2), exact integers divided in f64, then f32
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let num = i64_add(i64_mul(i * 256 + 128 - x0, dx), i64_mul(j * 256 + 128 - y0, dy));
+    let den = i64_add(i64_mul(dx, dx), i64_mul(dy, dy));
+    var t = 0.0;
+    if num.x != 0u || num.y != 0u {
+        t = quotient_f64_f32(i64_abs(num), den);
+        if i64_is_neg(num) {
+            t = -t;
+        }
+    }
+    // the flag word's top bit is always clear: OR-ing it in keeps the compiler from fusing the product into an FMA
+    let opaque_zero = vec4<u32>(in.flags & 0x80000000u);
+    let prod = bitcast<vec4<f32>>(bitcast<vec4<u32>>((in.c1 - in.c0) * t) | opaque_zero);
+    let sum = bitcast<vec4<f32>>(bitcast<vec4<u32>>(in.c0 + prod) | opaque_zero);
+    return clamp(sum, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+"#;
+
 /// Blur passes (milkdropfs.cpp `BlurPasses`, blur1_ps.fx / blur2_ps.fx). One uniform block:
 /// `c0` = source texsize + inverse, `c1` = w1..w4, `c2` = d1..d4, `c3` = (scale, bias, w_div, source offset),
 /// `c5` = (w1, w2, d1, d2), `c6` = (w_div, edge_darken_c1, c2, c3).

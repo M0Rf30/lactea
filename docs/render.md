@@ -104,12 +104,28 @@ and `GL_POINTS` (dots), width 1. On the oracle's GPU (Mesa iris) `GL_LINE_SMOOTH
 | `ov_dots` / `ov_dots_thick` | 45.59 / 20.79 | same | 100.00 |
 | `ov_mv_max` (3072 isolated GL_LINES) | 50.30 | 50.30 | 100.00 |
 
-* native Vulkan lines on Intel ANV follow the *rectangular* (thin quad) rule: identical to the quads in every probe, so (a)
-  is not exact against iris; (b) a fragment-shader emulation would need 64-bit integer arithmetic for the exact ties
-  (WGSL has none), so the exact rule is evaluated on the **CPU** (`stroke.rs`, i64 arithmetic after snapping the
-  vertices to the 1/256 pixel grid) and every lit pixel is drawn as a 1-px `PointList` vertex at its pixel centre,
-  which every GPU rasterises identically. `StrokeRaster::Emulated` is the default, `Native` and `Quads` stay
-  selectable (`RenderConfig::stroke`, `Renderer::set_stroke_raster`, `fdrender --stroke`).
+* native Vulkan lines on Intel ANV follow the *rectangular* (thin quad) rule: identical to the quads in every probe, so
+  they are not exact against iris. The exact rules are evaluated in integer arithmetic after snapping the vertices to
+  the 1/256 pixel grid (`stroke.rs`, guard-band clipping and snapping on the CPU per segment).
+  `StrokeRaster::Emulated` is the default, `Native` and `Quads` stay selectable (`RenderConfig::stroke`,
+  `Renderer::set_stroke_raster`, `fdrender --stroke`).
+* **GPU line rasteriser** (`Kind::Stroke`, `shaders::STROKE_SRC`): one instance (`stroke::StrokeSeg`, 60 bytes) per
+  segment, drawn as a quad that reaches 1 px beyond the segment on both axes (lit pixel centres are within 1/2 px);
+  the fragment shader decides its pixel with the CPU rule. The products need up to 50 bits (end points up to 2^24 in
+  1/256 px) and WGSL has 32-bit integers only, so the shader works on two's complement 64-bit integers made of two
+  `u32`. The colour is `lerp_color` bit for bit: `t` is the f64 quotient of two exact integers rounded to f32, done as a
+  bit-serial division with f64 then f32 rounding, and the product is kept out of an FMA. `stroke::raster_segments` (every
+  lit pixel a 1-px point) is the reference; `renderer/stroke_tests.rs` checks lit pixels, f32 colours and blend results
+  against it. Cost follows the segment count, not the lit pixels (Dbleja - Horizontology, 64x45 motion vectors with
+  `mv_l` 4.5: 2925 segments, 1.8 M lit pixels per frame at 1280x720).
+* **2x2 quad blending on AMD RDNA** (RADV, RX 9070 XT): the covered pixels of one primitive in a 2x2 quad are blended as
+  a unit; a pixel with alpha >= `1 - 3 * 2^-11` next to a less opaque pixel of the same triangle comes out one step
+  different from the same colour drawn as a lone point (1 in ~10^4 near-opaque pixels of interpolated-alpha waves).
+  Each stroke quad is drawn four times, each copy lighting one pixel parity class `(i & 1, j & 1)`, so no primitive
+  covers two pixels of a 2x2 quad, like the points of the reference.
+* Per-frame vertex data larger than the device's `max_buffer_size` is uploaded as several buffers (`Chunked`,
+  `chunk_pieces`: chunks overlap by 6 elements so no primitive straddles two, primitive order is kept): a single
+  buffer beyond the limit is invalid and `create_buffer_init` panics on it.
 * Rules (window space, row 0 = top, 1/256 px snapped):
   * points: pixel `(floor x, floor y)`; custom-wave dots are **all 2n-1 vertices of `SmoothWave`**, always 1 px
     (`gl_PointSize` is ignored, thick dots do not grow);

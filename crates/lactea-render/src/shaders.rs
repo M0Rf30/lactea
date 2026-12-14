@@ -585,23 +585,6 @@ fn diamond_lit(x0: i32, y0: i32, x1: i32, y1: i32, i: i32, j: i32) -> bool {
     return intersects && !in_diamond(x1 - (i * 256 + 128), y1 - (j * 256 + 128));
 }
 
-// experiment: round a value in [0, 1] to the nearest f16 (ties even), as f32
-fn dbg_rte16(x: f32) -> f32 {
-    if x < 6.103515625e-05 {
-        // f16 subnormal range: multiples of 2^-24
-        return round(x * 16777216.0) / 16777216.0;
-    }
-    let b = bitcast<u32>(x);
-    let drop = 13u;
-    let half = 1u << (drop - 1u);
-    let rem = b & ((1u << drop) - 1u);
-    var r = b & ~((1u << drop) - 1u);
-    if rem > half || (rem == half && ((r >> drop) & 1u) == 1u) {
-        r = r + (1u << drop);
-    }
-    return bitcast<f32>(r);
-}
-
 @fragment
 fn fs_main(in: SOut) -> @location(0) vec4<f32> {
     let i = i32(floor(in.position.x));

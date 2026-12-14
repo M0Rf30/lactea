@@ -6,6 +6,10 @@ const AUTO_SECONDS = 20;
 const BLEND_SECONDS = 2.7;
 const PRESET_RE = /\.milk2?$/i;
 const TEXTURE_RE = /\.(png|jpe?g|tga|bmp)$/i;
+const AUDIO_RE = /\.(wav|mp3|ogg|oga|opus|flac|m4a|aac|weba)$/i;
+
+// Dropped files often carry no MIME type (or a generic one); fall back to the extension then.
+const isAudio = (f) => f.type.startsWith("audio/") || ((f.type === "" || f.type === "application/octet-stream") && AUDIO_RE.test(f.name));
 
 function fail(text) {
   $("msg").textContent = text;
@@ -131,7 +135,7 @@ async function addFiles(files) {
       } catch (e) {
         console.warn(`texture ${f.name}: ${e.message ?? e}`);
       }
-    } else if (f.type.startsWith("audio/")) {
+    } else if (isAudio(f)) {
       audio = f;
     }
   }

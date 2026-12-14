@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-14
+
+### Changed
+
+- **render:** Rasterise emulated 1-px lines on the GPU ([#60](https://github.com/M0Rf30/lactea/pull/60))
+
+
 ## [0.3.5] - 2026-12-11
 
 ### Added

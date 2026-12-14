@@ -11,6 +11,19 @@ pub(super) const MESH_ATTRS: [wgpu::VertexAttribute; 4] =
 pub(super) const WF_ATTRS: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
 
+pub(super) const STROKE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    0 => Sint32x4, 1 => Float32x4, 2 => Float32x4, 3 => Uint32x2, 4 => Uint32
+];
+
+/// One [`StrokeSeg`] per instance (`shaders::STROKE_SRC` builds its quad from the vertex index).
+pub(super) fn stroke_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<StrokeSeg>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &STROKE_ATTRS,
+    }
+}
+
 pub(super) fn mesh_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<MeshVertex>() as u64,
@@ -156,6 +169,10 @@ impl Pipelines {
         let flat_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("flat"),
             source: wgpu::ShaderSource::Wgsl(shaders::FLAT_SRC.into()),
+        });
+        let stroke_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("stroke"),
+            source: wgpu::ShaderSource::Wgsl(shaders::STROKE_SRC.into()),
         });
         let blur_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blur"),
@@ -351,6 +368,25 @@ impl Pipelines {
                 }
             }
         }
+        let mut stroke = HashMap::new();
+        for b in Blend::ALL {
+            for alpha in [false, true] {
+                stroke.insert(
+                    (b, alpha),
+                    mk(
+                        "stroke",
+                        &flat_layout,
+                        &stroke_sm,
+                        &stroke_sm,
+                        "fs_main",
+                        &[Some(stroke_layout())],
+                        INTERNAL_FORMAT,
+                        blend_state(b),
+                        if alpha { wgpu::ColorWrites::ALL } else { rgb },
+                    ),
+                );
+            }
+        }
         let blur_h = mk(
             "blur_h",
             &blur_layout,
@@ -405,6 +441,7 @@ impl Pipelines {
             warp_uv_readback,
             tex,
             flat,
+            stroke,
             blur_h,
             blur_v,
             blit,

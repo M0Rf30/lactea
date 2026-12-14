@@ -15,7 +15,7 @@ use crate::rng::Rng;
 use crate::shader_ext::ShaderExt;
 use crate::shaders;
 use crate::sprite::{SpriteDraw, SpriteImage, SpritePipes};
-use crate::stroke::{self, LineRule};
+use crate::stroke::{self, LineRule, StrokeSeg};
 use crate::uniforms::{self, MilkUniformInputs, RotParams};
 use crate::warp_mesh::{self, MeshGeometry, VertexVars, WarpAnim};
 use crate::wavegen;
@@ -338,6 +338,66 @@ fn buffer_init<T: bytemuck::Pod>(
     })
 }
 
+/// Elements two neighbouring chunks of a [`Chunked`] upload share, so that a primitive (at most 3 vertices) lies wholly
+/// in the chunk it starts in.
+const CHUNK_OVERLAP: u64 = 6;
+
+/// One frame's vertex (or instance) data uploaded as buffers of at most `max_bytes` each (the device's
+/// `max_buffer_size`): a larger buffer is invalid and `create_buffer_init` panics on it. Chunk `k` holds elements
+/// `k * stride .. k * stride + stride + CHUNK_OVERLAP`; [`chunk_pieces`] splits a draw over the chunks.
+struct Chunked {
+    bufs: Vec<wgpu::Buffer>,
+    stride: u64,
+}
+
+impl Chunked {
+    fn new<T: bytemuck::Pod>(
+        device: &wgpu::Device,
+        label: &str,
+        data: &[T],
+        max_bytes: u64,
+    ) -> Chunked {
+        let per = (max_bytes / std::mem::size_of::<T>() as u64).max(2 * CHUNK_OVERLAP);
+        let len = data.len() as u64;
+        // a single buffer whenever the data fits, so the common case uploads exactly as before
+        let stride = if len <= per { per } else { per - CHUNK_OVERLAP };
+        let bufs = (0..len.div_ceil(stride))
+            .map(|k| {
+                let a = (k * stride) as usize;
+                let b = (k * stride + stride + CHUNK_OVERLAP).min(len) as usize;
+                buffer_init(device, label, &data[a..b], wgpu::BufferUsages::VERTEX)
+            })
+            .collect();
+        Chunked { bufs, stride }
+    }
+}
+
+/// The parts of the draw `start .. start + count` (primitives of `unit` elements; a trailing partial primitive is
+/// dropped like the GPU drops it) per [`Chunked`] chunk of `stride` elements, as `(chunk, first, count)` with
+/// `first` local to the chunk. Each primitive is drawn from the chunk it starts in, which holds it wholly because
+/// chunks overlap by [`CHUNK_OVERLAP`] >= `unit - 1` elements; primitive order is kept.
+fn chunk_pieces(
+    start: u32,
+    count: u32,
+    unit: u32,
+    stride: u64,
+) -> impl Iterator<Item = (usize, u32, u32)> {
+    let unit = u64::from(unit.max(1));
+    let mut p = u64::from(start);
+    let end = p + u64::from(count) / unit * unit;
+    std::iter::from_fn(move || {
+        if p >= end {
+            return None;
+        }
+        let k = p / stride;
+        // the primitives starting before the next chunk, but not past the draw's end
+        let n = ((k + 1) * stride - p).div_ceil(unit).min((end - p) / unit);
+        let piece = (k as usize, (p - k * stride) as u32, (n * unit) as u32);
+        p += n * unit;
+        Some(piece)
+    })
+}
+
 // ---------------------------------------------------------------------------------------
 // blend modes / pipeline set
 // ---------------------------------------------------------------------------------------
@@ -414,6 +474,8 @@ enum Kind {
     TexLeak,
     /// A textured draw that samples a shape's `image=` user texture (index into `Batch::images`).
     TexImage(u32),
+    /// GPU-rasterised 1-px line segments: `start` / `count` index `Batch::strokes` (one instance each).
+    Stroke,
 }
 
 /// Primitive topology of a flat-colour draw.
@@ -430,6 +492,8 @@ enum Prim {
 #[derive(Default)]
 struct Batch {
     wf: Vec<WfVertex>,
+    /// Instances of [`Kind::Stroke`] commands.
+    strokes: Vec<StrokeSeg>,
     mesh: Vec<MeshVertex>,
     cmds: Vec<(Kind, Blend, Prim, u32, u32)>,
     /// Textures of [`Kind::TexImage`] commands (one entry per command).
@@ -544,9 +608,25 @@ impl Batch {
     ) {
         match mode {
             StrokeRaster::Native => self.flat_prim(Prim::Line, blend, segs),
-            StrokeRaster::Emulated => self.flat_extend(Prim::Point, blend, |out| {
-                stroke::raster_segments(segs, w as u32, h as u32, rule, out);
-            }),
+            StrokeRaster::Emulated => {
+                let start = self.strokes.len() as u32;
+                stroke::segment_instances(segs, w as u32, h as u32, rule, &mut self.strokes);
+                let count = self.strokes.len() as u32 - start;
+                if count == 0 {
+                    return;
+                }
+                if self.cmds.len() > self.barrier
+                    && let Some(last) = self.cmds.last_mut()
+                    && last.0 == Kind::Stroke
+                    && last.1 == blend
+                    && last.3 + last.4 == start
+                {
+                    last.4 += count;
+                    return;
+                }
+                self.cmds
+                    .push((Kind::Stroke, blend, Prim::Tri, start, count));
+            }
             StrokeRaster::Quads => self.flat_extend(Prim::Tri, blend, |out| {
                 for s in segs.as_chunks::<2>().0 {
                     geom::push_line(out, s[0].pos, s[1].pos, w, h, s[0].color);
@@ -599,6 +679,8 @@ struct Pipelines {
     /// keyed by (blend, alpha): `alpha` = projectM RGBA semantics (alpha written, `tex.a` modulates)
     tex: HashMap<(Blend, bool), wgpu::RenderPipeline>,
     flat: HashMap<(Blend, Prim, bool), wgpu::RenderPipeline>,
+    /// GPU stroke rasteriser (`StrokeRaster::Emulated` lines), keyed by (blend, alpha) like `tex`
+    stroke: HashMap<(Blend, bool), wgpu::RenderPipeline>,
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
@@ -850,6 +932,8 @@ fn scaled_size(out: (u32, u32), scale: f32) -> (u32, u32) {
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Largest per-frame vertex buffer (`max_buffer_size`): a batch's data is split over several (`Chunked`).
+    max_buffer_bytes: u64,
     cfg: RenderConfig,
     rules: CompatRules,
     geom: MeshGeometry,
@@ -1141,6 +1225,7 @@ impl Renderer {
         let r = Renderer {
             device: device.clone(),
             queue: queue.clone(),
+            max_buffer_bytes: device.limits().max_buffer_size,
             cfg,
             rules,
             geom,
@@ -2138,6 +2223,9 @@ fn smooth_with_colors_into(
     }
     sc.push(cols[n - 1]);
 }
+
+#[cfg(test)]
+mod stroke_tests;
 
 #[cfg(test)]
 mod uv_output_tests {

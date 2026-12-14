@@ -20,13 +20,17 @@
 //!   closed at the right tip).
 //!
 //! Vertex positions are first snapped to the 1/256 pixel grid like the GPU does. All decisions are then made in
-//! exact integer arithmetic, so the result is independent of the GPU/driver. Each lit pixel is emitted as a
-//! [`WfVertex`] at its pixel centre, to be drawn as a 1-px `PointList` (exact on every GPU: the point sits on
-//! the centre of the pixel it hits).
+//! exact integer arithmetic, so the result is independent of the GPU/driver. Lines are rasterised on the GPU: each
+//! segment becomes a [`StrokeSeg`] instance whose fragment shader (`shaders::STROKE_SRC`) applies the same integer
+//! rule to its pixel, so the cost follows the segment count. [`raster_segments`] is the CPU form of the same rules
+//! (every lit pixel a [`WfVertex`] at its centre) and the reference the GPU path is tested against; points are
+//! still emitted that way ([`raster_points`]), drawn as 1-px `PointList` vertices (exact on every GPU: the point sits
+//! on the centre of the pixel it hits).
 //!
 //! Window space is the render-target pixel grid, `x` right, `y` down, row 0 = top (clip `y = +1`).
 
 use crate::geom::WfVertex;
+use bytemuck::{Pod, Zeroable};
 use std::cmp::Ordering;
 
 /// Sub-pixel precision of the GPU's vertex snapping (8 bits).
@@ -431,35 +435,53 @@ pub enum LineRule {
     Diamond,
 }
 
+/// A segment's snapped window end points `[x0, y0, x1, y1]` (1/256 px) and end colours as the rasteriser sees them:
+/// clipped to the guard band (colours interpolated to the clipped ends) and, for a clipped smooth line, reversed.
+/// `None` when the segment is dropped (not finite, wholly outside the guard band) or has zero length after snapping
+/// (neither rule lights a pixel then).
+fn prepare(
+    s: &[WfVertex; 2],
+    w: f32,
+    h: f32,
+    rule: LineRule,
+) -> Option<([i64; 4], [f32; 4], [f32; 4])> {
+    let ([mut x0, mut y0, mut x1, mut y1], [t0, t1], clipped) =
+        window_segment(s[0].pos, s[1].pos, w, h)?;
+    if x0 == x1 && y0 == y1 {
+        return None;
+    }
+    let lerp = |t: f32| {
+        std::array::from_fn::<f32, 4, _>(|k| s[0].color[k] + (s[1].color[k] - s[0].color[k]) * t)
+    };
+    let (mut c0, mut c1) = if t0 == 0.0 && t1 == 1.0 {
+        (s[0].color, s[1].color)
+    } else {
+        (lerp(t0), lerp(t1))
+    };
+    if clipped && matches!(rule, LineRule::Diamond) {
+        // The GPU's clipper hands a guard-band-clipped line to the rasteriser reversed: the diamond-exit rule then
+        // treats the original end as the start (lit if inside its diamond) and the original start as the end (never
+        // lit). Measured: a start pixel stops being lit exactly when the far
+        // vertex crosses the guard band, an end pixel starts being lit; GL_LINE_SMOOTH off is unaffected.
+        std::mem::swap(&mut x0, &mut x1);
+        std::mem::swap(&mut y0, &mut y1);
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    Some(([x0, y0, x1, y1], c0, c1))
+}
+
 /// Rasterise `segs` (pairs of clip-space vertices with colours) of a `w x h` target; every lit pixel is appended to
 /// `out` as a vertex at the pixel centre with the colour interpolated along its segment.
+///
+/// This is the reference the GPU rasteriser ([`segment_instances`] + `shaders::STROKE_SRC`) is tested against; its
+/// cost grows with the number of lit pixels, the GPU path's with the number of segments.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn raster_segments(segs: &[WfVertex], w: u32, h: u32, rule: LineRule, out: &mut Vec<WfVertex>) {
     let (wf, hf) = (w as f32, h as f32);
     for s in segs.as_chunks::<2>().0 {
-        let Some(([mut x0, mut y0, mut x1, mut y1], [t0, t1], clipped)) =
-            window_segment(s[0].pos, s[1].pos, wf, hf)
-        else {
+        let Some(([x0, y0, x1, y1], c0, c1)) = prepare(s, wf, hf, rule) else {
             continue;
         };
-        let lerp = |t: f32| {
-            std::array::from_fn::<f32, 4, _>(|k| {
-                s[0].color[k] + (s[1].color[k] - s[0].color[k]) * t
-            })
-        };
-        let (mut c0, mut c1) = if t0 == 0.0 && t1 == 1.0 {
-            (s[0].color, s[1].color)
-        } else {
-            (lerp(t0), lerp(t1))
-        };
-        if clipped && matches!(rule, LineRule::Diamond) {
-            // The GPU's clipper hands a guard-band-clipped line to the rasteriser reversed: the diamond-exit rule then
-            // treats the original end as the start (lit if inside its diamond) and the original start as the end (never
-            // lit). Measured: a start pixel stops being lit exactly when the far
-            // vertex crosses the guard band, an end pixel starts being lit; GL_LINE_SMOOTH off is unaffected.
-            std::mem::swap(&mut x0, &mut x1);
-            std::mem::swap(&mut y0, &mut y1);
-            std::mem::swap(&mut c0, &mut c1);
-        }
         let mut emit = |i: i64, j: i64| {
             let col = lerp_color(c0, c1, x0, y0, x1, y1, i * SUB + HALF, j * SUB + HALF);
             if let Some(v) = pixel_vertex(i, j, w, h, col) {
@@ -472,6 +494,69 @@ pub fn raster_segments(segs: &[WfVertex], w: u32, h: u32, rule: LineRule, out: &
                 diamond_segment(x0, y0, x1, y1, i64::from(w), i64::from(h), &mut emit)
             }
         }
+    }
+}
+
+/// [`StrokeSeg::flags`] bit: the segment follows [`LineRule::Diamond`] (else [`LineRule::Strip`]).
+pub(crate) const SEG_DIAMOND: u32 = 1;
+/// [`StrokeSeg::flags`] bit: both end colours are equal, every pixel gets `c0` as it is (`lerp_color`'s shortcut,
+/// which does not clamp).
+pub(crate) const SEG_FLAT_COLOR: u32 = 2;
+
+/// One segment of the GPU stroke rasteriser (`shaders::STROKE_SRC`), drawn as one instance: a quad that covers every
+/// pixel the segment can light, whose fragment shader applies the exact rule of [`raster_segments`] to its pixel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct StrokeSeg {
+    /// Window end points `x0, y0, x1, y1` in 1/256 px (`y` down) after guard-band clipping and the reversal of a
+    /// clipped smooth line ([`prepare`]). Within the guard band, so `|v| < 2^24` for every supported target size.
+    pub p: [i32; 4],
+    /// Colour at `(x0, y0)`.
+    pub c0: [f32; 4],
+    /// Colour at `(x1, y1)`.
+    pub c1: [f32; 4],
+    /// Target size in pixels.
+    pub size: [u32; 2],
+    /// [`SEG_DIAMOND`] | [`SEG_FLAT_COLOR`]; the other bits are zero (the shader relies on that).
+    pub flags: u32,
+}
+
+/// The [`StrokeSeg`]s of `segs` (pairs of clip-space vertices with colours) on a `w x h` target, appended to `out`
+/// in drawing order. Segments that light no pixel under any rule (dropped by the guard band, zero length) are left
+/// out.
+pub(crate) fn segment_instances(
+    segs: &[WfVertex],
+    w: u32,
+    h: u32,
+    rule: LineRule,
+    out: &mut Vec<StrokeSeg>,
+) {
+    let (wf, hf) = (w as f32, h as f32);
+    let rule_bit = match rule {
+        LineRule::Strip => 0,
+        LineRule::Diamond => SEG_DIAMOND,
+    };
+    for s in segs.as_chunks::<2>().0 {
+        let Some((p, c0, c1)) = prepare(s, wf, hf, rule) else {
+            continue;
+        };
+        // `prepare` keeps the end points inside the guard band (`W/2 +- 16384` px), far inside i32 in 1/256 px.
+        let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (
+            i32::try_from(p[0]),
+            i32::try_from(p[1]),
+            i32::try_from(p[2]),
+            i32::try_from(p[3]),
+        ) else {
+            continue;
+        };
+        let flat = if c0 == c1 { SEG_FLAT_COLOR } else { 0 };
+        out.push(StrokeSeg {
+            p: [x0, y0, x1, y1],
+            c0,
+            c1,
+            size: [w, h],
+            flags: rule_bit | flat,
+        });
     }
 }
 

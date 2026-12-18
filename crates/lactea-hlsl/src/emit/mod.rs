@@ -126,11 +126,22 @@ pub(crate) struct Tr<'a> {
     pub folds: Vec<String>,
 }
 
+/// The float type of `t`'s width; a `float1` stays `float1` (it is not the scalar under the D3D9 float rules).
+pub(crate) fn fl(t: &Ty) -> Ty {
+    match t {
+        Ty::Vec(_, 1) => Ty::Vec(Sc::F, 1),
+        t => Ty::vec(Sc::F, t.dim()),
+    }
+}
+
 pub(crate) fn wgsl_ty(t: &Ty) -> String {
     match t {
         Ty::Void => "void".into(),
         Ty::Sc(Sc::B) => "bool".into(),
         Ty::Sc(_) => "f32".into(),
+        // `float1` has the representation of the scalar
+        Ty::Vec(Sc::B, 1) => "bool".into(),
+        Ty::Vec(_, 1) => "f32".into(),
         Ty::Vec(Sc::B, n) => format!("vec{n}<bool>"),
         Ty::Vec(_, n) => format!("vec{n}<f32>"),
         Ty::Mat(r, c) => format!("mat{c}x{r}<f32>"),

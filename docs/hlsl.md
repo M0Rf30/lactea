@@ -67,7 +67,7 @@ globals + functions + `@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32>
 |---|---|
 | `%` on floats | truncated remainder (HLSL/D3D `fmod`, sign of dividend) = WGSL `%`. glslang lowers it to `OpFMod` (floor); the oracle SPIR-V is patched to `OpFRem` in `tests/common/oracle.rs` |
 | `frac` | `fract` (= `x - floor(x)`) |
-| `pow(x,y)` | `pow(abs(x), y)`, and `pow(x, 1)` with a literal one is `x`: projectM's GLSL generator (hlslparser) does exactly this (D3D9 takes \|x\|); likewise `sqrt/log/log2/log10/rsqrt` take `abs(arg)`. Measured on the oracle with the `Infusion 2` warp shader: `pow(1-rad, 18)` is finite for `rad > 1` |
+| `pow(x,y)` | `pow(abs(x), y)` (a literal integer exponent is signed products under `d3d9_float_rules`, below), and `pow(x, 1)` with a literal one is `x`: projectM's GLSL generator (hlslparser) does exactly this (D3D9 takes \|x\|); likewise `sqrt/log/log2/log10/rsqrt` take `abs(arg)`. Measured on the oracle with the `Infusion 2` warp shader: `pow(1-rad, 18)` is finite for `rad > 1` |
 | `round` | `floor(x+0.5)` (what D3DX9 emits), not WGSL's ties-to-even |
 | `atan2(y,x)` | WGSL `atan2(y,x)` (same argument order) |
 | `lerp/saturate/clamp/step/smoothstep` | `mix/saturate/clamp/step/smoothstep`, all operands splatted/truncated to one type first (WGSL requires identical types) |
@@ -279,11 +279,28 @@ All commands: `CARGO_TARGET_DIR=target-hlsl cargo test -p lactea-hlsl [--test X]
 * D3D9 `0 * inf = 0` (and `0/0` style rules) are not emulated by default: `LuxXx - Done For the Night ii` (comp)
   samples with a NaN coordinate and renders differently from glslang (the only >2/255 shader in the
   differential). `Options::d3d9_float_rules` (set by the engine for MilkDrop 2 / 3, `CompatRules::d3d9_float_rules`)
-  emulates them for `*` / `*=`, scalar `mul()`, `dot`, `lerp`, `mad` (a zero factor gives 0) and `/` (a zero dividend
-  gives 0, as `a * rcp(b)` does on D3D9); matrix products and the other intrinsics stay IEEE.
-  With the same option `normalize(0)` is the zero vector, `atan2(0, 0)` is 0 and `smoothstep(e0, e1, x)` is the explicit
-  D3D9 formula `t = saturate((x - e0) / (e1 - e0)); t * t * (3 - 2t)` (defined for `e0 > e1`); `asin` / `acos` outside
-  `[-1, 1]` use the DX9 polynomial under this option as under `projectm_flavor` (tied to `d3d9_float_rules`, no separate rule).
+  follows the measured Windows D3DX9 (ps_2_0 / ps_3_0) arithmetic; the default (projectM / IEEE) output is byte-identical
+  without it. Every row below is in `docs/divergences.md`; `tests/d3d9.rs` renders each one on the GPU.
+  * `*` / `*=`, scalar `mul()`, `dot`, `lerp`, `mad`: a zero factor gives 0 even against Inf / NaN, but a finite product is
+    the IEEE product, so its signed zero survives (`-q * 0` is `-0`); matrix products and the other intrinsics stay IEEE.
+  * `/` is `a * rcp(b)`: `rcp(+-0)` is `+-FLT_MAX`, the product saturates to `+-FLT_MAX` (no infinity), a zero numerator
+    keeps its signed zero (`0 / 0` is 0) and a literal-over-literal division by zero folds to `+0`. A nonzero divisor
+    divides as IEEE does (emitted as `clamp(1 / b, -FLT_MAX, FLT_MAX)` for the zero case and `select`s, so the
+    `var`-bound divisor is not const-evaluated). `rcp(x)` is the same reciprocal.
+  * `float1` is the distinct type `Ty::Vec(Sc::F, 1)` (the parser produces it for `float1` / `half1` / `double1` /
+    `vector<float, 1>` only under the option; WGSL representation `f32`). `common()` makes a component-wise result as
+    wide as its narrowest non-scalar operand, so a `float1` operand gives a `float1` result (conversions to a wider
+    vector replicate); a `Ty::Sc` operand still broadcasts. `modf` with a `float1` integral-part lvalue is one wide.
+    `float1.x` / `float1[0]` are scalars, as `float3.x` is. `int1` and `float1x1` stay scalars.
+  * `asin` / `acos`: the D3DX runtime curve over the whole range for a non-literal argument; a literal argument in
+    `[-1, 1]` is exact (`select(asin(x), curve, abs(x) > 1)` on the const-evaluation-proof `var`), an out-of-range
+    literal uses the curve. `projectm_flavor` alone keeps hlslparser's polynomial outside `[-1, 1]`.
+  * `log2(0)` is `-FLT_MAX`; `log(x)` = `log2(abs(x)) * ln 2` and `log10(x)` = `log2(abs(x)) * log10 2` (finite at 0).
+  * `pow(x, n)` with a literal integer `n`, `|n| <= 16` (`POW_EXPAND_MAX`; the D3DX expansion limit is not documented in
+    the repo), is repeated multiplication (sign of a negative base kept for odd `n`), `1 / x^|n|` for negative `n`; other
+    exponents keep `pow(abs(x), y)`.
+  * `normalize(0)` is the zero vector, `atan2(0, 0)` is 0 and `smoothstep(e0, e1, x)` is the explicit D3D9 formula
+    `t = saturate((x - e0) / (e1 - e0)); t * t * (3 - 2t)` (defined for `e0 > e1`).
 * Intrinsics whose arguments are all literals (`log(0)`, `exp(100)`, `pow(0, -1)`, `fmod(1, 0)`, `clamp(.5, 1, 0)`,
   `1e30 * 1e30`) are evaluated at run time so naga's const evaluation does not reject the shader; HLSL gives the IEEE
   value. `rcp`, `ldexp` and `faceforward` are supported. Modifier words (`sample`, `linear`, `precise`, ...) at statement

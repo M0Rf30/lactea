@@ -176,9 +176,11 @@ pub struct CompatRules {
     /// varyings. MD2 (D3D9) and wgpu keep the fragment-stage arithmetic.
     pub gl_varying_fold: bool,
     /// MilkDrop 2 / 3 run their shaders on D3D9, whose `mul` / `mad` / `dp*` / `lrp` give 0 when a factor is 0 (also
-    /// against an infinite or NaN factor) and whose `a / b` is `a * rcp(b)`: `0 / 0` is 0. Shaders that divide by an
-    /// unset `q` value render there and turn NaN (black) on IEEE hardware. projectM applies its `mult()` emulation to
-    /// the binary `*` only (part of the projectM translator flavour), so `/` stays IEEE.
+    /// against an infinite or NaN factor) and whose `a / b` is `a * rcp(b)` with `rcp(+-0) = +-FLT_MAX`: `0 / 0` is 0.
+    /// Shaders that divide by an unset `q` value render there and turn NaN (black) on IEEE hardware. The translator
+    /// also follows the measured D3DX9 arithmetic for `float1`, `asin` / `acos`, `log2(0)` and integer `pow`
+    /// (`lactea_hlsl::Options::d3d9_float_rules`). projectM applies its `mult()` emulation to the binary `*` only
+    /// (part of the projectM translator flavour), so `/` stays IEEE.
     pub d3d9_float_rules: bool,
     /// A user shader that declares a sampler `include.fx` already declares (`sampler sampler_noise_lq;`,
     /// `sampler sampler_fc_main;`) fails to compile in D3DX (MD2, BeatDrop, MD3 with the same `include.fx`:

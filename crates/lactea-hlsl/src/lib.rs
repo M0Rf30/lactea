@@ -115,10 +115,14 @@ pub struct Options {
     /// left-associative `?:`; `asin` / `acos` replaced by DX9-like polynomials outside `[-1, 1]` (instead of NaN);
     /// float literals printed with 6 significant digits (`ostream << float`). Default `false` (HLSL semantics).
     pub projectm_flavor: bool,
-    /// D3D9 multiplication rules (MilkDrop 2 / 3 run on D3D9 hardware): a float product with a zero factor is 0 even
-    /// when the other factor is infinite or NaN, for `*` / `*=`, `dot`, `lerp` and `mad`; `a / b` compiles to
-    /// `a * rcp(b)`, so a zero dividend gives 0 (`0 / 0` is 0, not NaN). Matrix products and the other intrinsics stay
-    /// IEEE. Default `false` (IEEE, what glslang produces).
+    /// The measured Windows D3DX9 (ps_2_0 / ps_3_0) arithmetic that MilkDrop 2 / 3 run: a float product with a zero
+    /// factor is 0 even when the other factor is infinite or NaN (a finite one keeps IEEE's signed zero), for `*` / `*=`,
+    /// `dot`, `lerp` and `mad`; `a / b` is `a * rcp(b)` with `rcp(+-0) = +-FLT_MAX` and a product saturating to
+    /// `+-FLT_MAX` (`x / 0` is `x * FLT_MAX`, `0 / 0` is 0, a literal `a / 0` folds to `+0`); `float1` is a width-1
+    /// vector that does not broadcast (`pow(rgb, float1(e))` is one component wide); `asin` / `acos` of a run-time value
+    /// follow the D3DX curve over the whole range; `log2(0)` is `-FLT_MAX` (`log` / `log10` scale it); `pow(x, n)` with
+    /// a literal integer `n` (`|n| <= 16`) is signed products. Matrix products and the other intrinsics stay IEEE.
+    /// Default `false` (IEEE, what glslang produces).
     pub d3d9_float_rules: bool,
     /// MilkDrop 3 prelude active: [`translate`] wraps with [`md3_wrapped_hlsl`] (adds `_c14`, `mouse*`, `_qi.._qp`,
     /// `q33..q64`, `sampler_fft`, `get_fft`, `get_fft_hz` between `include.fx` and the per-pass defines), the root
@@ -264,6 +268,7 @@ pub fn translate_wrapped(
     let toks = pp::preprocess(full)?;
     let mut p = parse::Parser::new(toks);
     p.pm_flavor = opts.projectm_flavor;
+    p.float1 = opts.d3d9_float_rules;
     p.parse_program()?;
     let prog = p.prog;
     let mut tr = emit::Tr::new(&prog, opts.prelude());

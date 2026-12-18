@@ -14,7 +14,8 @@ pub enum Sc {
 pub enum Ty {
     Void,
     Sc(Sc),
-    /// n in 2..=4
+    /// n in 2..=4; `Vec(Sc::F, 1)` (`float1`) only under the D3D9 float rules, where it differs from the scalar
+    /// (a scalar broadcasts across vectors, a `float1` makes component-wise results one component wide).
     Vec(Sc, u8),
     /// rows, cols (float only)
     Mat(u8, u8),
@@ -69,8 +70,9 @@ fn sc_name(s: Sc) -> &'static str {
     }
 }
 
-/// Parse a builtin HLSL type name.
-pub fn builtin_type(name: &str) -> Option<Ty> {
+/// Parse a builtin HLSL type name. With `width1` (the D3D9 float rules) `float1` / `half1` / `double1` are the
+/// distinct width-1 vector `Ty::Vec(Sc::F, 1)`; otherwise they are the scalar.
+pub fn builtin_type(name: &str, width1: bool) -> Option<Ty> {
     let (sc, rest) = if let Some(r) = name.strip_prefix("float") {
         (Sc::F, r)
     } else if let Some(r) = name.strip_prefix("half") {
@@ -97,6 +99,7 @@ pub fn builtin_type(name: &str) -> Option<Ty> {
     let b = rest.as_bytes();
     match b.len() {
         0 => Some(Ty::Sc(sc)),
+        1 if b[0] == b'1' && width1 && sc == Sc::F => Some(Ty::Vec(Sc::F, 1)),
         1 if (b'1'..=b'4').contains(&b[0]) => Some(Ty::vec(sc, b[0] - b'0')),
         3 if (b'1'..=b'4').contains(&b[0]) && b[1] == b'x' && (b'1'..=b'4').contains(&b[2]) => {
             let (r, c) = (b[0] - b'0', b[2] - b'0');

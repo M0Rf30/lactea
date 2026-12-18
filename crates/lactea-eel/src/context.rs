@@ -107,6 +107,8 @@ pub struct Context {
     pub(crate) scratch: Vec<f64>,
     pub(crate) mem: LocalMem,
     pub(crate) max_depth: u32,
+    /// Loop iterations left in the current run (see `eval::LOOP_BUDGET`).
+    pub(crate) loop_budget: i64,
 }
 
 impl Context {
@@ -122,6 +124,7 @@ impl Context {
             scratch: vec![0.0; 16],
             mem: LocalMem::new(),
             max_depth: crate::parser::DEFAULT_MAX_DEPTH,
+            loop_budget: crate::eval::LOOP_BUDGET,
         }
     }
 
@@ -305,6 +308,7 @@ impl Context {
         let Some(root) = &prog.root else {
             return Some(0.0);
         };
+        self.loop_budget = crate::eval::LOOP_BUDGET;
         Some(self.fval(root))
     }
 }

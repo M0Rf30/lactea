@@ -315,6 +315,16 @@ impl PackStore {
         progress: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<InstalledPack, PackError> {
         spec.validate()?;
+        // Only folders this store wrote are replaced (as in `remove`): a user's own folder of the
+        // same name is refused before anything is touched.
+        let existing = self.root.join(&spec.id);
+        if existing.symlink_metadata().is_ok() && !existing.join(PACK_FILE).is_file() {
+            return Err(PackError::InvalidSpec(format!(
+                "{}: `{}` exists and is not an installed pack",
+                spec.id,
+                existing.display()
+            )));
+        }
         fs::create_dir_all(&self.root)
             .map_err(io_err(|| format!("creating {}", self.root.display())))?;
 

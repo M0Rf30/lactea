@@ -3,8 +3,66 @@
 //! `#pragma`/`#line` (ignored), `#error`, `defined`, stringify-free `##` token pasting.
 
 use crate::TranslateError;
-use crate::lex::{T, Tok, lex};
+use crate::lex::{HideSet, T, Tok, lex};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+/// Work budget for one `preprocess` call, shared by every (nested) expansion. Charged for each source token
+/// and for each token a macro invocation creates (argument tokens are charged when they are copied into a
+/// replacement), so total work is bounded by it plus nesting depth times the input size.
+const EXPANSION_BUDGET: usize = 2_000_000;
+
+/// Extra charge per macro invocation: it allocates a body copy and a hide set, which costs far more than
+/// passing one token through, so call-heavy bombs hit the budget after a bounded amount of real work.
+const INVOCATION_COST: usize = 256;
+
+fn charge(budget: &mut usize, n: usize) -> Result<(), TranslateError> {
+    *budget = budget
+        .checked_sub(n)
+        .ok_or_else(|| TranslateError::Preprocess("macro expansion too large".into()))?;
+    Ok(())
+}
+
+fn hidden(hide: &HideSet, name: &str) -> bool {
+    hide.as_ref().is_some_and(|h| h.iter().any(|n| n == name))
+}
+
+/// `a ∪ b`, reusing an operand's allocation when the other adds nothing.
+fn union(a: &HideSet, b: &HideSet) -> HideSet {
+    match (a, b) {
+        (None, x) | (x, None) => x.clone(),
+        (Some(x), Some(y)) => {
+            if Arc::ptr_eq(x, y) || y.iter().all(|n| x.contains(n)) {
+                return a.clone();
+            }
+            if x.iter().all(|n| y.contains(n)) {
+                return b.clone();
+            }
+            let mut v = x.to_vec();
+            v.extend(y.iter().filter(|n| !x.contains(n)).cloned());
+            Some(v.into())
+        }
+    }
+}
+
+/// Applies `hide` to every token, computing each distinct operand union once.
+fn add_hide(toks: &mut [Tok], hide: &HideSet) {
+    let mut last: Option<(HideSet, HideSet)> = None;
+    for t in toks {
+        t.hide = match &last {
+            Some((from, to))
+                if from.as_ref().map(Arc::as_ptr) == t.hide.as_ref().map(Arc::as_ptr) =>
+            {
+                to.clone()
+            }
+            _ => {
+                let to = union(&t.hide, hide);
+                last = Some((t.hide.clone(), to.clone()));
+                to
+            }
+        };
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Macro {
@@ -26,12 +84,15 @@ pub fn preprocess(src: &str) -> Result<Vec<Tok>, TranslateError> {
     let mut conds: Vec<Cond> = Vec::new();
     let mut i = 0;
     let mut pending: Vec<Tok> = Vec::new(); // non-directive tokens, expanded in chunks
+    let mut budget = EXPANSION_BUDGET;
     let flush = |pending: &mut Vec<Tok>,
                  macros: &HashMap<String, Macro>,
-                 out: &mut Vec<Tok>|
+                 out: &mut Vec<Tok>,
+                 budget: &mut usize|
      -> Result<(), TranslateError> {
         if !pending.is_empty() {
-            let e = expand(std::mem::take(pending), macros, 0)?;
+            charge(budget, pending.len())?;
+            let e = expand(std::mem::take(pending), macros, 0, budget)?;
             out.extend(e);
         }
         Ok(())
@@ -54,14 +115,14 @@ pub fn preprocess(src: &str) -> Result<Vec<Tok>, TranslateError> {
                 None => (String::new(), vec![]), // null directive
             };
             // Macro definitions affect expansion of preceding tokens only; flush first.
-            flush(&mut pending, &macros, &mut out)?;
+            flush(&mut pending, &macros, &mut out, &mut budget)?;
             match name.as_str() {
                 "if" | "ifdef" | "ifndef" => {
                     let parent_active = active;
                     let v = if !parent_active {
                         false
                     } else if name == "if" {
-                        eval_cond(&rest, &macros)? != 0
+                        eval_cond(&rest, &macros, &mut budget)? != 0
                     } else {
                         let n = rest.first().and_then(|t| t.ident()).unwrap_or("");
                         let d = macros.contains_key(n);
@@ -84,7 +145,7 @@ pub fn preprocess(src: &str) -> Result<Vec<Tok>, TranslateError> {
                     if c.taken || !c.parent_active {
                         c.active = false;
                     } else {
-                        let v = eval_cond(&rest, &macros)? != 0;
+                        let v = eval_cond(&rest, &macros, &mut budget)? != 0;
                         c.taken = v;
                         c.active = v;
                     }
@@ -171,7 +232,7 @@ pub fn preprocess(src: &str) -> Result<Vec<Tok>, TranslateError> {
         }
         i += 1;
     }
-    flush(&mut pending, &macros, &mut out)?;
+    flush(&mut pending, &macros, &mut out, &mut budget)?;
     if !conds.is_empty() {
         return Err(TranslateError::Preprocess("unterminated #if".into()));
     }
@@ -189,35 +250,31 @@ fn expand(
     input: Vec<Tok>,
     macros: &HashMap<String, Macro>,
     level: usize,
+    budget: &mut usize,
 ) -> Result<Vec<Tok>, TranslateError> {
     if level > MAX_NEST {
         return Err(too_deep());
     }
     let mut todo: VecDeque<Tok> = input.into();
     let mut out = Vec::new();
-    let mut budget = 2_000_000usize;
     while let Some(tok) = todo.pop_front() {
-        budget = budget
-            .checked_sub(1)
-            .ok_or_else(|| TranslateError::Preprocess("macro expansion too large".into()))?;
         let name = match tok.ident() {
-            Some(n) if macros.contains_key(n) && !tok.hide.iter().any(|h| h == n) => n.to_string(),
+            Some(n) if macros.contains_key(n) && !hidden(&tok.hide, n) => n.to_string(),
             _ => {
                 out.push(tok);
                 continue;
             }
         };
         let m = &macros[&name];
-        let mut hide = tok.hide.clone();
-        hide.push(name.clone());
+        charge(budget, INVOCATION_COST)?;
+        let hide = union(&tok.hide, &Some(Arc::from([name.clone()])));
         match &m.params {
             None => {
                 let mut rep: Vec<Tok> = m.body.clone();
-                for (k, r) in rep.iter_mut().enumerate() {
-                    r.hide.extend(hide.iter().cloned());
-                    if k == 0 {
-                        r.space = tok.space;
-                    }
+                charge(budget, rep.len())?;
+                add_hide(&mut rep, &hide);
+                if let Some(r) = rep.first_mut() {
+                    r.space = tok.space;
                 }
                 let rep = paste(rep)?;
                 for r in rep.into_iter().rev() {
@@ -263,7 +320,7 @@ fn expand(
                 }
                 let mut eargs = Vec::new();
                 for a in args {
-                    eargs.push(expand(a, macros, level + 1)?);
+                    eargs.push(expand(a, macros, level + 1, budget)?);
                 }
                 let mut rep: Vec<Tok> = Vec::new();
                 for b in &m.body {
@@ -277,9 +334,8 @@ fn expand(
                         rep.push(b.clone());
                     }
                 }
-                for r in rep.iter_mut() {
-                    r.hide.extend(hide.iter().cloned());
-                }
+                charge(budget, rep.len())?;
+                add_hide(&mut rep, &hide);
                 let rep = paste(rep)?;
                 for r in rep.into_iter().rev() {
                     todo.push_front(r);
@@ -331,7 +387,11 @@ fn paste(toks: Vec<Tok>) -> Result<Vec<Tok>, TranslateError> {
     Ok(out)
 }
 
-fn eval_cond(rest: &[Tok], macros: &HashMap<String, Macro>) -> Result<i64, TranslateError> {
+fn eval_cond(
+    rest: &[Tok],
+    macros: &HashMap<String, Macro>,
+    budget: &mut usize,
+) -> Result<i64, TranslateError> {
     // handle `defined X` / `defined(X)` before expansion
     let mut pre: Vec<Tok> = Vec::new();
     let mut i = 0;
@@ -351,7 +411,8 @@ fn eval_cond(rest: &[Tok], macros: &HashMap<String, Macro>) -> Result<i64, Trans
             i += 1;
         }
     }
-    let e = expand(pre, macros, 0)?;
+    charge(budget, pre.len())?;
+    let e = expand(pre, macros, 0, budget)?;
     let mut p = CondParser {
         t: &e,
         i: 0,
@@ -533,5 +594,28 @@ mod tests {
     #[test]
     fn invalid_paste_is_an_error() {
         assert!(err("#define P(a, b) a ## b\nP(0, x)\n").contains("pasting"));
+    }
+
+    /// `A0(x) = x x`, `Ai(x) = A{i-1}(x) A{i-1}(x)`: 2^40 tokens from a few hundred bytes of source.
+    fn bomb(arg_doubles: bool) -> String {
+        let mut src = String::from("#define A0(x) x x\n");
+        for i in 1..40 {
+            let a = if arg_doubles { "x x" } else { "x" };
+            src += &format!("#define A{i}(x) A{p}({a}) A{p}({a})\n", p = i - 1);
+        }
+        src + "A39(1)\n"
+    }
+
+    #[test]
+    fn exponential_macro_expansion_is_bounded() {
+        for doubles in [false, true] {
+            let t = std::time::Instant::now();
+            assert!(err(&bomb(doubles)).contains("macro expansion too large"));
+            assert!(
+                t.elapsed().as_secs_f32() < 1.0,
+                "{doubles} {:?}",
+                t.elapsed()
+            );
+        }
     }
 }

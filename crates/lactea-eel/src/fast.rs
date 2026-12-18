@@ -581,7 +581,7 @@ impl Context {
                     n = MAX_LOOP;
                 }
                 let mut i = 0;
-                while i < n {
+                while i < n && self.spend_loop_iter() {
                     last = self.opd(body);
                     i += 1;
                 }
@@ -593,7 +593,7 @@ impl Context {
                     let v = self.opd(cond);
                     if cond_true(*ns, v) {
                         left -= 1;
-                        if left != 0 {
+                        if left != 0 && self.spend_loop_iter() {
                             continue;
                         }
                     }

@@ -264,8 +264,11 @@ differences median -0.1 ms, std 8 ms over 5 kicks. `RUST_LOG=lactea=debug` print
 
 No clock, no device: frame `n` is rendered at time `n / fps` and receives exactly the sample frames
 `lactea_abi::pcm_range(n, sr, fps)` of the decoded WAV (the oracle's feeding rule); the frame
-counter is `n`. `--fps` defaults to 60; pacing is real time only for watching. Two runs produce
-byte-identical frames (checked: sha256 of two `--screenshot` PNGs equal).
+counter is `n`. `--fps` defaults to 60; pacing is real time only for watching. Past the end of the
+file each frame still gets `pcm_range(n)` sample frames of silence (the headless renderer's padding),
+and a frame the swapchain skipped is retried without pushing its PCM twice. Preset rotation and the
+lock timer run on the frame clock (`n / fps` from the start), not the wall clock, so `--duration` counts
+rendered frames. Two runs produce byte-identical frames (checked: sha256 of two `--screenshot` PNGs equal).
 
 ### Silence vs broken capture — `src/audio/monitor.rs`
 
@@ -318,7 +321,9 @@ of navigation and locking.
 
 ## Known limitations
 
-* Preset load happens on the render thread (a slow shader compile stalls one frame).
+* A preset is prepared on a worker (`start_prefetch` / `take_prefetch`); only committing it happens on the render
+  thread, so a preset that was not prefetched in time (navigation away from the predicted next one) still stalls one
+  frame while it compiles.
 * Surface-texture readback (`--screenshot`) supports 8-bit RGBA/BGRA surfaces only.
 * The audible-position estimate uses the latency cpal reports for the *callback* stream; extra
   latency inside PipeWire after the ALSA plugin (a few ms) or in the display chain is not known —

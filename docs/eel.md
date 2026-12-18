@@ -40,6 +40,17 @@ levels the parser flattens it into `Node::Chain` / `FNode::Chain` (first operand
 `||` still short-circuiting) that is evaluated by a loop in the same order, bit for bit as the nested form.  Under
 `Dialect::NsEel2` the source rewriter turns `&&` / `||` into nested calls, so only the operators it leaves alone chain.
 
+## Loop limits
+
+A single `loop` / `while` runs at most 1,048,576 iterations (projectm-eval's `MAX_LOOP_COUNT`). Because loops nest, the
+evaluator also keeps one iteration budget of 4,194,304 (4 * 1,048,576) per `Context::run`, shared by every `loop` /
+`while` body in the program (both interpreters, nested or sequential). When it is spent, loops stop iterating exactly as
+if they had hit the per-loop cap: no error, no panic, the value is that of the last iteration that ran. So
+`loop(1e6, loop(1e6, x += 1))` stops with `x` just under 4194304 (outer iterations spend budget too), and a lone loop is
+unaffected up to its own cap. Programs that
+rely on more total iterations than that differ from projectm-eval. `loop` and `while` are never folded at compile time,
+even with constant arguments, so a constant `while(1)` costs nothing to compile; it runs (and is capped) at run time.
+
 ## Seams for a future JIT
 
 `Context::run` only needs `Program` + the context state (`vars`, megabuf, `GlobalMemory`).  A

@@ -896,8 +896,10 @@ impl Preset {
         let consumed = self.consumed_keys();
         sane_entries(bytes)
             .into_iter()
-            .map(|(k, v)| (decode(&k), decode(&v)))
-            .filter(|(k, _)| !consumed.contains(k))
+            .filter_map(|(k, v)| {
+                let k = decode(k);
+                (!consumed.contains(&k)).then(|| (k, decode(v)))
+            })
             .collect()
     }
 

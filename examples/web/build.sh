@@ -9,7 +9,7 @@
 # Only deploy presets you may redistribute.
 #
 # Needs: rustup target add wasm32-unknown-unknown, and a wasm-bindgen CLI matching the crate
-# version in Cargo.toml (cargo install wasm-bindgen-cli --version 0.2.128, or wasm-pack).
+# version in Cargo.toml (cargo install wasm-bindgen-cli --version 0.2.130, or wasm-pack).
 # wasm-opt (binaryen) is used when installed. Resource limits (AGENTS.md): CARGO_BUILD_JOBS defaults to 2.
 set -eu
 cd "$(dirname "$0")"

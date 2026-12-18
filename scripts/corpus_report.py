@@ -19,6 +19,7 @@ stage is where the error is *introduced*; free mode only adds accumulation.
 import argparse
 import collections
 import html
+import urllib.parse
 import importlib.util
 import json
 import os
@@ -81,11 +82,15 @@ COMP_SUB = [("user_texture", "user texture"), ("noisevol_hq", "3D noise"), ("noi
             ("shader_audio", "audio")]
 
 
+def q(s):
+    return html.escape(urllib.parse.quote(s), quote=True)
+
+
 def bucket(stage, feats, psnr):
     if stage is None:
         return None
     label = None
-    for f, name in PRIORITY[stage]:
+    for f, name in PRIORITY.get(stage, []):
         if f in feats:
             label = name
             break
@@ -369,9 +374,9 @@ def main():
             m = out[s]["step"]
             img = ""
             if m.get("thumb"):
-                img = f"<a href=\"step/{html.escape(m['worst_image'] or '')}\"><img loading=lazy src=\"step/{html.escape(m['thumb'])}\"></a>"
+                img = f"<a href=\"step/{q(m['worst_image'] or '')}\"><img loading=lazy src=\"step/{q(m['thumb'])}\"></a>"
             med = m.get("stages", {}).get(st, {}).get("psnr_median")
-            cells.append(f"<div class=ex>{img}<a href=\"step/{html.escape(m.get('report') or '')}/summary.md\">{html.escape(s)}</a> ({med:.1f} dB)</div>" if med is not None else html.escape(s))
+            cells.append(f"<div class=ex>{img}<a href=\"step/{q(m.get('report') or '')}/summary.md\">{html.escape(s)}</a> ({med:.1f} dB)</div>" if med is not None else html.escape(s))
         H.append(f"<tr><td>{i}</td><td>{html.escape(k)}</td><td>{len(v)}</td><td>{''.join(cells)}</td></tr>")
     H.append("</table></body></html>")
     open(os.path.join(rep, "index.html"), "w").write("\n".join(H))

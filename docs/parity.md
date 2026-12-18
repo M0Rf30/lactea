@@ -27,7 +27,7 @@ Reading the Lactea column: `Engine::…` is `crates/lactea/src/engine.rs` (+ `pa
 | load a preset from a path / `file://` | `core.h:108`, `PresetFactoryManager.hpp:64` | **Equivalent**: libraries never touch the filesystem (rule in `AGENTS.md`); `lactea_playlist_*` and the app/CLI read the file | – |
 | `idle://` + idle preset when nothing is loaded | `ProjectM.cpp:153-162, 290`, `IdlePreset.cpp:11-193` | **Done**, opt-in: `Engine::load_idle_preset()` (`IDLE_PRESET`, `lactea_load_idle_preset`); an engine without a preset renders none instead of switching to it. The preset is original, not projectM's HDR "M" logo | – |
 | smooth-transition flag of the load calls | `core.h:108,125`, `ProjectM.cpp:62-88,303` | **Done**: `Transition::{Cut,Soft{seconds}}`; C `lactea_load_preset_ex(.., transition_seconds)` (`0` = cut, `> 0` = soft cut; `lactea_load_preset` is the cut) | – |
-| `projectm_reset_textures` | `core.h:137`, `ProjectM.cpp:100` | **Done**: `Engine::reload_textures()` clears the engine's decode cache and re-resolves the running (and incoming) preset's textures and shape images from the provider without recompiling; C `lactea_reset_textures` also rescans the texture directory | – |
+| `projectm_reset_textures` | `core.h:137`, `ProjectM.cpp:100` | **Done**: `Engine::reload_textures()` clears the engine's decode cache and re-resolves the running (and incoming) preset's textures and shape images, and those of a running MilkDrop 2 / 3 blend's outgoing preset, from the provider without recompiling (preset sprites are not reloaded); C `lactea_reset_textures` also rescans the texture directory | – |
 | version components / string | `core.h:149,160` | **Done**: `lactea_version_components`, `lactea_version` (static strings, nothing to free) | – |
 | VCS revision string | `core.h:173` | **Done**: `lactea::VCS_VERSION` (`build.rs`: `git describe --always --dirty`, `"unknown"` outside a git checkout), `lactea_vcs_version` | – |
 | string alloc/free helpers | `memory.h:43,56` | **Equivalent**: only the playlist returns heap strings (`lactea_playlist_item`, `_get_filter`, `_items`), freed with `lactea_playlist_free_string[_array]` | – |
@@ -71,8 +71,8 @@ Reading the Lactea column: `Engine::…` is `crates/lactea/src/engine.rs` (+ `pa
 | feature | projectM | Lactea | left |
 |---|---|---|---|
 | add float PCM | `audio.h:62`, `PCM.cpp:39` | **Done**: `Engine::push_pcm_f32`, `lactea_push_pcm_f32`; non-finite samples are 0 (MD3: ±inf saturates, NaN is 0) | – |
-| add int16 PCM | `audio.h:80`, `PCM.cpp:47` (`128·s/32768`) | **Done**: `Analyzer::push_pcm_i16`, `Engine::push_pcm_i16`, `lactea_push_pcm_i16` | – |
-| add uint8 PCM | `audio.h:98`, `PCM.cpp:43` (`128·(s-128)/128`) | **Done**: `push_pcm_u8` (same three layers) | – |
+| add int16 PCM | `audio.h:80`, `PCM.cpp:47` (`128·s/32768`) | **Done**: `Analyzer::push_pcm_i16`, `Engine::push_pcm_i16`, `lactea_push_pcm_i16`; under `Compat::MilkDrop2` it also feeds the BeatDrop shader FFT history, like the float entry point | – |
+| add uint8 PCM | `audio.h:98`, `PCM.cpp:43` (`128·(s-128)/128`) | **Done**: `push_pcm_u8` (same three layers; same shader FFT feed under `Compat::MilkDrop2`) | – |
 | max samples | `audio.h:44`, `AudioConstants.hpp:8` (576) | **Done**: `lactea_audio::MAX_SAMPLES`, `Engine::pcm_max_samples()`, `lactea_pcm_max_samples` | – |
 | mono / stereo / N channels | `audio.h:58-59` | **Done**: the channel argument is the interleave count; mono is duplicated, channels > 2 are ignored | – |
 

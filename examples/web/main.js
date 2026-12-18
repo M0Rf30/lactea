@@ -291,6 +291,7 @@ function wireUi() {
 
   addEventListener("keydown", (e) => {
     if (e.target instanceof HTMLInputElement && e.target.type !== "checkbox") return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     switch (e.key.toLowerCase()) {
       case "n": case " ": next(); break;
       case "p": prev(); break;

@@ -113,11 +113,81 @@ pub(crate) fn collect_presets(args: &Args) -> Vec<PresetEntry> {
     out
 }
 
-/// Where the `D` key writes pipeline-stage images: `$LACTEA_DEBUG_DIR`, else `lactea-debug` in the
-/// system temporary directory.
+/// Where the `D` key writes pipeline-stage images: `$LACTEA_DEBUG_DIR`, else `lactea-debug` under
+/// `$XDG_RUNTIME_DIR` (per-user, mode 0700), else a fresh uniquely named directory in the system
+/// temporary directory, so no path another local user could pre-create is ever written to.
 fn debug_dump_dir() -> PathBuf {
-    std::env::var_os("LACTEA_DEBUG_DIR")
-        .map_or_else(|| std::env::temp_dir().join("lactea-debug"), PathBuf::from)
+    debug_dump_dir_in(
+        std::env::var_os("LACTEA_DEBUG_DIR"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        &std::env::temp_dir(),
+    )
+}
+
+fn debug_dump_dir_in(
+    explicit: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+    temp: &std::path::Path,
+) -> PathBuf {
+    if let Some(d) = explicit {
+        return PathBuf::from(d);
+    }
+    if let Some(r) = runtime.filter(|r| !r.is_empty()) {
+        return PathBuf::from(r).join("lactea-debug");
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    temp.join(format!("lactea-debug-{}-{nanos:08x}", std::process::id()))
+}
+
+/// Create `dir` (and parents) readable by this user only.
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Write `png` to `path` without following a symlink or overwriting a file this process did not
+/// create: `create_new` fails on any existing entry, and a stale file from an earlier run is
+/// unlinked (never followed) first.
+fn write_new_file(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let open = || {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(path)
+    };
+    let mut f = match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            open()?
+        }
+        r => r?,
+    };
+    f.write_all(png)
+}
+
+/// Write every stage as `lactea-debug-<frame>-<name>.png` into `dir`, creating it privately.
+fn dump_stages_to(dir: &std::path::Path, frame: u64, stages: Vec<(String, u32, u32, Vec<u8>)>) {
+    if let Err(e) = create_private_dir(dir) {
+        log::warn!("debug dump: cannot create {}: {e}", dir.display());
+        return;
+    }
+    for (name, w, h, rgba) in stages {
+        let path = dir.join(format!("lactea-debug-{frame:05}-{name}.png"));
+        let result = crate::capture::encode_png(w, h, rgba).and_then(|png| {
+            write_new_file(&path, &png).map_err(|e| format!("{}: {e}", path.display()))
+        });
+        match result {
+            Ok(()) => log::info!("wrote {}", path.display()),
+            Err(e) => log::warn!("debug dump: {e}"),
+        }
+    }
 }
 
 /// MD3 auto hard cut modes are 0 (off) ..= this (`--auto-hard-cut`).
@@ -721,18 +791,7 @@ impl App {
                 if stages.is_empty() {
                     log::warn!("this visualizer has no pipeline stages to dump");
                 }
-                let dir = debug_dump_dir();
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    log::warn!("debug dump: cannot create {}: {e}", dir.display());
-                } else {
-                    for (name, w, h, rgba) in stages {
-                        let path = dir.join(format!("lactea-debug-{:05}-{name}.png", self.frame));
-                        match crate::capture::save_png(&path, w, h, rgba) {
-                            Ok(()) => log::info!("wrote {}", path.display()),
-                            Err(e) => log::warn!("debug dump: {e}"),
-                        }
-                    }
-                }
+                dump_stages_to(&debug_dump_dir(), self.frame, stages);
             }
         }
         self.run = Some(run);
@@ -1110,6 +1169,45 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_dump_dir_is_never_a_predictable_shared_path() {
+        let tmp = std::path::Path::new("/tmp");
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            debug_dump_dir_in(os("/x"), os("/run/user/1"), tmp),
+            PathBuf::from("/x")
+        );
+        assert_eq!(
+            debug_dump_dir_in(None, os("/run/user/1"), tmp),
+            PathBuf::from("/run/user/1/lactea-debug")
+        );
+        let d = debug_dump_dir_in(None, None, tmp);
+        assert_ne!(d, tmp.join("lactea-debug"));
+        assert!(d.starts_with(tmp));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn debug_dump_is_private_and_does_not_follow_planted_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lactea-dump-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        create_private_dir(&dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let planted = dir.join("lactea-debug-00007-final.png");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        dump_stages_to(&dir, 7, vec![("final".into(), 1, 1, vec![1, 2, 3, 255])]);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(!planted.is_symlink());
+        assert_eq!(std::fs::read(&planted).unwrap()[1..4], *b"PNG");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn f8_cycles_off_through_seven_and_back() {

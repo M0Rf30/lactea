@@ -208,6 +208,18 @@ impl Analyzer {
         self.start = prev.start;
     }
 
+    /// The PCM ring as interleaved stereo float (`-1..1`, oldest frame first): what a
+    /// [`BeatDropShaderFft`] needs to continue from the samples this analyzer already holds.
+    pub fn pcm_f32(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(2 * WAVE_BUF);
+        for i in 0..WAVE_BUF {
+            let at = (self.start + i) % WAVE_BUF;
+            out.push(self.ring[0][at] / PCM_SCALE);
+            out.push(self.ring[1][at] / PCM_SCALE);
+        }
+        out
+    }
+
     /// Frames analysed so far (the `frame` counter used by the long-average switch at 50).
     pub fn frame_index(&self) -> u32 {
         self.frame_no

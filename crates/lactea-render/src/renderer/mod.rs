@@ -80,6 +80,16 @@ fn create_target(device: &wgpu::Device, w: u32, h: u32, label: &str) -> Tex {
     }
 }
 
+/// A non-sRGB twin of a `*Srgb` host target (`Renderer::draw_sprites_to_output`) with the bind group of the blit that
+/// writes it back.
+struct OutputScratch {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+}
+
 /// `texCoords` of projectM's warp shader: `RG16F`.
 const WARP_SINK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 
@@ -941,6 +951,8 @@ pub struct Renderer {
     warp_indices: Option<(wgpu::Buffer, u32)>,
     /// See [`Renderer::blit`]: per source image (`final`, then the two flash limiter images).
     blit_bg: std::cell::RefCell<[Option<wgpu::BindGroup>; 3]>,
+    /// See [`Renderer::draw_sprites_to_output`]: the non-sRGB stand-in sprites are drawn on for `*Srgb` outputs.
+    sprite_scratch: std::cell::RefCell<Option<OutputScratch>>,
     /// Size of the host target ([`Renderer::output_size`]); `cfg.width x cfg.height` is the internal image.
     out_size: (u32, u32),
     /// Internal image size relative to the output ([`Renderer::set_render_scale`]).
@@ -1231,6 +1243,7 @@ impl Renderer {
             geom,
             warp_indices,
             blit_bg: Default::default(),
+            sprite_scratch: Default::default(),
             out_size,
             render_scale,
             keep_feedback_on_resize: false,
@@ -1582,6 +1595,12 @@ impl Renderer {
         self.old_shaders = state.map(|s| s.0);
     }
 
+    /// Detach the old shaders and textures kept for a preset blend ([`Renderer::set_old_shader_state`]); `None` when
+    /// no blend keeps any. The engine swaps them in to resolve their textures again.
+    pub fn take_old_shader_state(&mut self) -> Option<ShaderState> {
+        self.old_shaders.take().map(ShaderState)
+    }
+
     /// Whether old shaders are being kept for a preset blend.
     pub fn has_old_shaders(&self) -> bool {
         self.old_shaders.is_some()
@@ -1894,6 +1913,13 @@ impl Renderer {
 
     /// Draw `draws` onto `target`, a view of the host's output (`RenderConfig::output_format`), loaded not cleared:
     /// sprites over a finished frame, e.g. over a soft cut's blend.
+    ///
+    /// On a `*Srgb` output the sprites must blend on the stored bytes like on a non-sRGB one, not in linear space (the
+    /// frame's own blit and `TransitionBlender` compensate the same way). The hardware would blend in linear space,
+    /// so the target is copied into a non-sRGB scratch texture of the same size, the sprites are drawn there and the
+    /// result is blitted back with the blit's sRGB decode. That needs the target's texture to have `COPY_SRC`; without
+    /// it the sprites are drawn straight onto the view and come out brighter than on a non-sRGB output. Other formats
+    /// are drawn on directly.
     pub fn draw_sprites_to_output(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1901,17 +1927,111 @@ impl Renderer {
         draws: &[SpriteDraw],
     ) {
         let refs: Vec<&SpriteDraw> = draws.iter().collect();
-        self.pipes
-            .sprites_for(&self.device, self.cfg.output_format)
-            .draw(
-                &self.device,
-                encoder,
-                target,
-                &self.pipes.bgl_tex,
-                self.pipes.sampler(Filter::Linear, Address::Wrap, false),
-                &self.sprite_images,
-                &refs,
-            );
+        let format = self.cfg.output_format;
+        let texture = target.texture();
+        let drawable = refs.iter().any(|d| {
+            self.sprite_images
+                .get(&d.image)
+                .is_some_and(|i| d.frame < i.frames.len())
+        });
+        if !drawable {
+            return;
+        }
+        if format.has_srgb_suffix()
+            && texture.format() == format
+            && texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            && texture.mip_level_count() == 1
+            && texture.sample_count() == 1
+            && texture.depth_or_array_layers() == 1
+        {
+            self.draw_sprites_via_scratch(encoder, target, &refs);
+            return;
+        }
+        self.sprites_onto(encoder, target, format, &refs);
+    }
+
+    fn sprites_onto(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        draws: &[&SpriteDraw],
+    ) {
+        self.pipes.sprites_for(&self.device, format).draw(
+            &self.device,
+            encoder,
+            view,
+            &self.pipes.bgl_tex,
+            self.pipes.sampler(Filter::Linear, Address::Wrap, false),
+            &self.sprite_images,
+            draws,
+        );
+    }
+
+    /// [`Renderer::draw_sprites_to_output`] for a copyable `*Srgb` target: copy to the scratch (raw bytes), draw
+    /// there, blit back decoded so the hardware's encode stores the same bytes.
+    fn draw_sprites_via_scratch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        draws: &[&SpriteDraw],
+    ) {
+        let texture = target.texture();
+        let size = (texture.width(), texture.height());
+        let format = texture.format().remove_srgb_suffix();
+        let mut slot = self.sprite_scratch.borrow_mut();
+        if slot
+            .as_ref()
+            .is_none_or(|s| s.size != size || s.format != format)
+        {
+            let scratch = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sprite scratch"),
+                size: texture.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = scratch.create_view(&wgpu::TextureViewDescriptor::default());
+            let blit_bg = self.blit_bind_group(&view, size, size, true, false);
+            *slot = Some(OutputScratch {
+                texture: scratch,
+                view,
+                blit_bg,
+                size,
+                format,
+            });
+        }
+        let Some(scratch) = slot.as_ref() else {
+            return;
+        };
+        encoder.copy_texture_to_texture(
+            texture.as_image_copy(),
+            scratch.texture.as_image_copy(),
+            texture.size(),
+        );
+        self.sprites_onto(encoder, &scratch.view, format, draws);
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sprites to output"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        rp.set_pipeline(&self.pipes.blit);
+        rp.set_bind_group(0, &scratch.blit_bg, &[]);
+        rp.draw(0..3, 0..1);
     }
 
     /// Read a stage back as `(width, height, RGBA8)` (row 0 = top). The command buffers of the

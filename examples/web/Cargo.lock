@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "lactea"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "gif",
  "lactea-abi",
@@ -341,29 +341,29 @@ dependencies = [
 
 [[package]]
 name = "lactea-abi"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "lactea-audio"
-version = "0.3.5"
+version = "0.3.6"
 
 [[package]]
 name = "lactea-eel"
-version = "0.3.5"
+version = "0.3.6"
 
 [[package]]
 name = "lactea-hlsl"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "lactea-abi",
 ]
 
 [[package]]
 name = "lactea-host"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "ash",
  "image",
@@ -377,15 +377,15 @@ dependencies = [
 
 [[package]]
 name = "lactea-jpeg"
-version = "0.3.5"
+version = "0.3.6"
 
 [[package]]
 name = "lactea-preset"
-version = "0.3.5"
+version = "0.3.6"
 
 [[package]]
 name = "lactea-render"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bytemuck",
  "lactea-abi",

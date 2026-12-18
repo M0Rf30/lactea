@@ -67,3 +67,54 @@ fn a_higher_attack_rises_faster() {
     assert!(one_frame(0.9) > one_frame(0.1));
     assert!(one_frame(0.5) > 0.0);
 }
+
+#[test]
+fn integer_pcm_gives_the_spectrum_of_the_equivalent_float_pcm() {
+    let float = tone(2048);
+    let i16s: Vec<i16> = float.iter().map(|s| (s * 32768.0) as i16).collect();
+    let u8s: Vec<u8> = float.iter().map(|s| (s * 128.0 + 128.0) as u8).collect();
+    // the integer samples are exactly representable as floats: `i16 / 32768` and `(u8 - 128) / 128`
+    let from_i16: Vec<f32> = i16s.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    let from_u8: Vec<f32> = u8s
+        .iter()
+        .map(|&s| (f32::from(s) - 128.0) / 128.0)
+        .collect();
+
+    let run = |push: &dyn Fn(&mut BeatDropShaderFft)| {
+        let mut f = BeatDropShaderFft::new();
+        push(&mut f);
+        for _ in 0..5 {
+            f.update(60.0, 0.5, 0.7);
+        }
+        (*f.smoothed(), *f.peak())
+    };
+    let want_i16 = run(&|f| f.push_pcm_f32(&from_i16, 2));
+    let want_u8 = run(&|f| f.push_pcm_f32(&from_u8, 2));
+    assert!(want_i16.0[512] > 0.05, "the tone is audible");
+    assert_eq!(run(&|f| f.push_pcm_i16(&i16s, 2)), want_i16);
+    assert_eq!(run(&|f| f.push_pcm_u8(&u8s, 2)), want_u8);
+    // mono feeds both channels
+    let mono_i16: Vec<i16> = i16s.iter().step_by(2).copied().collect();
+    assert_eq!(run(&|f| f.push_pcm_i16(&mono_i16, 1)), want_i16);
+}
+
+#[test]
+fn huge_samples_do_not_poison_the_state() {
+    let mut f = BeatDropShaderFft::new();
+    // finite samples this large overflow the transform
+    f.push_pcm_f32(&vec![1e35; 2 * 2048], 2);
+    f.update(60.0, 0.5, 0.7);
+    f.push_pcm_f32(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN], 2);
+    f.update(60.0, 0.5, 0.7);
+    assert!(f.smoothed().iter().chain(f.peak()).all(|v| v.is_finite()));
+
+    // normal input afterwards is analysed as if nothing had happened
+    f.push_pcm_f32(&tone(2048), 2);
+    for _ in 0..30 {
+        f.update(60.0, 0.5, 0.7);
+    }
+    assert!(f.smoothed().iter().chain(f.peak()).all(|v| v.is_finite()));
+    let bin = argmax(f.smoothed());
+    assert!((bin as i32 - 512).abs() <= 1, "bin {bin}");
+    assert!(f.smoothed()[bin] > 0.05, "{}", f.smoothed()[bin]);
+}

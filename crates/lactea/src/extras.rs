@@ -139,12 +139,15 @@ impl Engine {
     }
 
     /// `projectm_reset_textures`: forgets every texture the provider decoded and resolves the textures of the running
-    /// preset(s) again from the current provider (a host that changed the files behind it sees the new pixels).
-    /// Returns the texture names that stay unresolved. The preset's shader interfaces and shape images are kept, so
-    /// nothing is recompiled.
+    /// preset(s) again from the current provider (a host that changed the files behind it sees the new pixels). That
+    /// includes the outgoing preset of a running MilkDrop 2 / 3 blend, whose textures the renderer keeps next to its
+    /// old shaders. Returns the texture names that stay unresolved. The preset's shader interfaces and shape images
+    /// are kept, so nothing is recompiled. Preset sprites are not reloaded: they are decoded once per preset load.
     pub fn reload_textures(&mut self) -> Vec<String> {
         self.media_cache.clear();
         let mut report = PresetReport::default();
+        // the blend's outgoing preset lives in the active slot's renderer
+        let md2 = self.md2.take();
         for which in 0..2 {
             let slot = if which == 0 {
                 self.active.take()
@@ -152,6 +155,9 @@ impl Engine {
                 self.incoming.take()
             };
             let Some(mut slot) = slot else { continue };
+            if let Some(m) = md2.as_ref().filter(|_| which == 0) {
+                self.reload_old_textures(&mut slot.renderer, &m.old, &mut report);
+            }
             slot.renderer.clear_user_textures();
             let ifaces = std::mem::take(&mut slot.loaded.ifaces);
             self.resolve_textures(&mut slot.renderer, &ifaces, &mut report);
@@ -163,7 +169,35 @@ impl Engine {
                 self.incoming = Some(slot);
             }
         }
+        self.md2 = md2;
+        // the outgoing and the current preset may miss the same name
+        let mut seen = std::collections::HashSet::new();
+        report
+            .unresolved_textures
+            .retain(|n| seen.insert(n.clone()));
         report.unresolved_textures
+    }
+
+    /// [`Engine::reload_textures`] for the outgoing preset `old` of a blend: its textures are part of the state the
+    /// renderer keeps as the old shaders, so that state is installed for the duration of the resolve and set aside
+    /// again.
+    fn reload_old_textures(
+        &mut self,
+        renderer: &mut lactea_render::Renderer,
+        old: &super::Loaded,
+        report: &mut PresetReport,
+    ) {
+        let Some(old_state) = renderer.take_old_shader_state() else {
+            return;
+        };
+        let current = renderer.take_shader_state();
+        renderer.restore_shader_state(old_state);
+        renderer.clear_user_textures();
+        self.resolve_textures(renderer, &old.ifaces, report);
+        self.resolve_shape_images(renderer, &old.preset, report);
+        let old_state = renderer.take_shader_state();
+        renderer.restore_shader_state(current);
+        renderer.set_old_shader_state(Some(old_state));
     }
 }
 
@@ -390,6 +424,103 @@ mod tests {
             centre(&mut e)[0] > 200,
             "the decoded texture is kept until reset"
         );
+        assert!(e.reload_textures().is_empty());
+        let after = centre(&mut e);
+        assert!(after[1] > 200 && after[0] < 40, "{after:?}");
+    }
+
+    /// The outgoing preset of a running MilkDrop 2 blend samples its textures from the same renderer: a reset must
+    /// resolve them again, not leave the placeholder until the blend ends.
+    #[test]
+    fn reload_textures_keeps_the_textures_of_the_outgoing_preset_of_a_blend() {
+        use crate::{Compat, Image, TextureProvider};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Solid(Rc<Cell<[u8; 4]>>);
+        impl TextureProvider for Solid {
+            fn load(&mut self, name: &str) -> Option<Image> {
+                (name == "solid").then(|| Image {
+                    width: 2,
+                    height: 2,
+                    rgba8: self.0.get().repeat(4),
+                })
+            }
+            fn random_pool(&self) -> Vec<String> {
+                vec!["solid".into()]
+            }
+        }
+        // a composite shader and nothing else: the frame is the shader's colour
+        let comp = |body: &str| {
+            format!(
+                "MILKDROP_PRESET_VERSION=201\nPSVERSION=2\nPSVERSION_WARP=0\nPSVERSION_COMP=2\n[preset00]\n\
+                 fDecay=1\nfWaveAlpha=0\nfGammaAdj=1\ncomp_1=`shader_body\ncomp_2=`{{\ncomp_3=`  {body}\ncomp_4=`}}\n"
+            )
+        };
+
+        let Some((device, queue)) = gpu() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        let colour = Rc::new(Cell::new([255, 0, 0, 255]));
+        let mut e = Engine::new(
+            &device,
+            &queue,
+            EngineConfig {
+                width: 64,
+                height: 36,
+                mesh: [16, 12],
+                compat: Compat::MilkDrop2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        e.set_texture_provider(Box::new(Solid(colour.clone())));
+        let old = comp("ret = tex2D(sampler_solid, uv).xyz;");
+        e.load_preset(old.as_bytes(), "old", Transition::Cut)
+            .unwrap();
+        // a blend this long is still at its start: the outgoing preset is what shows
+        let new = comp("ret = float3(0, 0, 0);");
+        e.load_preset(new.as_bytes(), "new", Transition::Soft { seconds: 600.0 })
+            .unwrap();
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 36,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = tex.create_view(&Default::default());
+        let mut frame = 0u32;
+        let mut centre = |e: &mut Engine| {
+            for _ in 0..3 {
+                let mut enc = device.create_command_encoder(&Default::default());
+                e.render(
+                    &mut enc,
+                    &view,
+                    FrameClock {
+                        time: f64::from(frame) / 60.0,
+                        frame,
+                    },
+                );
+                queue.submit(Some(enc.finish()));
+                frame += 1;
+            }
+            let rgba = lactea_testutil::read_rgba8(&device, &queue, &tex, 64, 36);
+            let i = ((18 * 64 + 32) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        let before = centre(&mut e);
+        assert!(before[0] > 200 && before[1] < 40, "{before:?}");
+        colour.set([0, 255, 0, 255]);
         assert!(e.reload_textures().is_empty());
         let after = centre(&mut e);
         assert!(after[1] > 200 && after[0] < 40, "{after:?}");

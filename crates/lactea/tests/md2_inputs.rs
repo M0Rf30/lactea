@@ -301,6 +301,54 @@ fn get_fft_reads_the_beatdrop_spectrum() {
     assert!(p[1] > 100, "peak row {p:?}");
 }
 
+/// `lactea_push_pcm_i16` / `_u8` reach the shader FFT too: the same signal, pushed in any format, lights the same
+/// texels.
+#[test]
+fn integer_pcm_drives_the_shader_fft_like_float_pcm() {
+    let quarter_rate = |amp: f32| -> Vec<f32> {
+        (0..2048)
+            .flat_map(|i| {
+                let s = amp * (std::f32::consts::FRAC_PI_2 * i as f32).sin();
+                [s, s]
+            })
+            .collect()
+    };
+    let i16s: Vec<i16> = quarter_rate(0.5)
+        .iter()
+        .map(|s| (s * 32768.0) as i16)
+        .collect();
+    let u8s: Vec<u8> = quarter_rate(0.5)
+        .iter()
+        .map(|s| (s * 128.0 + 128.0) as u8)
+        .collect();
+    // the float signal the integer ones stand for (exactly representable)
+    let f_i16: Vec<f32> = i16s.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    let f_u8: Vec<f32> = u8s
+        .iter()
+        .map(|&s| (f32::from(s) - 128.0) / 128.0)
+        .collect();
+    let body = "ret = float3(get_fft(0.5), get_fft_peak(0.5), 0);";
+
+    let run = |push: &dyn Fn(&mut Engine)| -> Option<[u8; 4]> {
+        let mut r = Rig::new(Compat::MilkDrop2, 32, 24)?;
+        r.load(&preset(body, ""));
+        for f in 0..9 {
+            push(&mut r.engine);
+            r.render(f64::from(f) / 60.0);
+        }
+        Some(r.pixel(16, 12))
+    };
+    let Some(want_i16) = run(&|e| e.push_pcm_f32(&f_i16, 2)) else {
+        return eprintln!("skipping: no wgpu adapter");
+    };
+    assert!(want_i16[0] > 100, "the tone is visible {want_i16:?}");
+    assert_eq!(run(&|e| e.push_pcm_i16(&i16s, 2)), Some(want_i16));
+    assert_eq!(
+        run(&|e| e.push_pcm_u8(&u8s, 2)),
+        run(&|e| e.push_pcm_f32(&f_u8, 2))
+    );
+}
+
 #[test]
 fn get_fft_does_not_exist_in_projectm() {
     let mut r = rig!(Compat::ProjectM, 32, 24);

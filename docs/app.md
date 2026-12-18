@@ -62,7 +62,7 @@ depends on that git fork, which crates.io does not accept. The `gles` feature en
 | L | lock / unlock auto-advance |
 | F, F11, double-click | fullscreen (cursor hidden while fullscreen) |
 | Esc, Q | quit |
-| D | write every pipeline stage of the last frame as PNG into `$LACTEA_DEBUG_DIR` (default `<temp dir>/lactea-debug`) |
+| D | write every pipeline stage of the last frame as PNG into `$LACTEA_DEBUG_DIR` (default `$XDG_RUNTIME_DIR/lactea-debug`, else a fresh `lactea-debug-<pid>-<n>` directory under the temp dir; created mode 0700, files created exclusively without following symlinks) |
 | F8 | cycle the MD3 auto hard cut mode off, 1 ... 7, off (MilkDrop 3 mode only: `--compat milkdrop3`, or `auto` on a MilkDrop 3 preset; logs `auto hard cut needs a MilkDrop 3 preset ...` otherwise) |
 
 Auto-advance every `--duration S` (default 30, 0 = never) unless locked; `--shuffle` picks the next
@@ -160,7 +160,8 @@ logged at `info`); `--no-download` turns that off. The pack texture folders join
   `OwnedDisplayHandle` (needed by GLES on Wayland, harmless elsewhere). App id `lactea`.
 * Surface format: first of `Bgra8Unorm`, `Rgba8Unorm`; otherwise the sRGB variant (then the
   visualizer is told the sRGB format and compensates — the engine does, see
-  `EngineConfig::output_format`). Present mode Fifo; `--no-vsync` prefers Mailbox, then Immediate.
+  `EngineConfig::output_format`); an sRGB surface is configured with `COPY_SRC` when the platform allows it, which user sprites
+  need to match a non-sRGB render. Present mode Fifo; `--no-vsync` prefers Mailbox, then Immediate.
 * Rendering is always at physical pixels (HiDPI aware); `Resized` events are coalesced into one
   reconfigure per frame and forwarded to `Visualizer::resize` (the engine clears its feedback image
   on resize, so mid-run resizes visibly restart the feedback). `Engine::resize` is fallible (a size beyond the

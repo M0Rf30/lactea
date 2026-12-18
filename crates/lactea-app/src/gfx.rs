@@ -39,6 +39,12 @@ pub fn choose_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFor
         .or_else(|| formats.first().copied())
 }
 
+/// Whether the surface configuration adds `COPY_SRC` for sprites: an sRGB surface the platform lets us read.
+/// Sprites on `*Srgb` output are drawn on a copy of the frame (`Renderer::draw_sprites_to_output`).
+fn wants_copy_src(format: wgpu::TextureFormat, supported: wgpu::TextureUsages) -> bool {
+    format.has_srgb_suffix() && supported.contains(wgpu::TextureUsages::COPY_SRC)
+}
+
 pub fn choose_present_mode(modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
     use wgpu::PresentMode as P;
     if vsync {
@@ -109,6 +115,10 @@ impl Gfx {
                     "--screenshot: the surface does not support reading back frames".into(),
                 );
             }
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        if wants_copy_src(format, caps.usages) {
+            // the engine draws user sprites over a `*Srgb` frame through a copy of it
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
         config.present_mode = choose_present_mode(&caps.present_modes, vsync);
@@ -220,6 +230,15 @@ mod tests {
             choose_format(&[F::Rgba8Unorm, F::Bgra8Unorm]),
             Some(F::Bgra8Unorm)
         );
+    }
+
+    #[test]
+    fn srgb_surfaces_get_copy_src_when_supported() {
+        use wgpu::TextureUsages as U;
+        let all = U::RENDER_ATTACHMENT | U::COPY_SRC;
+        assert!(wants_copy_src(F::Bgra8UnormSrgb, all));
+        assert!(!wants_copy_src(F::Bgra8UnormSrgb, U::RENDER_ATTACHMENT));
+        assert!(!wants_copy_src(F::Bgra8Unorm, all));
     }
 
     #[test]

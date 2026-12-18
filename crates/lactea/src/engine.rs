@@ -931,6 +931,11 @@ impl Engine {
         self.cfg.compat = compat;
         let mut analyzer = new_analyzer(&self.cfg);
         analyzer.take_pcm_from(&self.analyzer);
+        // the BeatDrop shader FFT only sees PCM pushed while its rules are active: it continues from the analyzer's
+        // ring (576 frames, fewer than its 2048-frame window)
+        if compat.rules().md2_shader_inputs {
+            self.md2_in.seed_pcm(&self.analyzer.pcm_f32());
+        }
         let owner =
             GlobalMemory::sharing_rng_with_dialect(&self.rng_owner, eel_dialect(&compat.rules()));
         CompatUndo {

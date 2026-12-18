@@ -194,14 +194,14 @@ impl Tr<'_> {
                 // matrix element m[i][j]  (HLSL row i, column j) -> WGSL m[j][i]
                 if let Expr::Index(mb, ri) = &**b {
                     let mv = self.expr(mb)?;
-                    if let Ty::Mat(..) = mv.ty {
-                        let r = self.index_str(ri)?;
-                        let c = self.index_str(i)?;
+                    if let Ty::Mat(rows, cols) = mv.ty {
+                        let r = self.index_str(ri, rows as usize)?;
+                        let c = self.index_str(i, cols as usize)?;
                         return Ok(V::new(format!("{}[{c}][{r}]", mv.s), Ty::F));
                     }
                 }
                 let bv = self.expr(b)?;
-                let idx = self.index_str(i)?;
+                let idx = self.index_str(i, Self::index_len(&bv.ty))?;
                 match &bv.ty {
                     Ty::Arr(el, _) => Ok(V::new(format!("{}[{idx}]", bv.s), (**el).clone())),
                     Ty::Vec(s, _) => Ok(V::new(format!("{}[{idx}]", mp(&bv.s)), Ty::Sc(*s))),
@@ -284,10 +284,45 @@ impl Tr<'_> {
         v
     }
 
-    fn index_str(&mut self, i: &Expr) -> R<String> {
-        if let Expr::Int(v) = i
-            && *v >= 0
-        {
+    /// Number of valid indices for `t`; `None` when `t` is not indexable (the caller reports that).
+    fn index_len(t: &Ty) -> Option<usize> {
+        match t {
+            Ty::Arr(_, n) => Some(*n),
+            Ty::Vec(_, n) => Some(*n as usize),
+            Ty::Mat(r, _) => Some(*r as usize),
+            _ => None,
+        }
+    }
+
+    /// Value of an integer-literal index (optionally signed), if it is one.
+    fn const_index(i: &Expr) -> Option<i128> {
+        match i {
+            Expr::Int(v) => Some(*v as i128),
+            Expr::Unary(UnOp::Plus, e) => Self::const_index(e),
+            Expr::Unary(UnOp::Neg, e) => Self::const_index(e).map(|v| -v),
+            Expr::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b) => {
+                let (a, b) = (Self::const_index(a)?, Self::const_index(b)?);
+                match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    _ => a.checked_mul(b),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Index expression as WGSL; constant indices are checked against `len` and the i32 range.
+    fn index_str(&mut self, i: &Expr, len: impl Into<Option<usize>>) -> R<String> {
+        if let Some(v) = Self::const_index(i) {
+            if v < 0 || v > i32::MAX as i128 {
+                return terr(format!("index {v} is out of range"));
+            }
+            if let Some(n) = len.into()
+                && v as usize >= n
+            {
+                return terr(format!("index {v} is out of bounds for length {n}"));
+            }
             return Ok(v.to_string());
         }
         let v = self.expr(i)?;
@@ -783,11 +818,11 @@ impl Tr<'_> {
                     let mv = self.lvalue(mb);
                     if let Ok(Lv {
                         kind: LvKind::Plain(ms),
-                        ty: Ty::Mat(..),
+                        ty: Ty::Mat(rows, cols),
                     }) = mv
                     {
-                        let r = self.index_str(ri)?;
-                        let c = self.index_str(i)?;
+                        let r = self.index_str(ri, rows as usize)?;
+                        let c = self.index_str(i, cols as usize)?;
                         return Ok(Lv {
                             kind: LvKind::Plain(format!("{ms}[{c}][{r}]")),
                             ty: Ty::F,
@@ -795,7 +830,7 @@ impl Tr<'_> {
                     }
                 }
                 let base = self.lvalue(b)?;
-                let idx = self.index_str(i)?;
+                let idx = self.index_str(i, Self::index_len(&base.ty))?;
                 match (base.kind, &base.ty) {
                     (LvKind::Plain(s), Ty::Arr(el, _)) => Ok(Lv {
                         kind: LvKind::Plain(format!("{s}[{idx}]")),

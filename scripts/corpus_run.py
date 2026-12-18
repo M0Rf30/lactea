@@ -165,15 +165,21 @@ def main():
             if os.environ.get("NO_SSIM"):
                 cmd.append("--no-ssim")
             # cand roots may hold dumps of other chunks only if --keep-cand; --ids-file selects ours
+            stale = os.path.join(out, "corpus.json")
+            if os.path.isfile(stale):
+                os.remove(stale)
             p = sh(cmd, capture_output=True)
-            if not os.path.isfile(os.path.join(out, "corpus.json")):
+            if p.returncode not in (0, 1) or not os.path.isfile(os.path.join(out, "corpus.json")):
                 sys.exit(f"fdcompare failed: {p.stderr.decode()[-2000:]}")
             shutil.copy(os.path.join(out, "corpus.json"), parts[mode])
             if mode == "step":
                 f0 = os.path.join(env["REPORT"], "frame0")
+                stale0 = os.path.join(f0, "corpus.json")
+                if os.path.isfile(stale0):
+                    os.remove(stale0)
                 p0 = sh([env["FDCOMPARE"], "corpus", env["REF"], cand, "--out", f0, "--gate", gate, "--ids-file", ids_file,
                          "--frames", "0", "--images", "none", "--no-vars"], capture_output=True)
-                if os.path.isfile(os.path.join(f0, "corpus.json")):
+                if p0.returncode in (0, 1) and os.path.isfile(os.path.join(f0, "corpus.json")):
                     shutil.copy(os.path.join(f0, "corpus.json"), os.path.join(env["REPORT"], "parts", f"frame0.{k:03d}.json"))
             if not a.keep_cand:
                 for s in ch:

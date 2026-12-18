@@ -77,10 +77,35 @@ impl BeatDropShaderFft {
     /// mono feeds both). Only the newest [`SHADER_FFT_WINDOW`] frames are kept; `channels == 0` or a slice shorter
     /// than one frame is a no-op, a trailing partial frame is ignored, a non-finite sample counts as 0.
     pub fn push_pcm_f32(&mut self, interleaved: &[f32], channels: usize) {
+        self.push_scaled(interleaved, channels, 0.0, 1.0);
+    }
+
+    /// Append interleaved signed 16-bit PCM (full scale 32768): the history of [`push_pcm_f32`](Self::push_pcm_f32)
+    /// for the same signal (the [`Analyzer`](crate::Analyzer) scales it the same way).
+    pub fn push_pcm_i16(&mut self, interleaved: &[i16], channels: usize) {
+        self.push_scaled(interleaved, channels, 0.0, 32768.0);
+    }
+
+    /// Append interleaved unsigned 8-bit PCM (silence is 128), like [`push_pcm_i16`](Self::push_pcm_i16).
+    pub fn push_pcm_u8(&mut self, interleaved: &[u8], channels: usize) {
+        self.push_scaled(interleaved, channels, 128.0, 128.0);
+    }
+
+    /// `(s - offset) / amplitude` maps every input format onto `-1..1` exactly (the divisors are powers of two).
+    fn push_scaled<T: Copy + Into<f32>>(
+        &mut self,
+        interleaved: &[T],
+        channels: usize,
+        offset: f32,
+        amplitude: f32,
+    ) {
         if channels == 0 {
             return;
         }
-        let clean = |s: f32| if s.is_finite() { s } else { 0.0 };
+        let clean = |s: T| {
+            let v = (s.into() - offset) / amplitude;
+            if v.is_finite() { v } else { 0.0 }
+        };
         let frames = interleaved.chunks_exact(channels);
         // frames older than one window can never be read
         let skip = frames.len().saturating_sub(SHADER_FFT_WINDOW);
@@ -109,6 +134,10 @@ impl BeatDropShaderFft {
             head.copy_from_slice(&ring[..self.start]);
             self.fft.time_to_frequency_domain(&wave, s);
         }
+        // finite but huge samples overflow the transform to inf / NaN; a bin like that carries no level
+        for v in spec.iter_mut().flatten().filter(|v| !v.is_finite()) {
+            *v = 0.0;
+        }
 
         let mut mono_spec = [0.0f32; SHADER_FFT_BINS];
         for ((m, l), r) in mono_spec.iter_mut().zip(&spec[0]).zip(&spec[1]) {
@@ -118,6 +147,15 @@ impl BeatDropShaderFft {
         let mut sum_sq = 0.0f32;
         for m in &mono_spec {
             sum_sq += m * m;
+        }
+        // A sum of huge bins can still overflow (or turn `l + r` into inf), and one non-finite value would stay in the
+        // running state for good: the analysis starts over, as silence.
+        if !sum_sq.is_finite() {
+            self.rms = 0.1;
+            self.smoothed = [0.0; SHADER_FFT_BINS];
+            self.peak = [0.0; SHADER_FFT_BINS];
+            self.peak_hold = [0; SHADER_FFT_BINS];
+            return;
         }
         let rms = (sum_sq / SHADER_FFT_BINS as f32).sqrt().max(1e-5);
         let tau = if rms > self.rms { 2.0f32 } else { 5.0 };

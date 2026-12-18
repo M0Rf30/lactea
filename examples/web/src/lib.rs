@@ -186,10 +186,11 @@ impl Lactea {
         if width == 0 || height == 0 || (width, height) == (self.config.width, self.config.height) {
             return Ok(());
         }
+        self.engine.resize(width, height).map_err(js_err)?;
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        self.engine.resize(width, height).map_err(js_err)
+        Ok(())
     }
 
     /// Renders and presents one frame at `time` seconds.

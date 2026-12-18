@@ -18,6 +18,11 @@ engine.render(&mut enc, &target_view, FrameClock { time, frame });
 queue.submit([enc.finish()]);
 ```
 
+`target_view` must be a view of a texture of `output_format` with `RENDER_ATTACHMENT`. With a `*Srgb` format the texture also
+needs `COPY_SRC` (for a surface: add it to `SurfaceConfiguration::usage` when `get_capabilities(..).usages` has it): user
+sprites (`projectm_sprite_*`) drawn over a soft cut are blended on a copy of the frame so they match a non-sRGB render;
+without `COPY_SRC` they are drawn straight onto the view and come out brighter. Non-sRGB formats need nothing extra.
+
 ## Preset packs (`lactea-host`, feature `packs`)
 
 Hosts that ship no presets can offer downloadable packs. `lactea_host::packs` has a catalog of packs

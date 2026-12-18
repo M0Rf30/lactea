@@ -995,7 +995,7 @@ impl Renderer {
 
     /// Bind group of the blit shader: `src` (`src_size`) resampled to `dst_size`; `srgb` decodes for an sRGB target,
     /// `keep_alpha` passes the source alpha on (feedback images) instead of writing opaque pixels.
-    fn blit_bind_group(
+    pub(super) fn blit_bind_group(
         &self,
         src: &wgpu::TextureView,
         src_size: (u32, u32),

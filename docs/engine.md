@@ -368,7 +368,7 @@ Feature-by-feature audit against projectM's headers: `docs/parity.md`. What it a
 * **Burn and reload** (`extras.rs`): `Engine::burn_texture(rgba8, w, h, [left, top, width, height])` draws one opaque
   quad into the image the next warp reads (both presets during a soft cut; no-op before the first preset);
   `Engine::reload_textures()` clears the decode cache and re-resolves the running presets' textures and shape images
-  without recompiling shaders (`projectm_reset_textures`); it returns the names that stay unresolved.
+  (including the outgoing preset of a running MilkDrop 2 / 3 blend; preset sprites stay as loaded) without recompiling shaders (`projectm_reset_textures`); it returns the names that stay unresolved.
 * **Logging**: the engine crates log through the `log` facade (shader fallbacks and rejected shaders warn, failed
   preset loads error, unresolved textures debug / warn); `lactea::VCS_VERSION` is `git describe --always --dirty` at
   build time (`"unknown"` outside a checkout). The C API bridges the facade to `lactea_set_log_callback`.
@@ -376,7 +376,8 @@ Feature-by-feature audit against projectM's headers: `docs/parity.md`. What it a
   `set_ctrl_keys(CtrlKeys)`, `set_date_time(DateTime)` / `clear_date_time()` and `monitor()` feed and read the
   `mousex .. totalseconds` expression variables and the shader constants `_c14` / `_c15` / `_c16`; the shader FFT
   textures come from `lactea_audio::BeatDropShaderFft` (rules `md2_input_vars`, `md2_shader_inputs`;
-  `docs/divergences.md`). During an MD2 preset blend `blend_vars` mixes `mousex` / `mousey` and the date variables, snaps
+  `docs/divergences.md`) and are fed by all three PCM entry points (`push_pcm_f32/i16/u8`); an auto-compat switch into
+  MilkDrop 2 seeds the history from the analyzer's 576-frame ring (the older part of the 2048-frame window is silence). During an MD2 preset blend `blend_vars` mixes `mousex` / `mousey` and the date variables, snaps
   `mousedown` / `mouseclick` at the snap point and does not blend `ctrl*` (BeatDrop-Music-Visualizer `milkdropfs.cpp:916-930`);
   a preset's per-frame init code sees the current host inputs (`state.cpp:1794`). `monitor` lives in the per-frame context only and
   persists across frames (`milkdropfs.cpp:616, 838`); a load starts it from the init code's value (0 if never written).

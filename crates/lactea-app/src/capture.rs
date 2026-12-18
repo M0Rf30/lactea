@@ -114,3 +114,12 @@ pub fn save_png(path: &Path, w: u32, h: u32, rgba: Vec<u8>) -> Result<(), String
     img.save_with_format(path, image::ImageFormat::Png)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
+
+/// PNG-encode an RGBA8 buffer in memory.
+pub fn encode_png(w: u32, h: u32, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("bad pixel buffer size")?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}

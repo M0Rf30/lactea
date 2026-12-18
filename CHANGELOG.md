@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-18
+
+### Added
+
+- **hlsl:** Make d3d9_float_rules match Windows D3DX9 output ([#76](https://github.com/M0Rf30/lactea/pull/76))
+
+### Fixed
+
+- **hlsl:** Sincos aliasing, reversed clamp bounds, loop counter scope and indexed input writes ([#75](https://github.com/M0Rf30/lactea/pull/75))
+- Bound hostile preset input and repair --deterministic and pack install ([#71](https://github.com/M0Rf30/lactea/pull/71))
+- Harden shader translation, BeatDrop audio input, sRGB sprites and preset parsing ([#73](https://github.com/M0Rf30/lactea/pull/73))
+- Harden engine, C API and tooling against invalid input; repair sRGB sprites and CI checks ([#74](https://github.com/M0Rf30/lactea/pull/74))
+
+
 ## [0.3.6] - 2026-12-14
 
 ### Changed

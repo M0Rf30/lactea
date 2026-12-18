@@ -16,8 +16,9 @@ fn f_rot2_0(p_p_18: vec2<f32>, p_a_20: f32) -> vec2<f32> {
     var a_21: f32 = p_a_20;
     var s_22: f32;
     var c_23: f32;
-    s_22 = sin(a_21);
-    c_23 = cos(a_21);
+    let t_24 = a_21;
+    s_22 = sin(t_24);
+    c_23 = cos(t_24);
     return vec2<f32>(((p_19.x * c_23) - (p_19.y * s_22)), ((p_19.x * s_22) + (p_19.y * c_23)));
 }
 
@@ -33,8 +34,8 @@ fn f_PS_2(p__vDiffuse_1: vec4<f32>, p__uv_3: vec4<f32>, p__rad_ang_5: vec2<f32>,
     f_split_1((uv_4.xy.x * 8.0f), &out_16, &out_17);
     i_9 = out_16;
     f_10 = out_17;
-    var p_24: vec2<f32> = f_rot2_0((uv_4.xy - 0.5f), ((mu.c[2].x * 0.3f) + i_9));
-    ret_8 = ((textureSample(tex_sampler_main, smp_sampler_main, (p_24 + 0.5f))).xyz * (0.5f + (0.5f * f_10)));
+    var p_25: vec2<f32> = f_rot2_0((uv_4.xy - 0.5f), ((mu.c[2].x * 0.3f) + i_9));
+    ret_8 = ((textureSample(tex_sampler_main, smp_sampler_main, (p_25 + 0.5f))).xyz * (0.5f + (0.5f * f_10)));
     (*p__return_value_7) = vec4<f32>(ret_8.xyz, vDiffuse_2.w);
 }
 

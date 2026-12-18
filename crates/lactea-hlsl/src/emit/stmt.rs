@@ -57,8 +57,8 @@ impl Tr<'_> {
                 Ok(())
             }
             Stmt::For(init, cond, step, body) => {
-                self.open("{");
-                self.push_scope();
+                // D3DX keeps a `for (int i ..)` counter alive after the loop: declare it in the enclosing
+                // block (WGSL names are unique, so earlier code keeps seeing an outer `i`).
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
@@ -78,8 +78,6 @@ impl Tr<'_> {
                     self.expr_stmt(st)?;
                     self.close();
                 }
-                self.close();
-                self.pop_scope();
                 self.close();
                 Ok(())
             }

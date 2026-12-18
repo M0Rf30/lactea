@@ -840,6 +840,16 @@ impl Tr<'_> {
                         kind: LvKind::Plain(format!("{s}[{idx}]")),
                         ty: Ty::Sc(*sc),
                     }),
+                    // `uv[0] = ..` on a swizzled base (`_uv.xy[0]`) writes the component the swizzle selects
+                    (LvKind::Swz(s, sel), Ty::Vec(sc, _)) => match idx.parse::<usize>() {
+                        Ok(k) => Ok(Lv {
+                            kind: LvKind::Plain(format!("{s}.{}", SW[sel[k]])),
+                            ty: Ty::Sc(*sc),
+                        }),
+                        Err(_) => Err(TranslateError::Unsupported(
+                            "dynamic index into a swizzled lvalue".into(),
+                        )),
+                    },
                     _ => Err(TranslateError::Unsupported(
                         "assignment to this indexed lvalue".into(),
                     )),

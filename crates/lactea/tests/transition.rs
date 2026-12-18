@@ -353,3 +353,61 @@ fn failed_load_keeps_the_running_transition() {
     assert!(rig.engine.transition_progress().is_some());
     rig.step();
 }
+
+/// A soft cut with a duration that can never elapse is a hard cut, not a blend that never ends.
+#[test]
+fn non_finite_or_non_positive_soft_cut_is_a_hard_cut() {
+    for seconds in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+        let Some(mut rig) = Rig::new(true, 1) else {
+            eprintln!("SKIP: no wgpu adapter");
+            return;
+        };
+        rig.engine
+            .load_preset(solid(1.0, 0.0, 0.0).as_bytes(), "red", Transition::Cut)
+            .unwrap();
+        rig.step();
+        rig.engine
+            .load_preset(
+                solid(0.0, 0.0, 1.0).as_bytes(),
+                "blue",
+                Transition::Soft { seconds },
+            )
+            .unwrap();
+        assert!(rig.engine.transition_info().is_none(), "{seconds}");
+        assert_eq!(rig.engine.active_preset_name(), Some("blue"));
+    }
+}
+
+#[test]
+fn forced_blend_inputs_of_the_wrong_size_are_an_error() {
+    let Some(mut rig) = Rig::new(true, 1) else {
+        eprintln!("SKIP: no wgpu adapter");
+        return;
+    };
+    assert!(
+        rig.engine
+            .force_next_blend_inputs(Some((vec![0; 3], vec![0; 3])))
+            .is_err()
+    );
+    let ok = vec![0u8; (W * H * 4) as usize];
+    assert!(
+        rig.engine
+            .force_next_blend_inputs(Some((ok.clone(), ok)))
+            .is_ok()
+    );
+}
+
+#[test]
+fn preset_duration_ignores_values_that_are_not_positive_and_finite() {
+    let Some(mut rig) = Rig::new(true, 1) else {
+        eprintln!("SKIP: no wgpu adapter");
+        return;
+    };
+    let before = rig.engine.preset_duration();
+    for v in [f64::NAN, 0.0, -2.0, f64::INFINITY] {
+        rig.engine.set_preset_duration(v);
+        assert_eq!(rig.engine.preset_duration(), before);
+    }
+    rig.engine.set_preset_duration(7.0);
+    assert_eq!(rig.engine.preset_duration(), 7.0);
+}

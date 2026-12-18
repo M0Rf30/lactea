@@ -327,8 +327,8 @@ impl Playlist {
     }
 
     /// `projectm_playlist_insert_preset` (use [`INSERT_AT_END`] to append). Rejected when empty,
-    /// filtered out, or a duplicate with `allow_duplicates == false`. History indices at or after
-    /// `index` shift by one.
+    /// filtered out, or a duplicate with `allow_duplicates == false`. The position, a parked retry and
+    /// history indices at or after `index` shift by one, so they keep naming the same items.
     pub fn insert_preset(&mut self, filename: &str, index: u32, allow_duplicates: bool) -> bool {
         if filename.is_empty() || !self.filter.passes(filename) {
             return false;
@@ -343,6 +343,14 @@ impl Playlist {
                 if *h >= index {
                     *h += 1;
                 }
+            }
+            if self.position >= index {
+                self.position += 1;
+            }
+            if let Some(r) = &mut self.retry
+                && r.index >= index
+            {
+                r.index += 1;
             }
             self.items.insert(index as usize, filename.to_string());
         }
@@ -383,7 +391,9 @@ impl Playlist {
         added
     }
 
-    /// Removes one item; history entries for it disappear, later ones shift down.
+    /// Removes one item; history entries for it disappear, later ones shift down, and so do the position and a
+    /// parked retry when they lie after it. A position on the removed item stays, now naming the item that slid
+    /// into the slot (the walk of a failed load continues from there).
     pub fn remove_preset(&mut self, index: u32) -> bool {
         if index as usize >= self.items.len() {
             return false;
@@ -393,6 +403,14 @@ impl Playlist {
             if *h > index {
                 *h -= 1;
             }
+        }
+        if self.position > index {
+            self.position -= 1;
+        }
+        if let Some(r) = &mut self.retry
+            && r.index > index
+        {
+            r.index -= 1;
         }
         self.items.remove(index as usize);
         true
@@ -851,6 +869,33 @@ mod tests {
         assert_eq!(q.set_index(0), Some(0));
         assert_eq!(q.set_index(0), Some(0));
         assert_eq!(q.history(), vec![0]);
+    }
+
+    #[test]
+    fn insert_and_remove_keep_the_position_on_its_item() {
+        let mut p = list(&["a", "b", "c", "d"]);
+        p.set_index(2);
+        assert!(p.insert_preset("x", 0, true));
+        assert_eq!(p.position(), 3);
+        assert_eq!(p.item(p.position()), Some("c"));
+        assert!(p.remove_preset(0));
+        assert_eq!(p.item(p.position()), Some("c"));
+        // removing the item before it also keeps it
+        assert!(p.remove_preset(1));
+        assert_eq!(p.position(), 1);
+        assert_eq!(p.item(1), Some("c"));
+    }
+
+    #[test]
+    fn removing_the_last_item_while_on_it_still_navigates() {
+        let mut p = list(&["a", "b", "c"]);
+        p.set_index(2);
+        assert!(p.remove_preset(2));
+        assert_eq!(p.play_previous(false, ok), 1);
+        let mut q = list(&["a", "b", "c"]);
+        q.set_index(2);
+        q.remove_preset(2);
+        assert_eq!(q.play_last(false, ok), 0); // history [0] -> back to a
     }
 
     #[test]

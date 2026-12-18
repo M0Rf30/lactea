@@ -143,6 +143,8 @@ fn syntax_and_semantics() {
         "memset(5, 3, 10); x = megabuf(7); y = megabuf(15); z = megabuf(4)",
         "memset(65530, 3, 20); x = megabuf(65535); y = megabuf(65536); z = megabuf(65545)",
         "memcpy(65530, 0, 20); memset(0, 1, 30); memcpy(65530, 0, 20); x = megabuf(65540)",
+        "memset(131070, 9, 4); memcpy(196606, 131070, 4); memcpy(65534, 196606, 4)",
+        "i = 0; loop(8, gmegabuf(65532 + i) = i + 1; i += 1); gmegabuf(131071) = 3",
         "memset(-5, 3, 10); x = megabuf(0); y = megabuf(4); z = megabuf(5)",
         "memcpy(-5, 0, 10); memcpy(0, -5, 10); x = megabuf(0)",
         "memset(8388600, 2, 100); x = megabuf(8388607)",

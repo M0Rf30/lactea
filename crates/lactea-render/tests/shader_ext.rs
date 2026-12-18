@@ -103,6 +103,23 @@ fn px(img: &[u8], x: u32, y: u32) -> [u8; 3] {
     [img[i], img[i + 1], img[i + 2]]
 }
 
+/// A shader that is not valid WGSL is an `Err` on every target, not a panic at draw time.
+#[test]
+fn invalid_shader_is_rejected() {
+    let (device, queue) = gpu_or_skip!();
+    let mut r = Renderer::new(&device, &queue, cfg(Compat::MilkDrop3)).unwrap();
+    for body in ["return no_such_value;", "return 1.0;"] {
+        assert!(matches!(
+            r.set_comp_shader(Some(plain(body))),
+            Err(lactea_render::RenderError::Shader(_))
+        ));
+        assert!(matches!(
+            r.set_warp_shader(Some(plain(body))),
+            Err(lactea_render::RenderError::Shader(_))
+        ));
+    }
+}
+
 /// `FrameInput::ext.mouse` is `mx.mouse` (`_c14`), all four components, negative values included; a frame that does
 /// not set it sees the neutral `(-1, -1, 0, 0)`.
 #[test]

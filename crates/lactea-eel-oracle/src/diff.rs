@@ -2,7 +2,7 @@
 //! identical inputs and compare every observable bitwise (NaN == NaN).
 
 use crate::{OracleContext, OracleGlobals, OracleProgram};
-use lactea_eel::{Context, GlobalMemory, PROJECTM_DEFAULT_SEED, Program};
+use lactea_eel::{Context, GlobalMemory, MEM_ITEMS, PROJECTM_DEFAULT_SEED, Program};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -366,7 +366,10 @@ impl Pair {
                 return Err(Mismatch::new("reg", format!("reg{i:02}"), a, b));
             }
         }
-        for i in 0..1024 {
+        // The first cells, then the two cells either side of every 65536-cell block boundary
+        // (the unit memcpy / memset / allocation work in).
+        let boundaries = (1..MEM_ITEMS / 65536).flat_map(|k| (k * 65536 - 2)..(k * 65536 + 2));
+        for i in (0..1024).chain(boundaries).chain([MEM_ITEMS - 1]) {
             let (a, b) = (self.rust.megabuf(i), self.c.megabuf(i as i32));
             if !same(a, b) {
                 return Err(Mismatch::new("megabuf", format!("megabuf[{i}]"), a, b));

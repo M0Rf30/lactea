@@ -266,7 +266,12 @@ fn bare(preset: &str, status: Status, error: Option<String>) -> CorpusEntry {
     }
 }
 
+/// Thumbnail path of preset `id`. The sanitised id alone would map `a b` and `a_b` to one file, so
+/// the FNV-1a hash of the raw id keeps every id's path distinct.
 fn thumb_name(id: &str) -> String {
+    let hash = id.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
     let safe: String = id
         .chars()
         .map(|c| {
@@ -277,7 +282,7 @@ fn thumb_name(id: &str) -> String {
             }
         })
         .collect();
-    format!("thumbs/{safe}.png")
+    format!("thumbs/{safe}-{hash:08x}.png")
 }
 
 fn worst_triptych(report: &Report) -> Option<String> {
@@ -787,6 +792,17 @@ mod tests {
     use super::*;
     use crate::dump::DumpWriter;
     use crate::report::tests::{gradient, test_meta};
+
+    #[test]
+    fn thumb_names_stay_distinct_for_ids_that_sanitise_alike() {
+        let (a, b) = (thumb_name("a b"), thumb_name("a_b"));
+        assert_ne!(a, b);
+        assert_eq!(a, thumb_name("a b"), "stable across calls");
+        for n in [&a, &b] {
+            assert!(n.starts_with("thumbs/a_b-") && n.ends_with(".png"), "{n}");
+        }
+        assert!(!thumb_name("x/y\\z")["thumbs/".len()..].contains(['/', '\\']));
+    }
 
     fn write_preset(root: &Path, id: &str, frames: u32, shift: u8) {
         let w = DumpWriter::create(root.join(id), test_meta(32, 24, frames)).unwrap();

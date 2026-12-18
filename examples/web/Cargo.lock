@@ -369,6 +369,7 @@ dependencies = [
  "image",
  "lactea",
  "lactea-jpeg",
+ "log",
  "objc2",
  "objc2-metal",
  "pollster",
@@ -389,6 +390,7 @@ version = "0.3.6"
 dependencies = [
  "bytemuck",
  "lactea-abi",
+ "naga",
  "pollster",
  "wgpu",
 ]

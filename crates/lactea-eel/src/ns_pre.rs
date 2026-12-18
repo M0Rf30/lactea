@@ -37,6 +37,12 @@ struct Sym {
     func: &'static str,
 }
 
+impl Sym {
+    fn bool_chain(&self) -> bool {
+        matches!(self.func, "_and" | "_or")
+    }
+}
+
 const fn sym(a: u8, b: u8, lscan: i8, rscan: u8, func: &'static str) -> Sym {
     Sym {
         op: [a, b],
@@ -208,8 +214,9 @@ fn split_left(buf: &mut Vec<u8>, sy: &Sym, max_depth: u32) -> Result<Option<Vec<
         if ch == b')' {
             lsem += 1;
             // A left operand nested deeper than the limit is rejected by the parser
-            // anyway; stopping here keeps long `^` / `%` chains linear.
-            if lsem > max_depth as i32 {
+            // anyway; stopping here keeps long `^` / `%` chains linear.  The `&&` / `||`
+            // spine is exempt: the parser walks it iteratively, so its parentheses are not nesting.
+            if lsem > max_depth as i32 && !sy.bool_chain() {
                 return Err(());
             }
         } else if ch == b'(' {

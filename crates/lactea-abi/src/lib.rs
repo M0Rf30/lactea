@@ -347,11 +347,15 @@ impl Default for RunConfig {
 /// sample frames `[start, end)` returned here (per channel; interleave as the API requires).
 /// Frame time is exactly `n / fps` seconds.
 ///
-/// `fps` must be non-zero. The products are computed in `u128`, so large frame numbers
-/// cannot overflow intermediate math.
+/// `fps == 0` has no frame time and yields the empty range `(0, 0)`. The products are computed in `u128`, so
+/// large frame numbers cannot overflow intermediate math (results beyond `u64` saturate).
 pub fn pcm_range(frame: u64, sample_rate: u64, fps: u64) -> (u64, u64) {
-    let at = |f: u64| (u128::from(f) * u128::from(sample_rate) / u128::from(fps)) as u64;
-    (at(frame), at(frame + 1))
+    if fps == 0 {
+        return (0, 0);
+    }
+    let at =
+        |f: u128| u64::try_from(f * u128::from(sample_rate) / u128::from(fps)).unwrap_or(u64::MAX);
+    (at(u128::from(frame)), at(u128::from(frame) + 1))
 }
 
 /// On-disk dump layout produced by the projectM reference renderer and by lactea,
@@ -444,6 +448,13 @@ pub mod dump {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pcm_range_survives_zero_fps_and_the_last_frame() {
+        assert_eq!(super::pcm_range(5, 48_000, 0), (0, 0));
+        let (a, b) = super::pcm_range(u64::MAX, 48_000, 60);
+        assert!(a <= b);
+    }
+
     use super::*;
 
     #[test]

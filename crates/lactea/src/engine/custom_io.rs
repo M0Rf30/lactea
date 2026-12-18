@@ -92,9 +92,80 @@ impl Engine {
         self.strict_code = true;
         let built = self.build_loaded(text.as_bytes(), &name, &mut slot.renderer, true);
         self.strict_code = false;
-        let (loaded, report) = built?;
+        let (mut loaded, report) = built?;
+        // the clock keeps running: the rebuilt preset continues the old one's time, frame count and base-value slide
+        loaded.start_time = slot.loaded.start_time;
+        loaded.frames = slot.loaded.frames;
+        loaded.floats = std::mem::take(&mut slot.loaded.floats);
         slot.loaded = loaded;
         slot.last = LastFrame::default();
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Engine, EngineConfig, FrameClock, Transition};
+
+    #[test]
+    fn import_keeps_the_running_clock_of_the_preset() {
+        let Some((device, queue)) = lactea_testutil::gpu() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        let mut e = Engine::new(
+            &device,
+            &queue,
+            EngineConfig {
+                width: 32,
+                height: 24,
+                mesh: [8, 8],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        e.load_preset(
+            b"MILKDROP_PRESET_VERSION=100\nfDecay=1\n",
+            "p",
+            Transition::Cut,
+        )
+        .unwrap();
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 24,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        for n in 0..5u32 {
+            let mut enc = device.create_command_encoder(&Default::default());
+            e.render(
+                &mut enc,
+                &view,
+                FrameClock {
+                    time: f64::from(n) / 60.0,
+                    frame: n,
+                },
+            );
+            queue.submit(Some(enc.finish()));
+        }
+        let (start, frames) = {
+            let l = &e.active.as_ref().unwrap().loaded;
+            (l.start_time, l.frames)
+        };
+        assert_eq!(frames, 5);
+        let wave = b"wavecode_0_enabled=1\nwavecode_0_samples=32\n";
+        e.import_custom_wave(0, wave).unwrap();
+        let l = &e.active.as_ref().unwrap().loaded;
+        assert_eq!((l.start_time, l.frames), (start, frames));
     }
 }

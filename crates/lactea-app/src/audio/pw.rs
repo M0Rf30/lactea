@@ -162,17 +162,15 @@ fn session(
     ready: &mut Option<mpsc::Sender<Result<(), String>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let core = context.connect_rc(None)?;
-    let lost = Rc::new(Cell::new(false));
     let _core_listener = core
         .add_listener_local()
         .error({
-            let (ml, lost) = (mainloop.clone(), lost.clone());
+            let ml = mainloop.clone();
             let shared = shared.clone();
             move |id, _seq, res, msg| {
                 log::error!("pipewire core error (object {id}): {msg} (res {res})");
                 // -EPIPE on the core object: the daemon went away.
                 if id == 0 && res == -32 {
-                    lost.set(true);
                     shared.set_failure(Some("PipeWire connection lost".into()));
                     ml.quit();
                 }

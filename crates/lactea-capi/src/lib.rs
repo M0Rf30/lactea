@@ -6,6 +6,11 @@
 //! into caller memory, tightly packed RGBA8, row 0 = top). `lactea_render_async` +
 //! `lactea_read_frame` read back without waiting for the GPU: the frames arrive a frame or two later.
 //!
+//! ABI: the structs the host hands over by pointer (`LacteaConfig`, `LacteaSwitchSettings`, `LacteaImage`, the
+//! Vulkan and Metal host structs) have no size or version field, and a release may add fields to them. The
+//! header (`include/lactea.h`) and the library must therefore come from the same release; mixing them reads or
+//! writes past a struct. `lactea_version` / `lactea_version_components` report the library's release.
+//!
 //! Threading: an engine handle must be used from one thread at a time. Error strings
 //! (`lactea_last_error`) are thread-local. Nothing here unwinds across the C boundary: panics
 //! become [`LacteaStatus::Panic`].
@@ -77,7 +82,8 @@ pub const LACTEA_COMPAT_MILKDROP3: LacteaCompat = 2;
 /// mode in use. Before the first load the mode is projectM.
 pub const LACTEA_COMPAT_AUTO: LacteaCompat = 3;
 
-/// Construction parameters. Fill with `lactea_config_default` and override fields.
+/// Construction parameters. Fill with `lactea_config_default` and override fields. The struct has no size field:
+/// compile against the `lactea.h` of the library you load (see `lactea_version`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LacteaConfig {
@@ -98,7 +104,7 @@ pub struct LacteaConfig {
     pub sample_rate: u32,
     /// Frame rate presets see as `fps`.
     pub fps: u32,
-    /// Seconds a preset is meant to run (`progress = elapsed / duration`).
+    /// Seconds a preset is meant to run (`progress = elapsed / duration`); finite and `> 0`.
     pub preset_duration: f64,
     /// MilkDrop 3 `AutoHardCutMode`: 0 = off, 1..=6 beat-driven instant preset changes (reported as
     /// hard-cut requests, see `lactea_poll_switch_request`), 7 = a random effect injected into the
@@ -513,8 +519,8 @@ unsafe fn engine_config(config: *const LacteaConfig) -> Option<EngineConfig> {
         };
         cfg.sample_rate = c.sample_rate;
         cfg.fps = c.fps;
-        if !c.preset_duration.is_finite() {
-            set_error("preset_duration must be finite");
+        if !(c.preset_duration.is_finite() && c.preset_duration > 0.0) {
+            set_error("preset_duration must be finite and > 0");
             return None;
         }
         cfg.preset_duration = c.preset_duration;
@@ -1535,7 +1541,8 @@ pub unsafe extern "C" fn lactea_get_mesh_size(
     })
 }
 
-/// Sub-texel offset added to warp UVs (`projectm_set_texel_offset`).
+/// Sub-texel offset added to warp UVs (`projectm_set_texel_offset`). NaN or infinite values are
+/// `InvalidArgument`.
 ///
 /// # Safety
 /// `engine` valid.
@@ -1546,6 +1553,9 @@ pub unsafe extern "C" fn lactea_set_texel_offset(
     y: f32,
 ) -> LacteaStatus {
     with_engine_mut(engine, |e| {
+        if let Err(status) = check_finite(&[("x", f64::from(x)), ("y", f64::from(y))]) {
+            return status;
+        }
         e.engine.set_texel_offset([x, y]);
         LacteaStatus::Ok
     })
@@ -1680,7 +1690,8 @@ pub unsafe extern "C" fn lactea_get_compat(
 /// Defaults (what a fresh engine reports): 1.0, true, 1.0, false, `config.preset_duration`, 3.0, false,
 /// 20.0, 2.0, 10.0. `beat_sensitivity` is clamped to 0..2 and, like `aspect_correction`, stored only
 /// (projectM does not use either anywhere else); reading `hard_cut_duration` back truncates it to
-/// whole seconds like projectM.
+/// whole seconds like projectM. The struct has no size field: compile against the `lactea.h` of the library you
+/// load (see `lactea_version`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LacteaSwitchSettings {
@@ -1692,9 +1703,9 @@ pub struct LacteaSwitchSettings {
     pub easter_egg: f32,
     /// `true` suppresses `lactea_poll_switch_request`.
     pub preset_locked: bool,
-    /// Display time in seconds; also the `progress` preset variable's denominator.
+    /// Display time in seconds; also the `progress` preset variable's denominator. Finite and `> 0`.
     pub preset_duration: f64,
-    /// Seconds a soft cut blends the old and the new preset.
+    /// Seconds a soft cut blends the old and the new preset. Finite and `>= 0` (0 = every switch is a hard cut).
     pub soft_cut_duration: f64,
     /// Whether a loud beat (see `hard_cut_sensitivity`) may request a hard cut.
     pub hard_cut_enabled: bool,
@@ -1744,7 +1755,8 @@ pub unsafe extern "C" fn lactea_get_switch_settings(
 
 /// Apply preset-switching settings (see `LacteaSwitchSettings`). Typical use: read, change a field,
 /// write back. A write that does not change `preset_locked` leaves the pending request state alone.
-/// A NaN or infinite field is `InvalidArgument` and nothing is applied.
+/// A NaN or infinite field, a `preset_duration` that is not `> 0` or a negative `soft_cut_duration` is
+/// `InvalidArgument` and nothing is applied.
 ///
 /// # Safety
 /// `engine` valid; `settings` readable.
@@ -1767,6 +1779,15 @@ pub unsafe extern "C" fn lactea_set_switch_settings(
             ("preset_duration_rand", s.preset_duration_rand),
         ]) {
             return status;
+        }
+        if s.preset_duration <= 0.0 {
+            return fail(LacteaStatus::InvalidArgument, "preset_duration must be > 0");
+        }
+        if s.soft_cut_duration < 0.0 {
+            return fail(
+                LacteaStatus::InvalidArgument,
+                "soft_cut_duration must be >= 0",
+            );
         }
         e.restore_soft_cut = None; // an explicit setting wins over a running soft cut's override
         let c = &mut e.control;
@@ -3500,6 +3521,324 @@ mod tests {
             assert_eq!(lactea_sprite_count(e), 1);
             lactea_sprite_destroy_all(e);
             assert_eq!(lactea_sprite_count(e), 0);
+            lactea_destroy(e);
+        }
+    }
+    #[test]
+    fn config_rejects_a_preset_duration_that_is_not_positive_and_finite() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cfg = LacteaConfig {
+                preset_duration: bad,
+                ..default_config()
+            };
+            assert!(unsafe { engine_config(&cfg) }.is_none(), "{bad}");
+            let msg = unsafe { CStr::from_ptr(lactea_last_error()) }.to_string_lossy();
+            assert!(msg.contains("preset_duration"), "{msg}");
+            assert!(unsafe { lactea_create(&cfg) }.is_null());
+        }
+        let ok = LacteaConfig {
+            preset_duration: 0.001,
+            ..default_config()
+        };
+        assert!(unsafe { engine_config(&ok) }.is_some_and(|c| c.preset_duration == 0.001));
+    }
+
+    #[test]
+    fn switch_settings_and_texel_offset_are_range_checked() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        unsafe {
+            let before = switch_settings(e);
+            for (preset, soft, field) in [
+                (0.0, 3.0, "preset_duration"),
+                (-1.0, 3.0, "preset_duration"),
+                (10.0, -0.5, "soft_cut_duration"),
+                (10.0, f64::NEG_INFINITY, "soft_cut_duration"),
+            ] {
+                let mut s = before;
+                (s.preset_duration, s.soft_cut_duration) = (preset, soft);
+                s.hard_cut_duration = 99.0;
+                assert_eq!(
+                    lactea_set_switch_settings(e, &s),
+                    LacteaStatus::InvalidArgument,
+                    "{preset} {soft}"
+                );
+                let msg = CStr::from_ptr(lactea_last_error()).to_string_lossy();
+                assert!(msg.contains(field), "{msg}");
+                // nothing of the rejected write was applied
+                let now = switch_settings(e);
+                assert_eq!(now.preset_duration, before.preset_duration);
+                assert_eq!(now.soft_cut_duration, before.soft_cut_duration);
+                assert_eq!(now.hard_cut_duration, before.hard_cut_duration);
+            }
+            // the boundaries that are valid: no soft cut at all, a tiny display time
+            let mut s = before;
+            (s.preset_duration, s.soft_cut_duration) = (0.001, 0.0);
+            assert_eq!(lactea_set_switch_settings(e, &s), LacteaStatus::Ok);
+            assert_eq!(switch_settings(e).soft_cut_duration, 0.0);
+
+            assert_eq!(lactea_set_texel_offset(e, 0.25, -0.5), LacteaStatus::Ok);
+            for (x, y) in [
+                (f32::NAN, 0.0),
+                (0.0, f32::INFINITY),
+                (f32::NEG_INFINITY, 0.0),
+            ] {
+                assert_eq!(
+                    lactea_set_texel_offset(e, x, y),
+                    LacteaStatus::InvalidArgument
+                );
+            }
+            let (mut x, mut y) = (0.0, 0.0);
+            lactea_get_texel_offset(e, &mut x, &mut y);
+            assert_eq!((x, y), (0.25, -0.5), "a rejected offset changes nothing");
+            lactea_destroy(e);
+        }
+    }
+
+    #[test]
+    fn render_scale_and_flash_limit_validate_their_arguments() {
+        unsafe {
+            assert_eq!(
+                lactea_set_render_scale(null_mut(), 1.0),
+                LacteaStatus::InvalidArgument
+            );
+            assert_eq!(
+                lactea_set_flash_limit(null_mut(), 0.6),
+                LacteaStatus::InvalidArgument
+            );
+            // the getters have defaults for a NULL engine
+            assert_eq!(lactea_render_scale(null()), 1.0);
+            assert_eq!(lactea_flash_limit(null()), 0.0);
+        }
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        unsafe {
+            assert_eq!(
+                lactea_set_render_scale(e, f32::NAN),
+                LacteaStatus::InvalidArgument
+            );
+            assert_eq!(
+                lactea_render_scale(e),
+                1.0,
+                "a rejected scale changes nothing"
+            );
+            assert_eq!(lactea_set_render_scale(e, 0.5), LacteaStatus::Ok);
+            assert_eq!(lactea_render_scale(e), 0.5);
+            // out-of-range values clamp to 0.25..=2
+            assert_eq!(lactea_set_render_scale(e, 100.0), LacteaStatus::Ok);
+            assert_eq!(lactea_render_scale(e), 2.0);
+            assert_eq!(lactea_set_render_scale(e, 0.0), LacteaStatus::Ok);
+            assert_eq!(lactea_render_scale(e), 0.25);
+
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1] {
+                assert_eq!(
+                    lactea_set_flash_limit(e, bad),
+                    LacteaStatus::InvalidArgument,
+                    "{bad}"
+                );
+                assert_eq!(lactea_flash_limit(e), 0.0);
+            }
+            assert_eq!(lactea_set_flash_limit(e, 0.6), LacteaStatus::Ok);
+            assert_eq!(lactea_flash_limit(e), 0.6);
+            assert_eq!(
+                lactea_set_flash_limit(e, f32::NAN),
+                LacteaStatus::InvalidArgument
+            );
+            assert_eq!(
+                lactea_flash_limit(e),
+                0.6,
+                "a rejected limit keeps the old one"
+            );
+            assert_eq!(lactea_set_flash_limit(e, 0.0), LacteaStatus::Ok);
+            assert_eq!(lactea_flash_limit(e), 0.0);
+            lactea_destroy(e);
+        }
+    }
+
+    /// Net live heap bytes of the current thread, to show that a call released what it was handed.
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        pub(super) struct Counting;
+
+        // SAFETY: forwards to `System`; the counter is a const-initialised thread-local `Cell` (no allocation, no
+        // destructor), so touching it from inside the allocator is sound.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+                LIVE.with(|c| c.set(c.get() + l.size() as isize));
+                unsafe { System.alloc(l) }
+            }
+            unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+                LIVE.with(|c| c.set(c.get() - l.size() as isize));
+                unsafe { System.dealloc(p, l) }
+            }
+            unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+                LIVE.with(|c| c.set(c.get() + l.size() as isize));
+                unsafe { System.alloc_zeroed(l) }
+            }
+            unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+                LIVE.with(|c| c.set(c.get() + new as isize - l.size() as isize));
+                unsafe { System.realloc(p, l, new) }
+            }
+        }
+
+        pub(super) fn live() -> isize {
+            LIVE.with(Cell::get)
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: heap::Counting = heap::Counting;
+
+    const WAVE_PRESET: &[u8] = b"[preset00]\nfDecay=0.9\nfWaveAlpha=1\nwave_r=1\nwave_g=0.4\nwave_b=0.1\nwave_x=0.5\nwave_y=0.5\nper_frame_1=wave_x=0.5+0.3*sin(time*3);\n";
+
+    unsafe fn frame(e: *mut LacteaEngine, n: u32) -> Vec<u8> {
+        let mut out = vec![0u8; 64 * 36 * 4];
+        assert_eq!(
+            unsafe {
+                lactea_render_to_buffer(e, f64::from(n) / 60.0, n, out.as_mut_ptr(), out.len())
+            },
+            LacteaStatus::Ok
+        );
+        out
+    }
+
+    #[test]
+    fn prepared_preset_renders_the_frames_of_a_direct_load() {
+        let (Some(direct), Some(staged)) = (engine(), engine()) else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        unsafe {
+            assert_eq!(
+                lactea_load_preset(
+                    direct,
+                    WAVE_PRESET.as_ptr(),
+                    WAVE_PRESET.len(),
+                    c"w".as_ptr()
+                ),
+                LacteaStatus::Ok
+            );
+            let preparer = lactea_preparer_new(staged);
+            assert!(!preparer.is_null());
+            let mut prepared = null_mut();
+            assert_eq!(
+                lactea_prepare_preset(
+                    preparer,
+                    WAVE_PRESET.as_ptr(),
+                    WAVE_PRESET.len(),
+                    c"w".as_ptr(),
+                    &mut prepared
+                ),
+                LacteaStatus::Ok
+            );
+            assert!(!prepared.is_null());
+            // the preparer does not reference the engine: free it before the load
+            lactea_preparer_free(preparer);
+            assert_eq!(
+                lactea_load_prepared(staged, prepared, 0.0),
+                LacteaStatus::Ok
+            );
+            let mut any = false;
+            for n in 0..3 {
+                let (a, b) = (frame(direct, n), frame(staged, n));
+                any |= a.iter().any(|&v| v != 0);
+                assert_eq!(a, b, "frame {n}");
+            }
+            assert!(any, "the comparison needs a picture");
+
+            // an unparsable preset (empty) is a Preset error with a NULL result, and the arguments are checked
+            let mut out = std::ptr::dangling_mut::<LacteaPrepared>();
+            let preparer = lactea_preparer_new(staged);
+            assert_eq!(
+                lactea_prepare_preset(preparer, null(), 0, null(), &mut out),
+                LacteaStatus::Preset
+            );
+            assert!(out.is_null());
+            assert_eq!(
+                lactea_prepare_preset(preparer, null(), 1, null(), &mut out),
+                LacteaStatus::InvalidArgument
+            );
+            assert_eq!(
+                lactea_prepare_preset(preparer, null(), 0, null(), null_mut()),
+                LacteaStatus::InvalidArgument
+            );
+            assert_eq!(
+                lactea_prepare_preset(null(), null(), 0, null(), &mut out),
+                LacteaStatus::InvalidArgument
+            );
+            assert!(out.is_null());
+            assert!(lactea_preparer_new(null_mut()).is_null());
+            lactea_preparer_free(preparer);
+            lactea_preparer_free(null_mut());
+            lactea_prepared_free(null_mut());
+            lactea_destroy(direct);
+            lactea_destroy(staged);
+        }
+    }
+
+    #[test]
+    fn load_prepared_consumes_the_preset_on_every_path() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        unsafe {
+            let preparer = lactea_preparer_new(e);
+            // large enough that a leaked copy stands out from the error strings
+            let big = [
+                lactea::IDLE_PRESET.as_bytes(),
+                &b"\n"[..],
+                &[b' '; 4096][..],
+            ]
+            .concat();
+            let prepare = || {
+                let mut p = null_mut();
+                let s =
+                    lactea_prepare_preset(preparer, big.as_ptr(), big.len(), c"w".as_ptr(), &mut p);
+                assert_eq!(s, LacteaStatus::Ok);
+                p
+            };
+            // Each round hands a prepared preset to a call that must refuse it; a leak would leave the preset's
+            // heap behind (the first round also warms the thread's error string).
+            let round = |engine: *mut LacteaEngine, seconds: f64, want: LacteaStatus| {
+                let base = heap::live();
+                let p = prepare();
+                let held = heap::live() - base;
+                assert_eq!(lactea_load_prepared(engine, p, seconds), want);
+                (held, heap::live() - base)
+            };
+            for (engine, seconds) in [
+                (null_mut(), 0.0),
+                (e, -1.0),
+                (e, f64::NAN),
+                (e, f64::INFINITY),
+            ] {
+                round(engine, seconds, LacteaStatus::InvalidArgument);
+                let (held, leaked) = round(engine, seconds, LacteaStatus::InvalidArgument);
+                assert!(held > 1024, "a prepared preset holds memory ({held})");
+                assert!(
+                    leaked.abs() < 256,
+                    "engine {engine:?}, {seconds}: {leaked} bytes outlive the call (preset: {held})"
+                );
+            }
+            // a NULL prepared preset is an argument error
+            assert_eq!(
+                lactea_load_prepared(e, null_mut(), 0.0),
+                LacteaStatus::InvalidArgument
+            );
+            // the same engine still takes a valid load afterwards
+            assert_eq!(lactea_load_prepared(e, prepare(), 0.0), LacteaStatus::Ok);
+            lactea_preparer_free(preparer);
             lactea_destroy(e);
         }
     }

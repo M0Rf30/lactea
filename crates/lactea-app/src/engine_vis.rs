@@ -195,6 +195,10 @@ impl Visualizer for EngineVisualizer {
         self.engine.push_pcm_f32(interleaved, channels);
     }
 
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.engine.set_sample_rate(sample_rate);
+    }
+
     fn dump_stages(&mut self) -> Vec<(String, u32, u32, Vec<u8>)> {
         // the warped stage is a per-frame copy the engine only keeps once asked: from the next frame on
         self.engine.set_capture_stages(true);

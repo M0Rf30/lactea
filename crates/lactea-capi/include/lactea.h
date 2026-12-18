@@ -73,7 +73,8 @@ typedef struct LacteaPreparer LacteaPreparer;
 // from C is a valid Rust value; unknown values are rejected with `LACTEA_STATUS_INVALID_ARGUMENT`.
 typedef int32_t LacteaCompat;
 
-// Construction parameters. Fill with `lactea_config_default` and override fields.
+// Construction parameters. Fill with `lactea_config_default` and override fields. The struct has no size field:
+// compile against the `lactea.h` of the library you load (see `lactea_version`).
 typedef struct {
   // Render width in pixels, `1..=LACTEA_MAX_DIMENSION`.
   uint32_t width;
@@ -92,7 +93,7 @@ typedef struct {
   uint32_t sample_rate;
   // Frame rate presets see as `fps`.
   uint32_t fps;
-  // Seconds a preset is meant to run (`progress = elapsed / duration`).
+  // Seconds a preset is meant to run (`progress = elapsed / duration`); finite and `> 0`.
   double preset_duration;
   // MilkDrop 3 `AutoHardCutMode`: 0 = off, 1..=6 beat-driven instant preset changes (reported as
   // hard-cut requests, see `lactea_poll_switch_request`), 7 = a random effect injected into the
@@ -128,7 +129,8 @@ typedef void (*LacteaSwitchFailedFn)(const char *preset_name, const char *messag
 // Defaults (what a fresh engine reports): 1.0, true, 1.0, false, `config.preset_duration`, 3.0, false,
 // 20.0, 2.0, 10.0. `beat_sensitivity` is clamped to 0..2 and, like `aspect_correction`, stored only
 // (projectM does not use either anywhere else); reading `hard_cut_duration` back truncates it to
-// whole seconds like projectM.
+// whole seconds like projectM. The struct has no size field: compile against the `lactea.h` of the library you
+// load (see `lactea_version`).
 typedef struct {
   // Stored only; clamped to 0..=2.
   float beat_sensitivity;
@@ -138,9 +140,9 @@ typedef struct {
   float easter_egg;
   // `true` suppresses `lactea_poll_switch_request`.
   bool preset_locked;
-  // Display time in seconds; also the `progress` preset variable's denominator.
+  // Display time in seconds; also the `progress` preset variable's denominator. Finite and `> 0`.
   double preset_duration;
-  // Seconds a soft cut blends the old and the new preset.
+  // Seconds a soft cut blends the old and the new preset. Finite and `>= 0` (0 = every switch is a hard cut).
   double soft_cut_duration;
   // Whether a loud beat (see `hard_cut_sensitivity`) may request a hard cut.
   bool hard_cut_enabled;
@@ -628,7 +630,8 @@ LacteaStatus lactea_set_mesh_size(LacteaEngine *engine, uint32_t width, uint32_t
 // `engine` NULL or valid; the pointers NULL or writable.
 void lactea_get_mesh_size(const LacteaEngine *engine, uint32_t *width, uint32_t *height);
 
-// Sub-texel offset added to warp UVs (`projectm_set_texel_offset`).
+// Sub-texel offset added to warp UVs (`projectm_set_texel_offset`). NaN or infinite values are
+// `InvalidArgument`.
 //
 // # Safety
 // `engine` valid.
@@ -687,11 +690,13 @@ LacteaStatus lactea_get_switch_settings(const LacteaEngine *engine, LacteaSwitch
 
 // Apply preset-switching settings (see `LacteaSwitchSettings`). Typical use: read, change a field,
 // write back. A write that does not change `preset_locked` leaves the pending request state alone.
-// A NaN or infinite field is `InvalidArgument` and nothing is applied.
+// A NaN or infinite field, a `preset_duration` that is not `> 0` or a negative `soft_cut_duration` is
+// `InvalidArgument` and nothing is applied.
 //
 // # Safety
 // `engine` valid; `settings` readable.
-LacteaStatus lactea_set_switch_settings(LacteaEngine *engine, const LacteaSwitchSettings *settings);
+LacteaStatus lactea_set_switch_settings(LacteaEngine *engine,
+                                        const LacteaSwitchSettings *settings);
 
 // Did the last rendered frames ask for a preset change (`projectm_preset_switch_requested_event`)?
 // Returns `true` once per request and stores `*is_hard_cut` (beat-driven cut vs display time up;
@@ -1031,10 +1036,11 @@ char *lactea_playlist_item(LacteaPlaylist *playlist, uint32_t index);
 
 // `projectm_playlist_add_path`: appends the `.milk`, `.prjm` and `.milk2` files of the directory
 // `path` (also below it with `recurse_subdirs`), sorted by path. Returns how many were added;
-// the filter and `allow_duplicates` apply.
+// the filter and `allow_duplicates` apply. Playlist entries are UTF-8: files whose path is not are
+// skipped, and a `path` that is not valid UTF-8 adds nothing (`lactea_last_error` says why).
 //
 // # Safety
-// `playlist` valid; `path` NUL-terminated.
+// `playlist` valid; `path` NUL-terminated UTF-8.
 uint32_t lactea_playlist_add_path(LacteaPlaylist *playlist,
                                   const char *path,
                                   bool recurse_subdirs,
@@ -1044,7 +1050,7 @@ uint32_t lactea_playlist_add_path(LacteaPlaylist *playlist,
 // (`UINT32_MAX` appends).
 //
 // # Safety
-// `playlist` valid; `path` NUL-terminated.
+// `playlist` valid; `path` NUL-terminated UTF-8.
 uint32_t lactea_playlist_insert_path(LacteaPlaylist *playlist,
                                      const char *path,
                                      uint32_t index,
@@ -1054,7 +1060,7 @@ uint32_t lactea_playlist_insert_path(LacteaPlaylist *playlist,
 // `projectm_playlist_add_preset`.
 //
 // # Safety
-// `playlist` valid; `filename` NUL-terminated.
+// `playlist` valid; `filename` NUL-terminated UTF-8.
 bool lactea_playlist_add_preset(LacteaPlaylist *playlist,
                                 const char *filename,
                                 bool allow_duplicates);
@@ -1063,7 +1069,7 @@ bool lactea_playlist_add_preset(LacteaPlaylist *playlist,
 // duplicate rejected it.
 //
 // # Safety
-// `playlist` valid; `filename` NUL-terminated.
+// `playlist` valid; `filename` NUL-terminated UTF-8.
 bool lactea_playlist_insert_preset(LacteaPlaylist *playlist,
                                    const char *filename,
                                    uint32_t index,
@@ -1072,7 +1078,7 @@ bool lactea_playlist_insert_preset(LacteaPlaylist *playlist,
 // `projectm_playlist_add_presets`: returns how many of the `count` names were added.
 //
 // # Safety
-// `playlist` valid; `filenames` points to `count` NUL-terminated strings.
+// `playlist` valid; `filenames` points to `count` NUL-terminated UTF-8 strings.
 uint32_t lactea_playlist_add_presets(LacteaPlaylist *playlist,
                                      const char *const *filenames,
                                      uint32_t count,
@@ -1081,7 +1087,7 @@ uint32_t lactea_playlist_add_presets(LacteaPlaylist *playlist,
 // `projectm_playlist_insert_presets`: the accepted names keep their order from `index` on.
 //
 // # Safety
-// `playlist` valid; `filenames` points to `count` NUL-terminated strings.
+// `playlist` valid; `filenames` points to `count` NUL-terminated UTF-8 strings.
 uint32_t lactea_playlist_insert_presets(LacteaPlaylist *playlist,
                                         const char *const *filenames,
                                         uint32_t count,
@@ -1116,7 +1122,7 @@ void lactea_playlist_sort(LacteaPlaylist *playlist,
 // added afterwards are checked, see `lactea_playlist_apply_filter`.
 //
 // # Safety
-// `playlist` valid; `filter_list` points to `count` NUL-terminated strings.
+// `playlist` valid; `filter_list` points to `count` NUL-terminated UTF-8 strings.
 void lactea_playlist_set_filter(LacteaPlaylist *playlist,
                                 const char *const *filter_list,
                                 size_t count);

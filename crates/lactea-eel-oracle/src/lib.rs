@@ -98,8 +98,19 @@ pub struct OracleError {
 #[derive(Clone, Copy)]
 pub struct OracleVar(*mut f64);
 
+/// Owner of the C context.  Shared with every program compiled in it, so a program can neither
+/// outlive the context nor run in another one.
+struct CtxHandle(*mut RawCtx);
+
+impl Drop for CtxHandle {
+    fn drop(&mut self) {
+        unsafe { projectm_eval_context_destroy(self.0) }
+    }
+}
+
 pub struct OracleProgram {
     raw: *mut RawCode,
+    owner: Rc<CtxHandle>,
 }
 
 impl Drop for OracleProgram {
@@ -110,6 +121,7 @@ impl Drop for OracleProgram {
 
 pub struct OracleContext {
     raw: *mut RawCtx,
+    handle: Rc<CtxHandle>,
     globals: Rc<OracleGlobals>,
     vars: HashMap<String, *mut f64>,
 }
@@ -120,6 +132,7 @@ impl OracleContext {
         assert!(!raw.is_null());
         OracleContext {
             raw,
+            handle: Rc::new(CtxHandle(raw)),
             globals,
             vars: HashMap::new(),
         }
@@ -197,11 +210,23 @@ impl OracleContext {
                 column: col,
             });
         }
-        Ok(OracleProgram { raw })
+        Ok(OracleProgram {
+            raw,
+            owner: Rc::clone(&self.handle),
+        })
     }
 
+    /// `None` for a program compiled by another context.
+    pub fn try_run(&mut self, p: &OracleProgram) -> Option<f64> {
+        if !Rc::ptr_eq(&self.handle, &p.owner) {
+            return None;
+        }
+        Some(unsafe { projectm_eval_code_execute(p.raw) })
+    }
+
+    /// Runs `p`; 0 for a program compiled by another context (like `lactea_eel::Context::run`).
     pub fn run(&mut self, p: &OracleProgram) -> f64 {
-        unsafe { projectm_eval_code_execute(p.raw) }
+        self.try_run(p).unwrap_or(0.0)
     }
 
     pub fn reset_vars(&mut self) {
@@ -237,8 +262,20 @@ impl OracleContext {
     }
 }
 
-impl Drop for OracleContext {
-    fn drop(&mut self) {
-        unsafe { projectm_eval_context_destroy(self.raw) }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_runs_only_in_its_own_context() {
+        let g = OracleGlobals::new();
+        let mut a = OracleContext::new(g.clone());
+        let mut b = OracleContext::new(g);
+        let p = a.compile("x=5;").unwrap();
+        assert_eq!(b.try_run(&p), None);
+        assert_eq!(a.try_run(&p), Some(5.0));
+        // the program keeps the C context alive past its OracleContext
+        drop(a);
+        drop(p);
     }
 }

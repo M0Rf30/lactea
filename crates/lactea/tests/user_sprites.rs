@@ -43,6 +43,7 @@ const PRESET: &str =
     "MILKDROP_PRESET_VERSION=300\n[preset00]\nfDecay=1\nfWaveAlpha=0\nfGammaAdj=1\n";
 
 struct Rig {
+    format: wgpu::TextureFormat,
     device: wgpu::Device,
     queue: wgpu::Queue,
     tex: wgpu::Texture,
@@ -51,6 +52,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Option<Self> {
+        Self::with_format(wgpu::TextureFormat::Rgba8Unorm)
+    }
+
+    fn with_format(format: wgpu::TextureFormat) -> Option<Self> {
         let (device, queue) = lactea_testutil::gpu()?;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -62,13 +67,14 @@ impl Rig {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
         let view = tex.create_view(&Default::default());
         Some(Self {
+            format,
             device,
             queue,
             tex,
@@ -84,6 +90,7 @@ impl Rig {
                 width: SIZE.0,
                 height: SIZE.1,
                 compat,
+                output_format: self.format,
                 mesh: [16, 12],
                 start_clean: true,
                 ..Default::default()
@@ -272,6 +279,70 @@ fn a_sprite_over_a_warp_soft_cut_is_not_distorted_by_the_blend() {
         (x1 - x0 + 1) * (y1 - y0 + 1),
         "the red pixels form a full rectangle"
     );
+}
+
+/// A translucent sprite over a soft cut stores the same bytes on a `*Srgb` target as on a non-sRGB one: the blend is
+/// composed in a non-sRGB stand-in, so the target needs nothing beyond `RENDER_ATTACHMENT`.
+#[test]
+fn a_translucent_sprite_over_a_soft_cut_matches_across_srgb_and_unorm_targets() {
+    let solid = |g: f32, b: f32| {
+        format!(
+            "MILKDROP_PRESET_VERSION=100\nfDecay=1\nfWaveAlpha=0\nob_size=1\nob_a=1\nob_g={g}\nob_b={b}\n"
+        )
+    };
+    let run = |format: wgpu::TextureFormat| {
+        let rig = Rig::with_format(format);
+        let rig = rig_or_skip_opt(rig)?;
+        let mut e = rig.engine(Compat::ProjectM);
+        e.load_preset(solid(1.0, 0.0).as_bytes(), "green", Transition::Cut)
+            .unwrap();
+        rig.centre(&mut e, 0);
+        e.force_next_transition(Some(lactea::TransitionKind::SimpleBlend), Some([0; 4]));
+        e.load_preset(
+            solid(0.0, 1.0).as_bytes(),
+            "blue",
+            Transition::Soft { seconds: 1.0 },
+        )
+        .unwrap();
+        e.sprite_create("milkdrop", &section("a=0.5;burn=0;"));
+        let mut enc = rig.device.create_command_encoder(&Default::default());
+        e.render(
+            &mut enc,
+            &rig.view,
+            FrameClock {
+                time: 0.5,
+                frame: 1,
+            },
+        );
+        rig.queue.submit(Some(enc.finish()));
+        assert!(e.transition_progress().is_some(), "a soft cut is running");
+        Some(rig.read_target())
+    };
+    let (Some(plain), Some(srgb)) = (
+        run(wgpu::TextureFormat::Rgba8Unorm),
+        run(wgpu::TextureFormat::Rgba8UnormSrgb),
+    ) else {
+        return;
+    };
+    assert!(
+        plain.iter().any(|&b| b != 0 && b != 255),
+        "the sprite blends with the cut"
+    );
+    for (i, (a, b)) in plain.iter().zip(&srgb).enumerate() {
+        assert!(a.abs_diff(*b) <= 2, "byte {i}: unorm {a} vs srgb {b}");
+    }
+}
+
+/// [`rig_or_skip!`] for a rig that may be missing.
+fn rig_or_skip_opt(rig: Option<Rig>) -> Option<Rig> {
+    if rig.is_none() {
+        assert!(
+            std::env::var_os("LACTEA_REQUIRE_GPU").is_none(),
+            "no wgpu adapter (LACTEA_REQUIRE_GPU is set)"
+        );
+        eprintln!("SKIP: no wgpu adapter");
+    }
+    rig
 }
 
 #[test]

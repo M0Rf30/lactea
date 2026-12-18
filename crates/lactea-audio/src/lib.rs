@@ -246,6 +246,14 @@ impl Analyzer {
         }
     }
 
+    /// The input rate changed (a capture reopened on another device); `0` is ignored. Only
+    /// [`AnalysisMode::BeatDrop`] reads it, for the band edges of the following frames.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        if sample_rate > 0 {
+            self.sample_rate = sample_rate;
+        }
+    }
+
     /// Append interleaved float PCM (-1..1) (`projectm_pcm_add_float`).  Channel 0 is left,
     /// channel 1 right, further channels are ignored; mono is duplicated to both.  Only the most
     /// recent 576 sample frames matter (circular buffer), so pushing more than that per call is

@@ -56,19 +56,22 @@ fi
 OUT=$ROOT/out/ref/$SET
 mkdir -p "$OUT"
 
-# Build "preset<TAB>stem" job list.
+# Build "preset<TAB>stem" job list. A shared stem gets a short hash of the path (computed here, never inside awk,
+# so a path cannot reach a shell command line).
 JOBLIST=$(mktemp)
-trap 'rm -f "$JOBLIST"' EXIT
+EXTRA_FILE=$(mktemp)
+trap 'rm -f "$JOBLIST" "$JOBLIST.raw" "$EXTRA_FILE"' EXIT
 awk -F'\t' '!/^[[:space:]]*(#|$)/ {print $1}' "$LIST" | while IFS= read -r p; do
   case "$p" in /*) ;; *) p=$ROOT/$p ;; esac
   stem=$(basename "$p" .milk)
   printf '%s\t%s\n' "$p" "$stem"
-done | awk -F'\t' '{c[$2]++; p[NR]=$1; s[NR]=$2} END {
-  for (i = 1; i <= NR; i++) {
-    stem = s[i]
-    if (c[stem] > 1) { cmd = "printf %s \"" p[i] "\" | sha1sum | cut -c1-6"; cmd | getline h; close(cmd); stem = stem "~" h }
-    printf "%s\t%s\n", p[i], stem
-  }}' > "$JOBLIST"
+done > "$JOBLIST.raw"
+awk -F'\t' 'NR == FNR {c[$2]++; next} {print $1 "\t" $2 "\t" (c[$2] > 1)}' "$JOBLIST.raw" "$JOBLIST.raw" \
+  | while IFS=$'\t' read -r p stem dup; do
+      [ "$dup" = 1 ] && stem=$stem~$(printf %s "$p" | sha1sum | cut -c1-6)
+      printf '%s\t%s\n' "$p" "$stem"
+    done > "$JOBLIST"
+rm -f "$JOBLIST.raw"
 
 render_one() {
   local preset=$1 stem=$2 dir=$OUT/$2
@@ -82,7 +85,7 @@ render_one() {
   rc=$?
   t1=$(date +%s.%N)
   [ $rc -eq 0 ] || [ $rc -eq 3 ] && touch "$dir/.complete"
-  printf '%s\t%s\t%s\t%s\n' "$stem" "$rc" "$(echo "$t1 - $t0" | bc -l | xargs printf '%.1f')" "$preset" > "$OUT/.result.$stem"
+  printf '%s\t%s\t%s\t%s\n' "$stem" "$rc" "$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }')" "$preset" > "$OUT/.result.$stem"
   # 127 = the harness did not start (missing binary or shared library): every other preset would
   # fail the same way. xargs stops launching jobs when a worker exits 255.
   if [ "$rc" -eq 127 ]; then
@@ -91,12 +94,11 @@ render_one() {
   fi
 }
 export -f render_one
-export OUT BIN AUDIO FRAMES RESUME TMO
-export EXTRA_STR="${EXTRA[*]}"
-
-# xargs cannot export arrays; re-split EXTRA inside the worker.
+export OUT BIN AUDIO FRAMES RESUME TMO EXTRA_FILE
+# xargs cannot export arrays: hand EXTRA to the workers NUL-separated in a file, so args keep their spaces.
+printf '%s\0' "${EXTRA[@]}" > "$EXTRA_FILE"
 render_wrapper() {
-  IFS=' ' read -r -a EXTRA <<< "$EXTRA_STR"
+  mapfile -d '' -t EXTRA < "$EXTRA_FILE"
   render_one "$@"
 }
 export -f render_wrapper

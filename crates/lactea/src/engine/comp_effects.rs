@@ -77,7 +77,19 @@ impl Engine {
             .as_deref()
             .filter(|t| !code_to_source(t).trim().is_empty());
         let ps = p.comp_ps_version;
+        // a locked preset's own text is a stub: the HLSL that runs is the host's override (plain `\n` lines)
+        let override_text = (!slot.loaded.comp_injected)
+            .then(|| {
+                p.md32_handle()
+                    .and_then(|h| self.cfg.shader_overrides.get(&h))
+                    .and_then(|o| o.comp.as_deref())
+                    .filter(|t| !t.trim().is_empty())
+            })
+            .flatten();
         let base_text = match user {
+            _ if override_text.is_some() => {
+                override_text.unwrap_or_default().replace('\n', "\u{1}")
+            }
             Some(t) if ps >= 2 => t.to_string(),
             _ => default_comp_shader(
                 p.base.gamma_adj,
@@ -93,7 +105,11 @@ impl Engine {
             )
             .replace('\n', "\u{1}"),
         };
-        let new_ps = if ps < 2 { 4 } else { ps };
+        let new_ps = if ps < 2 && override_text.is_none() {
+            4
+        } else {
+            ps.max(2)
+        };
         let Some(new_text) = toggle_effect(&base_text, effect) else {
             return false;
         };
@@ -120,6 +136,7 @@ impl Engine {
         l.preset.comp_shader = Some(new_text);
         l.preset.comp_ps_version = new_ps;
         l.has_comp = true;
+        l.comp_injected = true;
         // a preset that had no composite shader needs the shader random state its passes draw from
         if self.cfg.compat.rules().shared_shader_rand {
             l.warp_stream

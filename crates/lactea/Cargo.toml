@@ -24,7 +24,8 @@ log = { workspace = true }
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 
 [features]
-# Oracle / teacher-forcing hooks (forced frames, injected images). Off by default.
+# Enables `lactea-render/diagnostics` (image injection, extra read-backs). The engine's own teacher-forcing
+# API (`ForcedFrame`, `Engine::force_next_*`) is always compiled: it is threaded through the frame pipeline.
 diagnostics = ["lactea-render/diagnostics"]
 
 [dev-dependencies]

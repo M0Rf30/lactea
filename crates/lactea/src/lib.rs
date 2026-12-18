@@ -119,9 +119,8 @@ pub struct EngineConfig {
     pub auto_compat: bool,
     /// Added to warp UVs in texels (0 on modern APIs; MilkDrop 2 on D3D9 used 0.5).
     pub texel_offset: [f32; 2],
-    /// Format of the target view; `*Srgb` targets are compensated so bytes equal a linear render. The target's
-    /// texture needs `COPY_SRC` for user sprites to be compensated too (they are drawn on a copy of the frame);
-    /// without it they come out brighter on `*Srgb`.
+    /// Format of the target view; `*Srgb` targets are compensated so bytes equal a linear render, user sprites
+    /// included. The target's texture needs only `RENDER_ATTACHMENT`.
     pub output_format: wgpu::TextureFormat,
     /// Sample rate of the PCM pushed through [`Engine::push_pcm_f32`].
     pub sample_rate: u32,

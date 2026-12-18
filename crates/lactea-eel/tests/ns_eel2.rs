@@ -612,6 +612,31 @@ fn rewriter_honours_max_depth_on_a_small_stack() {
         .unwrap();
 }
 
+/// `&&` / `||` chains are left spines, not nesting: any number of terms compiles and keeps the
+/// shared-level left-to-right short-circuit semantics, on a small stack.
+#[test]
+fn long_bool_chains_are_not_nesting() {
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let n = 3000;
+            assert_eq!(var(&format!("a=1{};", "&&1".repeat(n)), "a"), 1.0);
+            assert_eq!(var(&format!("a=0{};", "||0".repeat(n)), "a"), 0.0);
+            assert_eq!(var(&format!("a=0{};", "||0".repeat(n) + "||2"), "a"), 1.0);
+            // left to right, one level: ((1||0)&&0)||1 chain, then a mid-chain false
+            assert_eq!(var(&format!("a=1||0&&0{};", "||1".repeat(n)), "a"), 1.0);
+            assert_eq!(var(&format!("a=1||0&&0{};", "&&1".repeat(n)), "a"), 0.0);
+            // short circuit: the side effect after a false `&&` never runs
+            assert_eq!(
+                var(&format!("b=0; a=0{}&&(b=5);", "&&1".repeat(n)), "b"),
+                0.0
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn names_are_significant_up_to_128_bytes() {
     let long_a = format!("{}a", "n".repeat(128));

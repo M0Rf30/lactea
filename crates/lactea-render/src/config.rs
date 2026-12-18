@@ -532,8 +532,8 @@ pub struct RenderConfig {
     /// In texels; added to warp UVs (`MD2: 0.5`, projectM/modern APIs: `0`).
     pub texel_offset: [f32; 2],
     /// Format of the host target view passed to `render_frame`. `*Srgb` formats are compensated so
-    /// stored bytes equal a non-sRGB render. Sprites drawn onto the output (`Renderer::draw_sprites_to_output`) are
-    /// only compensated when the target texture also has `COPY_SRC`.
+    /// stored bytes equal a non-sRGB render. Sprites drawn onto the output are compensated by composing the frame
+    /// through `Renderer::output_stand_in`; the target needs only `RENDER_ATTACHMENT`.
     pub output_format: wgpu::TextureFormat,
     /// Seeds noise textures, rotation matrices, hue offsets.
     pub seed: u64,
@@ -585,7 +585,7 @@ pub struct CompiledShader {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RenderError {
-    /// Shader module / pipeline rejected by wgpu validation.
+    /// Shader module / pipeline rejected by validation (wgpu's on native, naga's on the web).
     Shader(String),
     /// Bad argument (sizes, data length, ...).
     Invalid(String),

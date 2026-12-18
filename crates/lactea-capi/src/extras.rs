@@ -293,7 +293,7 @@ impl HostTextures {
         self.scanned = self
             .dir
             .as_deref()
-            .map(|d| Rc::new(RefCell::new(DirTextures::scan(d))));
+            .map(|d| Rc::new(RefCell::new(DirTextures::scan(d).with_cache())));
     }
 
     /// Hand the engine a provider asking the callback first, then the directory.
@@ -467,6 +467,82 @@ mod tests {
             assert!(c[0] > 200 && c[1] < 40 && c[2] < 40, "{c:?}");
             lactea_destroy(e);
         }
+    }
+
+    #[test]
+    fn burn_texture_rejects_sizes_the_device_cannot_hold() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        // wider than any texture, but small enough to be a valid buffer
+        let wide = vec![0u8; 20_000 * 4];
+        unsafe {
+            // the device limit is checked against a running preset
+            let preset = b"[preset00]\nfDecay=1\n";
+            assert_eq!(
+                lactea_load_preset(e, preset.as_ptr(), preset.len(), c"p".as_ptr()),
+                LacteaStatus::Ok
+            );
+            assert_eq!(
+                lactea_burn_texture_rgba(e, wide.as_ptr(), 20_000, 1, 0, 0, 64, 36),
+                LacteaStatus::InvalidArgument
+            );
+            assert_eq!(
+                lactea_burn_texture_rgba(e, wide.as_ptr(), 1, 0, 0, 0, 64, 36),
+                LacteaStatus::InvalidArgument
+            );
+            // a size whose byte count overflows is refused before the pixels are read
+            assert_eq!(
+                lactea_burn_texture_rgba(e, wide.as_ptr(), u32::MAX, u32::MAX, 0, 0, 64, 36),
+                LacteaStatus::InvalidArgument
+            );
+            lactea_destroy(e);
+        }
+    }
+
+    /// 1x1 24-bit BMP of one colour.
+    fn bmp(rgb: [u8; 3]) -> Vec<u8> {
+        let mut v = b"BM".to_vec();
+        v.extend(58u32.to_le_bytes()); // file size
+        v.extend([0; 4]);
+        v.extend(54u32.to_le_bytes()); // pixel data offset
+        v.extend(40u32.to_le_bytes()); // DIB header size
+        v.extend(1i32.to_le_bytes());
+        v.extend(1i32.to_le_bytes());
+        v.extend(1u16.to_le_bytes()); // planes
+        v.extend(24u16.to_le_bytes());
+        v.extend([0; 24]); // no compression, default sizes and palette
+        v.extend([rgb[2], rgb[1], rgb[0], 0]); // BGR, padded to 4 bytes
+        v
+    }
+
+    #[test]
+    fn decoded_directory_textures_are_cached_until_reset() {
+        let dir = std::env::temp_dir().join(format!("lactea-capi-texcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tex.bmp");
+        std::fs::write(&file, bmp([255, 0, 0])).unwrap();
+        let mut host = HostTextures::default();
+        host.set_dir(&dir);
+        let scanned = host.scanned.clone().unwrap();
+        let first = scanned.borrow_mut().load("tex").expect("decoded");
+        assert_eq!(&first.rgba8[..3], &[255, 0, 0]);
+        // a preset that asks again does not decode the file again
+        std::fs::write(&file, bmp([0, 255, 0])).unwrap();
+        assert_eq!(scanned.borrow_mut().load("tex").unwrap().rgba8, first.rgba8);
+        // `lactea_reset_textures` rescans: now the new file is read
+        host.rescan();
+        let again = host
+            .scanned
+            .clone()
+            .unwrap()
+            .borrow_mut()
+            .load("tex")
+            .unwrap();
+        assert_eq!(&again.rgba8[..3], &[0, 255, 0]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

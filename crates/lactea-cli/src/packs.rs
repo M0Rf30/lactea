@@ -48,7 +48,12 @@ enum Cmd {
 /// `args` is the command line after the program name and the `packs` word.
 pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let args = PacksArgs::try_parse_from(std::iter::once("fdrender packs".to_string()).chain(args))
-        .unwrap_or_else(|e| e.exit());
+        .unwrap_or_else(|e| {
+            // Exit 2 is reserved for preset-load failure (docs/engine.md): usage errors are 1, `--help` 0.
+            let code = if e.use_stderr() { 1 } else { 0 };
+            let _ = e.print();
+            std::process::exit(code)
+        });
     let root = match args.dir {
         Some(d) => d,
         None => PackStore::default_root()
@@ -158,6 +163,11 @@ fn install(store: &PackStore, spec: &PackSpec) -> Result<()> {
         .iter()
         .map(|d| lactea_host::scan_presets(d, true).len())
         .sum();
+    if n == 0 && spec.textures.is_empty() {
+        // Leaving the empty pack installed would make a retry report "already installed".
+        store.remove(&pack.id)?;
+        bail!("{}: the archive holds no presets", spec.id);
+    }
     println!(
         "{}: installed {} preset(s) at {}",
         pack.id,
@@ -166,9 +176,6 @@ fn install(store: &PackStore, spec: &PackSpec) -> Result<()> {
     );
     if spec.license.eq_ignore_ascii_case("unknown") {
         println!("{}: the repository states no license", pack.id);
-    }
-    if n == 0 && spec.textures.is_empty() {
-        bail!("{}: the archive holds no presets", spec.id);
     }
     Ok(())
 }

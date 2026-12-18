@@ -23,7 +23,8 @@ cargo check -p lactea-app --no-default-features --features engine
 ```
 
 Tests that need a GPU, the projectM preset collection or the reference build skip themselves with a
-message when the resource is missing. Linux build dependencies are listed in [`docs/getting-started/install.md`](docs/getting-started/install.md).
+message when the resource is missing. Set `LACTEA_REQUIRE_GPU=1` to make a missing GPU adapter fail the test instead
+(CI does this on the software-Vulkan job). Linux build dependencies are listed in [`docs/getting-started/install.md`](docs/getting-started/install.md).
 
 Memory tips: linking wgpu is heavy. On a small machine use `CARGO_BUILD_JOBS=2`, give each git
 worktree its own `CARGO_TARGET_DIR`, and run one render loop at a time.

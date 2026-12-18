@@ -38,7 +38,9 @@ and arm groups are kept out of line) because an unoptimised frame is the sum of 
 A left-associative spine of `+ - * / ... && ||` is not nesting: projectm-eval accepts any number of terms, so past 8
 levels the parser flattens it into `Node::Chain` / `FNode::Chain` (first operand plus `(operator, operand)` steps, `&&` /
 `||` still short-circuiting) that is evaluated by a loop in the same order, bit for bit as the nested form.  Under
-`Dialect::NsEel2` the source rewriter turns `&&` / `||` into nested calls, so only the operators it leaves alone chain.
+`Dialect::NsEel2` the source rewriter turns `&&` / `||` into left-nested `_and(_or(..),..)` calls; the parser walks that
+spine with a loop, so those chains are unbounded too (a comparison inside the spine, e.g. `a<b && c<d`, is nested by the
+rewriter's scan rules and still counts as nesting).
 
 ## Loop limits
 

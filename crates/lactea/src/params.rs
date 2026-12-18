@@ -24,6 +24,15 @@ impl Engine {
         MAX_SAMPLES
     }
 
+    /// The PCM source now runs at `sample_rate` Hz (a capture reopened on another device); `0` is ignored. Analyzers
+    /// created by later mode switches use it too.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        if sample_rate > 0 {
+            self.cfg.sample_rate = sample_rate;
+            self.analyzer.set_sample_rate(sample_rate);
+        }
+    }
+
     /// `projectm_pcm_add_int16`: interleaved signed 16-bit PCM (full scale 32768), mono or
     /// stereo (more channels: only the first two are analysed). Feeds the BeatDrop shader FFT like
     /// [`Engine::push_pcm_f32`].
@@ -83,7 +92,11 @@ impl Engine {
 
     /// `projectm_set_preset_duration` as far as the engine is concerned: the preset variable
     /// `progress = elapsed / duration`. Takes effect on the next frame, for the shown and the incoming preset.
+    /// A non-positive or non-finite value is ignored.
     pub fn set_preset_duration(&mut self, seconds: f64) {
+        if !(seconds.is_finite() && seconds > 0.0) {
+            return;
+        }
         self.cfg.preset_duration = seconds;
         self.clock.preset_duration = seconds;
         self.clock.duration_a = seconds;

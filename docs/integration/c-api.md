@@ -28,6 +28,18 @@ boundary. An engine handle must be used from one thread at a time. A complete ho
 cc minimal.c -Iinclude -Ltarget/release -llactea_capi -lm -Wl,-rpath,target/release -o minimal
 ```
 
+**Header and library must match.** The structs the host passes by pointer (`LacteaConfig`,
+`LacteaSwitchSettings`, `LacteaImage`, `LacteaVulkanHost`, `LacteaMetalHost`) have no size or version
+field, and a release may add fields to them (`lactea_config_default` and `lactea_get_switch_settings`
+write the library's whole struct). Compile against the `lactea.h` that ships with the library you load;
+`lactea_version()` / `lactea_version_components()` report which release that is, so a host that loads the
+library dynamically can compare it with the version it was built against and refuse a mismatch.
+
+Playlist strings (paths, item names, filter expressions) are UTF-8: one that is not is rejected (`0` / `false` /
+no change, with `lactea_last_error` set) rather than converted lossily into the name of another file. `lactea_playlist_add_path` skips files
+whose own path is not UTF-8. Durations are range-checked: `preset_duration` is finite and `> 0`,
+`soft_cut_duration` finite and `>= 0` (`LacteaConfig`, `LacteaSwitchSettings`).
+
 projectM-equivalent calls (`lactea_push_pcm_i16/u8`, `lactea_set_mesh_size`, `lactea_set_fps`,
 `lactea_set_texel_offset`, `lactea_{get,set}_switch_settings`, `lactea_poll_switch_request`,
 `lactea_load_idle_preset`, `lactea_playlist_*`, `lactea_sprite_*`, `lactea_set_texture_load_callback`,

@@ -22,6 +22,8 @@ use crate::visualizer::{Change, Prepared, ScopeVisualizer, Visualizer};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Redraw interval while nothing can be presented (occluded, minimised, timeouts).
+/// A GPU device loss this long after the previous one starts the retry budget afresh.
+const GPU_STABLE_AFTER: Duration = Duration::from_secs(300);
 const IDLE_REDRAW: Duration = Duration::from_millis(16);
 
 struct Running {
@@ -71,7 +73,12 @@ pub struct App {
     fullscreen: bool,
     pending_size: Option<PhysicalSize<u32>>,
     error: Option<String>,
+    /// Device losses since the last stretch of stable rendering ([`GPU_STABLE_AFTER`]).
     gpu_rebuilds: u32,
+    /// When the device was last rebuilt.
+    last_gpu_rebuild: Option<Instant>,
+    /// The sample rate the visualizer's analysis was told about.
+    viz_sample_rate: u32,
     wav_end_logged: bool,
     /// Scripted key actions (`--inject-keys`), sorted by frame.
     script: VecDeque<(u64, Action)>,
@@ -354,6 +361,7 @@ impl App {
             );
         }
         let static_status = audio.static_status();
+        let viz_sample_rate = audio.sample_rate();
         Self {
             prefetch: None,
             explicit_first: args.preset.is_some(),
@@ -384,6 +392,8 @@ impl App {
             pending_size: None,
             error: None,
             gpu_rebuilds: 0,
+            last_gpu_rebuild: None,
+            viz_sample_rate,
             wav_end_logged: false,
             script: VecDeque::new(),
             last_audio_stats: now,
@@ -505,6 +515,14 @@ impl App {
 
     /// The GPU device was lost: rebuild device, surface and visualizer, then reload the preset.
     fn rebuild_gpu(&mut self, el: &ActiveEventLoop, old: Running) -> Option<Running> {
+        let now = Instant::now();
+        if self
+            .last_gpu_rebuild
+            .is_some_and(|t| now.duration_since(t) >= GPU_STABLE_AFTER)
+        {
+            self.gpu_rebuilds = 0;
+        }
+        self.last_gpu_rebuild = Some(now);
         self.gpu_rebuilds += 1;
         if self.gpu_rebuilds > 3 {
             self.fail(el, "GPU device lost repeatedly; giving up".into());
@@ -522,10 +540,14 @@ impl App {
                 if let Some(mode) = auto_mode {
                     run.viz.set_auto_hard_cut_mode(mode);
                 }
+                self.viz_sample_rate = self.audio.sample_rate();
                 if let Some(idx) = self.presets.current() {
                     let entry = self.presets.entry(idx).clone();
-                    if let Err(e) = Self::load_entry(&mut run, &entry, Change::Cut) {
-                        log::warn!("reloading '{}' failed: {e}", entry.name);
+                    match Self::load_entry(&mut run, &entry, Change::Cut) {
+                        Ok(()) => run
+                            .viz
+                            .set_loaded_preset_duration(self.presets.loaded_duration()),
+                        Err(e) => log::warn!("reloading '{}' failed: {e}", entry.name),
                     }
                 }
                 Some(run)
@@ -900,13 +922,18 @@ impl App {
         };
         if now.duration_since(self.last_audio_stats) >= Duration::from_secs(2) {
             self.last_audio_stats = now;
-            let dropped = self
+            let (dropped, underruns) = self
                 .audio
                 .shared()
-                .map(|s| s.dropped_frames.load(std::sync::atomic::Ordering::Relaxed))
-                .unwrap_or(0);
+                .map(|s| {
+                    (
+                        s.dropped_frames.load(std::sync::atomic::Ordering::Relaxed),
+                        s.underruns.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                })
+                .unwrap_or((0, 0));
             log::debug!(
-                "audio: {:?}, peak {:.1} dBFS, {frames} frames received, {dropped} dropped",
+                "audio: {:?}, peak {:.1} dBFS, {frames} frames received, {dropped} dropped, {underruns} underruns",
                 self.monitor.status(),
                 self.monitor.peak_db()
             );
@@ -987,6 +1014,12 @@ impl App {
                 .fill(no_data, dt, self.audio.sample_rate(), &mut self.pcm);
         }
         self.last_audio_poll = now;
+        let rate = self.audio.sample_rate();
+        if rate != self.viz_sample_rate {
+            log::info!("audio: sample rate changed to {rate} Hz");
+            self.viz_sample_rate = rate;
+            run.viz.set_sample_rate(rate);
+        }
         if !self.pcm.is_empty() {
             run.viz.push_pcm(&self.pcm, crate::audio::CHANNELS);
         }

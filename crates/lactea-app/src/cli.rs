@@ -335,6 +335,8 @@ pub struct Args {
 
 /// Largest accepted `--duration` / `--transition-duration` / `--duration-rand`.
 const MAX_SECONDS: f64 = 1e9;
+/// Bound of `--audio-delay-ms` in either direction (one hour).
+const MAX_AUDIO_DELAY_MS: f64 = 3_600_000.0;
 
 impl Args {
     /// The engine seed: `--seed`, else 1.
@@ -356,6 +358,20 @@ impl Args {
                     "{flag} {v}: must be a finite number of seconds, at most {MAX_SECONDS}"
                 ));
             }
+        }
+        if let Some(v) = self.exit_after
+            && (!v.is_finite() || v.abs() > MAX_SECONDS)
+        {
+            return Err(format!(
+                "--exit-after {v}: must be a finite number of seconds, at most {MAX_SECONDS}"
+            ));
+        }
+        // the delay becomes a position offset in frames of the playback tap
+        if !self.audio_delay_ms.is_finite() || self.audio_delay_ms.abs() > MAX_AUDIO_DELAY_MS {
+            return Err(format!(
+                "--audio-delay-ms {}: must be a finite number of milliseconds, at most {MAX_AUDIO_DELAY_MS} either way",
+                self.audio_delay_ms
+            ));
         }
         if self.screenshot.is_some()
             && let Some(n) = self.frames
@@ -444,6 +460,24 @@ mod tests {
         assert!(parse(&["--audio-file", "a.mp3", "--no-audio"]).is_err());
         assert!(parse(&["--loop"]).is_err());
         assert!(parse(&["--audio-file", "a.mp3", "--loop"]).is_ok());
+    }
+
+    #[test]
+    fn non_finite_or_huge_times_are_rejected() {
+        for bad in ["NaN", "inf", "-inf", "1e300"] {
+            let a = parse(&["--audio-file", "a.mp3", &format!("--audio-delay-ms={bad}")]).unwrap();
+            assert!(a.validate().is_err(), "--audio-delay-ms {bad}");
+            let a = parse(&[&format!("--exit-after={bad}")]).unwrap();
+            assert!(a.validate().is_err(), "--exit-after {bad}");
+        }
+        let a = parse(&[
+            "--audio-file",
+            "a.mp3",
+            "--audio-delay-ms=-250",
+            "--exit-after=5",
+        ])
+        .unwrap();
+        assert!(a.validate().is_ok());
     }
 
     #[test]

@@ -168,7 +168,15 @@ fn scan_hex(s: &[u8]) -> Option<f32> {
         }
         exp = exp.saturating_add(if eneg { -e } else { e });
     }
-    Some((mant * (2.0f64).powi(exp)) as f32)
+    // ldexp: a zero mantissa is 0 whatever the exponent (`0 * inf` would be NaN), and the scale
+    // is applied in steps so a huge mantissa with a very negative exponent is not flushed early.
+    let mut v = mant;
+    while v != 0.0 && v.is_finite() && exp != 0 {
+        let step = exp.clamp(-1000, 1000);
+        v *= (2.0f64).powi(step);
+        exp -= step;
+    }
+    Some(v as f32)
 }
 
 /// Why a `std::stoi` / `std::stof` style conversion threw.
@@ -312,6 +320,11 @@ mod tests {
         assert_eq!(scan_float(b"inf"), Some(f32::INFINITY));
         assert!(scan_float(b"-NaN").unwrap().is_nan());
         assert_eq!(scan_float(b"1.000000"), Some(1.0));
+        // a zero mantissa is 0 for any exponent, not 0 * inf = NaN
+        assert_eq!(scan_float(b"0x0p5000"), Some(0.0));
+        assert_eq!(scan_float(b"0x0p-5000"), Some(0.0));
+        assert_eq!(scan_float(b"0x1p5000"), Some(f32::INFINITY));
+        assert_eq!(scan_float(b"0x1p-5000"), Some(0.0));
     }
 }
 

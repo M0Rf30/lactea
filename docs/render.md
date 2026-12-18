@@ -74,11 +74,12 @@ Tests: `tests/render_options.rs`; `Renderer::sibling` inherits the keep-feedback
 `has_sprite_image(id)` / `remove_sprite_image(id)` query and forget an image registered under `id`. `draw_sprites(encoder, target, draws)` draws any
 layer onto an `Rgba8Unorm` view. `burn_sprites(encoder, draws)` draws only the `burn` ones into the image the next warp reads (call after
 `render_frame_to_output`). `draw_sprites_to_output(encoder, target, draws)` draws onto a view of `RenderConfig::output_format` (loaded,
-not cleared; its own sprite pipelines when that format is not `Rgba8Unorm`). On a `*Srgb` format whose texture has `COPY_SRC`
-the sprites are drawn on a non-sRGB scratch copy and blitted back with the blit's sRGB decode, so the stored bytes equal a
-non-sRGB render (test `output_sprites_match_across_srgb_and_unorm_formats`); without `COPY_SRC` they are drawn straight onto the view
-and blend in linear space (brighter). The engine can put user sprites over a soft cut's blend and still burn them
-into both presets' feedback.
+not cleared; its own sprite pipelines when that format is not `Rgba8Unorm`). On a `*Srgb` format that blends in linear space (brighter
+than a non-sRGB render), so a host that composes the frame itself asks `output_stand_in(size, draws)` for a non-sRGB texture
+(`None` on other formats or when nothing is drawable), renders the frame into `OutputStandIn::view` (a `TransitionBlender` built for
+`OutputStandIn::format`), calls `draw_sprites_to_stand_in`, then `resolve_stand_in` onto the target (blit with the sRGB decode): the stored
+bytes equal a non-sRGB render and the target needs only `RENDER_ATTACHMENT` (test `output_sprites_match_across_srgb_and_unorm_formats`).
+The engine does this for user sprites over a soft cut's blend and still burns them into both presets' feedback.
 
 ## Blur / source choices
 * blur chain input is the *previous* image (MD2 `m_lpVS[0]` / projectM previous framebuffer), after

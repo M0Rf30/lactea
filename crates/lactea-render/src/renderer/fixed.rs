@@ -562,6 +562,9 @@ impl Renderer {
             }
         } else {
             let uv = [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]];
+            // MD2 `ShowToUser_NoShaders` (`(int)(fGammaAdj - 0.001f) + 1`) and projectM's gamma loop count the same way:
+            // `as i32` truncates toward zero like the C cast, so `gamma <= -1` gives no pass and draws no quad. MD2
+            // clamps gamma to 0..8; projectM passes a negative preset value through and so draws nothing as well.
             let whole = (gamma - rules.gamma_pass_eps) as i32 + 1;
             let n_passes = whole.min(MAX_GAMMA_PASSES);
             for pass in 0..n_passes {

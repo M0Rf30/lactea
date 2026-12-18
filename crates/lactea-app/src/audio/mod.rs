@@ -41,6 +41,8 @@ pub struct SourceShared {
     pub frames_in: AtomicU64,
     /// Frames dropped because the ring was full.
     pub dropped_frames: AtomicU64,
+    /// Output callbacks that ran out of decoded audio before the file ended (file playback only).
+    pub underruns: AtomicU64,
     /// File playback reached its end.
     pub ended: AtomicBool,
     detail: Mutex<String>,
@@ -63,6 +65,9 @@ impl SourceShared {
     }
     pub fn add_frames(&self, n: usize) {
         self.frames_in.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    pub fn add_underrun(&self) {
+        self.underruns.fetch_add(1, Ordering::Relaxed);
     }
     pub fn add_dropped(&self, n: usize) {
         self.dropped_frames.fetch_add(n as u64, Ordering::Relaxed);

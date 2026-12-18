@@ -168,7 +168,9 @@ impl VarsAccumulator {
     pub fn add_frame(&mut self, frame: u32, a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) {
         self.frames_compared += 1;
         for (name, &va) in a {
-            self.seen_ref.insert(name.clone());
+            if !self.seen_ref.contains(name) {
+                self.seen_ref.insert(name.clone());
+            }
             let Some(&vb) = b.get(name) else {
                 self.stat(name).frames_one_sided += 1;
                 continue;
@@ -192,27 +194,36 @@ impl VarsAccumulator {
             }
         }
         for name in b.keys() {
-            self.seen_cand.insert(name.clone());
+            if !self.seen_cand.contains(name) {
+                self.seen_cand.insert(name.clone());
+            }
             if !a.contains_key(name) {
                 self.stat(name).frames_one_sided += 1;
             }
         }
     }
 
+    /// The entry for `name`; the key is only allocated the first time a variable is seen.
     fn stat(&mut self, name: &str) -> &mut VarStat {
+        if !self.stats.contains_key(name) {
+            self.stats.insert(
+                name.to_string(),
+                VarStat {
+                    name: name.to_string(),
+                    frames_compared: 0,
+                    frames_diverging: 0,
+                    first_diverging_frame: None,
+                    max_abs: 0.0,
+                    max_abs_frame: 0,
+                    max_rel: 0.0,
+                    max_rel_frame: 0,
+                    frames_one_sided: 0,
+                },
+            );
+        }
         self.stats
-            .entry(name.to_string())
-            .or_insert_with(|| VarStat {
-                name: name.to_string(),
-                frames_compared: 0,
-                frames_diverging: 0,
-                first_diverging_frame: None,
-                max_abs: 0.0,
-                max_abs_frame: 0,
-                max_rel: 0.0,
-                max_rel_frame: 0,
-                frames_one_sided: 0,
-            })
+            .get_mut(name)
+            .expect("the entry was inserted above")
     }
 
     /// Finalises the accumulation: ranks variables worst-first and lists one-sided names.

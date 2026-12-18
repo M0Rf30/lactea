@@ -453,13 +453,16 @@ fn loop_budget_is_per_run() {
 }
 
 #[test]
-fn constant_loops_are_not_folded_at_compile_time() {
-    let src = "while(1);".repeat(1000);
+fn constant_loops_fold_without_iterating() {
+    let src = "while(1);".repeat(1000) + &"loop(1e6, loop(1e6, 1));".repeat(1000);
     let t = std::time::Instant::now();
     let mut c = ctx();
     c.compile(&src).unwrap();
     assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
-    // Same values as when the loop was folded.
     assert_eq!(eval("while(1)"), 1.0);
+    assert_eq!(eval("while(0.5)"), 0.5);
     assert_eq!(eval("loop(3, 7)"), 7.0);
+    assert_eq!(eval("loop(0, 7)"), 0.0);
+    assert_eq!(eval("loop(-5, 7)"), -5.0);
+    assert_eq!(eval("loop(2e6, 7)"), 7.0);
 }

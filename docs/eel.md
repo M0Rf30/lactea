@@ -48,8 +48,9 @@ evaluator also keeps one iteration budget of 4,194,304 (4 * 1,048,576) per `Cont
 if they had hit the per-loop cap: no error, no panic, the value is that of the last iteration that ran. So
 `loop(1e6, loop(1e6, x += 1))` stops with `x` just under 4194304 (outer iterations spend budget too), and a lone loop is
 unaffected up to its own cap. Programs that
-rely on more total iterations than that differ from projectm-eval. `loop` and `while` are never folded at compile time,
-even with constant arguments, so a constant `while(1)` costs nothing to compile; it runs (and is capped) at run time.
+rely on more total iterations than that differ from projectm-eval. A `loop` / `while` whose arguments are all constants is
+folded at compile time like projectm-eval does (its result is visible through `exec3` out-pointer sharing), but the value is
+computed directly instead of by iterating, so a constant `while(1)` costs nothing to compile.
 
 ## Seams for a future JIT
 

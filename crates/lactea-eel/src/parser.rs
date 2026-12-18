@@ -441,6 +441,28 @@ impl<'a> Parser<'a> {
     }
 
     fn fold(&mut self, node: &Node) -> f64 {
+        // Constant loops fold to what projectm-eval's compile-time evaluation leaves in the out
+        // cell (which `exec3(a, loop(0, 0), 0)` can observe), without iterating: the body has no
+        // effects, so only whether it ran at all matters.
+        match node {
+            Node::Loop { args, ns, .. } => {
+                if let [Node::Const(count), Node::Const(body)] = &**args {
+                    let n = if *ns {
+                        i64::from(crate::ns::fistp32(*count))
+                    } else {
+                        crate::eval::cvt_i64(*count)
+                    };
+                    return if n > 0 { *body } else { *count };
+                }
+            }
+            Node::While { arg, .. } => {
+                // The result is the last condition value, which is the same on every iteration.
+                if let Node::Const(cond) = **arg {
+                    return cond;
+                }
+            }
+            _ => {}
+        }
         self.ctx.ensure_scratch(self.next_slot as usize);
         let l = self.ctx.place(node, Loc::Scratch(0));
         self.ctx.read(l)

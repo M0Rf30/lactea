@@ -321,10 +321,8 @@ pub(crate) fn lookup_func(name: &str) -> Option<FuncDef> {
         "if" | "_if" => f(K::If, 3, true, false),
         "_and" => f(K::And, 2, true, false),
         "_or" => f(K::Or, 2, true, false),
-        // Never folded at compile time: a constant `while(1)` would run to the iteration cap in the
-        // compiler, and the budget that bounds loops belongs to a run.
-        "loop" => f(K::Loop, 2, false, false),
-        "while" => f(K::While, 1, false, false),
+        "loop" => f(K::Loop, 2, true, false),
+        "while" => f(K::While, 1, true, false),
 
         "_not" | "bnot" => f(K::Un(U::Bnot), 1, true, false),
         "_equal" | "equal" => f(K::Bin(B::Equal), 2, true, false),

@@ -111,6 +111,9 @@ fn syntax_and_semantics() {
         "x = exec2(a = 3, a + 1); y = exec3(a = 1, b = 2, a + b)",
         "x = exec3(a, b + 1, c)",
         "x = exec3(a = 4, 7, c); ",
+        // constant loops fold at compile time; the folded value lands in the shared out cell
+        "exec3(a, loop(0, 0), 0);",
+        "exec3(a, loop(3, 7), 0); exec3(b, loop(-2, 7), 0); exec3(c, while(1), 0); exec3(d, while(0), 0)",
         "loop(5, x += 1); y = loop(3, z += 2)",
         "loop(0, x += 1); y = loop(-1, x += 1); z = loop(1e9, w += 1)",
         "x = 5; while(x = x - 1)",

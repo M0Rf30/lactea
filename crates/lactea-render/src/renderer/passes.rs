@@ -166,36 +166,69 @@ impl Renderer {
         label: &str,
     ) {
         let max = self.max_buffer_bytes;
-        let wf_buf = Chunked::new(&self.device, "wf", &batch.wf, max);
-        let mesh_buf = Chunked::new(&self.device, "mesh", &batch.mesh, max);
-        let stroke_buf = Chunked::new(&self.device, "stroke", &batch.strokes, max);
+        let cmds = &batch.cmds[cmds];
+        // upload and bind only what these commands draw (a batch is often one kind, and a range of it fewer still)
+        let uses = |f: fn(Kind) -> bool| cmds.iter().any(|c| f(c.0));
+        let wf_buf = Chunked::new(
+            &self.device,
+            "wf",
+            if uses(|k| matches!(k, Kind::Flat)) {
+                &batch.wf
+            } else {
+                &[]
+            },
+            max,
+        );
+        let mesh_buf = Chunked::new(
+            &self.device,
+            "mesh",
+            if uses(|k| matches!(k, Kind::Tex | Kind::TexLeak | Kind::TexImage(_))) {
+                &batch.mesh
+            } else {
+                &[]
+            },
+            max,
+        );
+        let stroke_buf = Chunked::new(
+            &self.device,
+            "stroke",
+            if uses(|k| matches!(k, Kind::Stroke)) {
+                &batch.strokes
+            } else {
+                &[]
+            },
+            max,
+        );
         // `image=` textures: projectM's built-in noise textures by name, else the user texture (a 1x1 black
         // placeholder when the host had none, like projectM's `TextureManager` placeholder) with the sampler its
         // prefix asks for (no mip chain: filter only)
-        let image_bgs: Vec<wgpu::BindGroup> = batch
-            .images
-            .iter()
-            .map(|im| {
-                let view = match noise::builtin_image_noise(&im.name) {
-                    Some(n) => &self.noise[n.index()].view,
-                    None => self
-                        .user_tex
-                        .get(&im.name)
-                        .map_or(&self.dummy_2d.view, |u| u.view_at(self.anim_time)),
-                };
-                let filter = if im.linear {
-                    Filter::Linear
-                } else {
-                    Filter::Point
-                };
-                let address = if im.wrap {
-                    Address::Wrap
-                } else {
-                    Address::Clamp
-                };
-                self.tex_bind_group(view, self.pipes.sampler(filter, address, true))
-            })
-            .collect();
+        let mut image_bgs: Vec<Option<wgpu::BindGroup>> = Vec::new();
+        image_bgs.resize_with(batch.images.len(), || None);
+        for &(kind, ..) in cmds {
+            let Kind::TexImage(i) = kind else {
+                continue;
+            };
+            let im = &batch.images[i as usize];
+            let view = match noise::builtin_image_noise(&im.name) {
+                Some(n) => &self.noise[n.index()].view,
+                None => self
+                    .user_tex
+                    .get(&im.name)
+                    .map_or(&self.dummy_2d.view, |u| u.view_at(self.anim_time)),
+            };
+            let filter = if im.linear {
+                Filter::Linear
+            } else {
+                Filter::Point
+            };
+            let address = if im.wrap {
+                Address::Wrap
+            } else {
+                Address::Clamp
+            };
+            image_bgs[i as usize] =
+                Some(self.tex_bind_group(view, self.pipes.sampler(filter, address, true)));
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -209,7 +242,7 @@ impl Renderer {
             })],
             ..Default::default()
         });
-        for &(kind, blend, prim, start, count) in &batch.cmds[cmds] {
+        for &(kind, blend, prim, start, count) in cmds {
             // (vertex data, vertices per primitive, one instance per element)
             let (buf, unit, instanced) = match kind {
                 Kind::Flat => {
@@ -244,7 +277,7 @@ impl Renderer {
                 }
                 Kind::TexImage(i) => {
                     pass.set_pipeline(&self.pipes.tex[&(blend, self.rules.main_alpha)]);
-                    pass.set_bind_group(0, &image_bgs[i as usize], &[]);
+                    pass.set_bind_group(0, image_bgs[i as usize].as_ref(), &[]);
                     (&mesh_buf, 3, false)
                 }
             };

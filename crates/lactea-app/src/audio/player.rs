@@ -112,7 +112,6 @@ struct OutState {
     eof: Arc<AtomicBool>,
     tapped: u64,
     channels: usize,
-    underruns: u64,
 }
 
 fn fill<T: SizedSample + FromSample<f32>>(
@@ -154,7 +153,7 @@ fn fill<T: SizedSample + FromSample<f32>>(
         if st.eof.load(Ordering::Acquire) {
             st.shared.ended.store(true, Ordering::Release);
         } else {
-            st.underruns += 1;
+            st.shared.add_underrun();
         }
     }
     if tap_room {
@@ -307,7 +306,7 @@ pub struct FilePlayer {
     delay: f64,
     desc: String,
     total_secs: Option<f64>,
-    last_info: Option<(Instant, f64)>,
+    last_info: Option<Instant>,
 }
 
 impl FilePlayer {
@@ -349,7 +348,6 @@ impl FilePlayer {
             eof: eof.clone(),
             tapped: 0,
             channels: config.channels as usize,
-            underruns: 0,
         };
         let stream = match format {
             SampleFormat::F32 => build_stream::<f32>(&dev, config, st),
@@ -427,12 +425,12 @@ impl FilePlayer {
     pub fn tick_log(&mut self, now: Instant, every: Duration) {
         if self
             .last_info
-            .is_none_or(|(t, _)| now.duration_since(t) >= every)
+            .is_none_or(|t| now.duration_since(t) >= every)
         {
             if let Some(l) = self.sync_line(now) {
                 log::debug!("playback sync: {l}");
             }
-            self.last_info = Some((now, 0.0));
+            self.last_info = Some(now);
         }
     }
 }

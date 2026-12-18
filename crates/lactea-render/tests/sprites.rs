@@ -8,7 +8,8 @@
 use lactea_abi::dump::Stage;
 use lactea_render::{
     Compat, CustomWave, FrameInput, RenderConfig, Renderer, SPRITE_MODES, ShapeInstance,
-    SpriteDraw, SpriteVertex, WavePoint, sprite_blend_reference,
+    SpriteDraw, SpriteVertex, TransitionBlender, TransitionKind, TransitionParams, WavePoint,
+    sprite_blend_reference,
 };
 use lactea_testutil::{gpu_or_skip, quiet_input, read_rgba8};
 
@@ -323,7 +324,8 @@ fn images_beyond_the_device_texture_limit_are_rejected() {
 }
 
 /// Sprites drawn onto the host output store the same bytes on a `*Srgb` format as on `Rgba8Unorm` (the hardware would
-/// otherwise blend in linear space and encode brighter).
+/// otherwise blend in linear space and encode brighter). The `*Srgb` frame is composed in the stand-in, as the engine
+/// does after a soft cut: the target is only ever rendered to, never copied.
 #[test]
 fn output_sprites_match_across_srgb_and_unorm_formats() {
     let (device, queue) = gpu_or_skip!();
@@ -349,36 +351,62 @@ fn output_sprites_match_across_srgb_and_unorm_formats() {
         )
         .expect("renderer");
         r.set_sprite_image(0, 1, 1, &[&texel], true).unwrap();
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("target"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+        let extent = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let texture = |format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("target"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let upload = |t: &wgpu::Texture| {
+            queue.write_texture(
+                t.as_image_copy(),
+                &dst,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                extent,
+            )
+        };
+        let target = texture(
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        queue.write_texture(
-            target.as_image_copy(),
-            &dst,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            target.size(),
         );
         let view = target.create_view(&Default::default());
+        let draws = [draw(0, 0, mode, rgba, 2.0)];
         let mut enc = device.create_command_encoder(&Default::default());
-        r.draw_sprites_to_output(&mut enc, &view, &[draw(0, 0, mode, rgba, 2.0)]);
+        if let Some(stand_in) = r.output_stand_in((w, h), &draws) {
+            // the frame arrives as an image (a transition at progress 0 is a copy), like the engine's soft cut
+            let src = texture(
+                stand_in.format(),
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            );
+            upload(&src);
+            let src_view = src.create_view(&Default::default());
+            let blender = TransitionBlender::new(&device, stand_in.format());
+            let p = TransitionParams::new(TransitionKind::SimpleBlend, [0; 4], 1.0, 0.0, 0.0);
+            blender.draw(&mut enc, &src_view, &src_view, stand_in.view(), (w, h), &p);
+            r.draw_sprites_to_stand_in(&mut enc, &stand_in, &draws);
+            r.resolve_stand_in(&mut enc, &stand_in, &view);
+        } else {
+            upload(&target);
+            r.draw_sprites_to_output(&mut enc, &view, &draws);
+        }
         queue.submit(Some(enc.finish()));
         read_rgba8(&device, &queue, &target, w, h)
     };

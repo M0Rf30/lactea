@@ -986,8 +986,32 @@ impl Tr<'_> {
     }
 
     fn call_user(&mut self, name: &str, args: &[Expr]) -> R<V> {
-        let refs: Vec<&Expr> = args.iter().collect();
-        let vs = self.eval_args(&refs)?;
+        // Out/inout positions (taken from the first overload of this arity) are resolved to an
+        // lvalue once, so index side effects run a single time.
+        let dirs: Vec<Dir> = self.fns[name]
+            .iter()
+            .map(|c| &self.prog.funcs[c.idx])
+            .find(|f| f.params.len() == args.len())
+            .map(|f| f.params.iter().map(|p| p.dir).collect())
+            .unwrap_or_else(|| vec![Dir::In; args.len()]);
+        let mut vs: Vec<V> = Vec::new();
+        let mut lvs: Vec<Option<Lv>> = Vec::new();
+        for (i, e) in args.iter().enumerate() {
+            if i > 0 && self.has_se(e) {
+                for slot in vs.iter_mut().take(i) {
+                    let v = slot.clone();
+                    *slot = self.freeze(v);
+                }
+            }
+            if dirs[i] == Dir::In {
+                vs.push(self.expr(e)?);
+                lvs.push(None);
+            } else {
+                let lv = self.lvalue(e)?;
+                vs.push(self.lv_read(&lv));
+                lvs.push(Some(lv));
+            }
+        }
         let cands: Vec<usize> = (0..self.fns[name].len())
             .filter(|&k| self.prog.funcs[self.fns[name][k].idx].params.len() == args.len())
             .collect();
@@ -1027,11 +1051,13 @@ impl Tr<'_> {
         let wname = self.translate_fn(name, k)?;
         let mut call_args = Vec::new();
         let mut post: Vec<(Lv, String, Ty)> = Vec::new();
-        for ((p, v), a) in f.params.iter().zip(&vs).zip(args) {
+        for ((p, v), lv) in f.params.iter().zip(&vs).zip(lvs) {
             match p.dir {
                 Dir::In => call_args.push(self.conv(v, &p.ty)?),
                 Dir::Out | Dir::InOut => {
-                    let lv = self.lvalue(a)?;
+                    let Some(lv) = lv else {
+                        return terr(format!("overloads of `{name}` disagree on out parameters"));
+                    };
                     let t = self.fresh("out");
                     let init = if p.dir == Dir::InOut {
                         self.conv(&self.lv_read(&lv), &p.ty)?

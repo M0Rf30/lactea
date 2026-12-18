@@ -7,7 +7,8 @@
 use lactea_render::FrameInput;
 use std::sync::LazyLock;
 
-/// The headless device of this test process, or `None` when no adapter is available.
+/// The headless device of this test process, or `None` when no adapter is available. With `LACTEA_REQUIRE_GPU`
+/// set (CI jobs that have a software Vulkan driver) a missing adapter panics instead, so no test skips silently.
 ///
 /// One device serves every test: the Vulkan loader of Ubuntu 24.04 (1.3.275) walks its device list unlocked in
 /// `vkSetDebugUtilsObjectNameEXT`, which debug builds call for every labelled object, and crashes (SIGSEGV) when
@@ -21,21 +22,22 @@ pub fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
                 .ok()?;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     });
-    GPU.clone()
+    let g = GPU.clone();
+    assert!(
+        g.is_some() || std::env::var_os("LACTEA_REQUIRE_GPU").is_none(),
+        "no wgpu adapter (LACTEA_REQUIRE_GPU is set)"
+    );
+    g
 }
 
-/// `(device, queue)` of [`gpu`]; without an adapter the calling test returns after printing a message, unless
-/// `LACTEA_REQUIRE_GPU` is set (CI), which makes it a failure.
+/// `(device, queue)` of [`gpu`]; without an adapter the calling test returns after printing a message (a failure
+/// under `LACTEA_REQUIRE_GPU`, see [`gpu`]).
 #[macro_export]
 macro_rules! gpu_or_skip {
     () => {
         match $crate::gpu() {
             Some(g) => g,
             None => {
-                assert!(
-                    std::env::var_os("LACTEA_REQUIRE_GPU").is_none(),
-                    "no wgpu adapter (LACTEA_REQUIRE_GPU is set)"
-                );
                 eprintln!("SKIP: no wgpu adapter");
                 return;
             }

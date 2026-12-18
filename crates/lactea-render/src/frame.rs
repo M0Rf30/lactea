@@ -105,7 +105,8 @@ pub struct PostParams {
     pub echo_zoom: f32,
     /// `var_pf_echo_alpha`.
     pub echo_alpha: f32,
-    /// `(int)var_pf_echo_orient % 4`.
+    /// `(int)var_pf_echo_orient % 4` with C remainder semantics, so -3..=3 (a negative value is never flipped vertically:
+    /// bit 0 flips horizontally, `>= 2` flips vertically).
     pub echo_orient: i32,
     /// `var_pf_brighten` (non-zero == true).
     pub brighten: bool,

@@ -11,6 +11,13 @@ md = "--md" in sys.argv
 STAGES = ["warped", "blur1", "main", "final"]
 
 
+def jf(v):
+    """report.json encodes non-finite floats as strings; None means missing."""
+    if isinstance(v, str):
+        return {"inf": float("inf"), "-inf": float("-inf")}.get(v, float("nan"))
+    return float("nan") if v is None else float(v)
+
+
 def load(mode):
     out = {}
     cj = os.path.join(root, mode, "corpus.json")
@@ -24,7 +31,7 @@ def load(mode):
                 r = json.load(open(os.path.join(root, mode, rp, "report.json")))
                 for st in r["stages"]:
                     s = st["summary"]
-                    row[st["stage"]] = (s["psnr_median"], s["ssim_median"], s.get("first_frame_below_gate"))
+                    row[st["stage"]] = (jf(s["psnr_median"]), jf(s["ssim_median"]), s.get("first_frame_below_gate"))
             except Exception:
                 pass
         out[e["preset"]] = (e["status"], row, e.get("vars_diverging"), e.get("vars_first_diverging_frame"))
@@ -33,7 +40,7 @@ def load(mode):
 
 step, free = load("step"), load("free")
 names = sorted(set(step) | set(free))
-f = lambda v: "inf" if v == "inf" or v is None or (isinstance(v, float) and v > 99) else f"{v:.1f}"
+f = lambda v: "nan" if v != v else "inf" if v > 99 else f"{v:.1f}"
 hdr = ["preset"] + [f"step {s} dB/SSIM" for s in STAGES] + ["free final dB", "free 1st bad (final)", "vars div"]
 rows = []
 for n in names:

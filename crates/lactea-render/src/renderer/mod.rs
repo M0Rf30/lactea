@@ -80,14 +80,26 @@ fn create_target(device: &wgpu::Device, w: u32, h: u32, label: &str) -> Tex {
     }
 }
 
-/// A non-sRGB twin of a `*Srgb` host target (`Renderer::draw_sprites_to_output`) with the bind group of the blit that
-/// writes it back.
-struct OutputScratch {
-    texture: wgpu::Texture,
+/// A non-sRGB stand-in for a `*Srgb` output, see [`Renderer::output_stand_in`]: the frame is composed in it on the
+/// stored bytes, then decoded onto the target by [`Renderer::resolve_stand_in`].
+#[derive(Clone)]
+pub struct OutputStandIn {
     view: wgpu::TextureView,
     blit_bg: wgpu::BindGroup,
     size: (u32, u32),
     format: wgpu::TextureFormat,
+}
+
+impl OutputStandIn {
+    /// A view to render the frame into (`RENDER_ATTACHMENT`).
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// Its format: the output format without the sRGB suffix.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
 }
 
 /// `texCoords` of projectM's warp shader: `RG16F`.
@@ -707,7 +719,9 @@ struct Pipelines {
     sprite: std::sync::OnceLock<SpritePipes>,
     /// The `burn_texture` copy pipeline, built on first use.
     burn: std::sync::OnceLock<burn::BurnPipe>,
-    /// Sprite pipelines for the host's output format when it is not the internal one.
+    /// Sprite pipelines for a non-internal `*Srgb` output format (sprites drawn straight onto the output).
+    sprite_out_srgb: std::sync::OnceLock<SpritePipes>,
+    /// Sprite pipelines for a non-internal non-sRGB format: the output's, or the stand-in's of a `*Srgb` output.
     sprite_out: std::sync::OnceLock<SpritePipes>,
 }
 
@@ -951,8 +965,8 @@ pub struct Renderer {
     warp_indices: Option<(wgpu::Buffer, u32)>,
     /// See [`Renderer::blit`]: per source image (`final`, then the two flash limiter images).
     blit_bg: std::cell::RefCell<[Option<wgpu::BindGroup>; 3]>,
-    /// See [`Renderer::draw_sprites_to_output`]: the non-sRGB stand-in sprites are drawn on for `*Srgb` outputs.
-    sprite_scratch: std::cell::RefCell<Option<OutputScratch>>,
+    /// See [`Renderer::output_stand_in`].
+    stand_in: std::cell::RefCell<Option<OutputStandIn>>,
     /// Size of the host target ([`Renderer::output_size`]); `cfg.width x cfg.height` is the internal image.
     out_size: (u32, u32),
     /// Internal image size relative to the output ([`Renderer::set_render_scale`]).
@@ -1243,7 +1257,7 @@ impl Renderer {
             geom,
             warp_indices,
             blit_bg: Default::default(),
-            sprite_scratch: Default::default(),
+            stand_in: Default::default(),
             out_size,
             render_scale,
             keep_feedback_on_resize: false,
@@ -1660,12 +1674,6 @@ impl Renderer {
             entries.push(samp_entry(lactea_abi::sampler_binding(i as u32)));
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(label),
-            entries: &entries,
-        });
         // projectM's user warp shader also writes the interpolated warp UV to a second attachment (`texCoords`,
         // read back by the motion-vector pass). That second use of `uv` keeps Mesa's NIR from folding constants
         // into the varying's plane equation (`uv - 0.5` becomes `plane(uv) - 0.5` instead of the folded
@@ -1674,14 +1682,38 @@ impl Renderer {
             Some(w) => (w, true),
             None => (s.wgsl.clone(), false), // not a recognisable entry: let the shader validation report it
         };
+        let fold_vs_src = (!s.folds.is_empty()).then(|| shaders::mesh_vs_folds(&s.folds));
+        let warp_vs_src = (label == "warp").then(|| {
+            if s.folds.is_empty() {
+                shaders::warp_vs(2)
+            } else {
+                shaders::warp_vs_folds(2, &s.folds)
+            }
+        });
+        // The web backend reports module errors asynchronously and has no synchronous error scope (native has, below),
+        // so a bad user shader is turned into an `Err` by validating it on the CPU first.
+        #[cfg(target_arch = "wasm32")]
+        for src in [Some(&wgsl), fold_vs_src.as_ref(), warp_vs_src.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            validate_wgsl(label, src)?;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &entries,
+        });
         let fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
         });
-        let fold_vs = (!s.folds.is_empty()).then(|| {
+        let fold_vs = fold_vs_src.as_ref().map(|src| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(shaders::mesh_vs_folds(&s.folds).into()),
+                source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
             })
         });
         let mesh_vs = fold_vs.as_ref().unwrap_or(&self.pipes.mesh_vs);
@@ -1732,17 +1764,10 @@ impl Renderer {
             [Blend::SrcAlpha, Blend::InvSrcAlpha]
                 .map(|b| make_pipeline(&layout, mesh_vs, &[Some(mesh_layout())], blend_state(b)))
         });
-        let warp_pipeline = if label == "warp" {
+        let warp_pipeline = if let Some(src) = &warp_vs_src {
             let warp_vs_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("warp_vs"),
-                source: wgpu::ShaderSource::Wgsl(
-                    if s.folds.is_empty() {
-                        shaders::warp_vs(2)
-                    } else {
-                        shaders::warp_vs_folds(2, &s.folds)
-                    }
-                    .into(),
-                ),
+                source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
             });
             let warp_layout_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("warp gpu"),
@@ -1914,12 +1939,8 @@ impl Renderer {
     /// Draw `draws` onto `target`, a view of the host's output (`RenderConfig::output_format`), loaded not cleared:
     /// sprites over a finished frame, e.g. over a soft cut's blend.
     ///
-    /// On a `*Srgb` output the sprites must blend on the stored bytes like on a non-sRGB one, not in linear space (the
-    /// frame's own blit and `TransitionBlender` compensate the same way). The hardware would blend in linear space,
-    /// so the target is copied into a non-sRGB scratch texture of the same size, the sprites are drawn there and the
-    /// result is blitted back with the blit's sRGB decode. That needs the target's texture to have `COPY_SRC`; without
-    /// it the sprites are drawn straight onto the view and come out brighter than on a non-sRGB output. Other formats
-    /// are drawn on directly.
+    /// A `*Srgb` target blends in linear space, so the sprites come out brighter than on a non-sRGB output; compose
+    /// the frame through [`Renderer::output_stand_in`] to draw them on the stored bytes instead.
     pub fn draw_sprites_to_output(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1927,27 +1948,101 @@ impl Renderer {
         draws: &[SpriteDraw],
     ) {
         let refs: Vec<&SpriteDraw> = draws.iter().collect();
+        if self.any_drawable(&refs) {
+            self.sprites_onto(encoder, target, self.cfg.output_format, &refs);
+        }
+    }
+
+    /// For a `*Srgb` output with something to draw in `draws`: a non-sRGB texture of `size` (the target's) to compose
+    /// the frame in, so the sprites blend on the stored bytes like on a non-sRGB output (the frame's own blit and
+    /// `TransitionBlender` compensate the same way). Render the frame into [`OutputStandIn::view`] (a
+    /// `TransitionBlender` built for [`OutputStandIn::format`]), draw the sprites with
+    /// [`Renderer::draw_sprites_to_stand_in`], then [`Renderer::resolve_stand_in`] onto the target. The target needs
+    /// nothing beyond `RENDER_ATTACHMENT`. `None` otherwise: draw straight onto the target.
+    pub fn output_stand_in(&self, size: (u32, u32), draws: &[SpriteDraw]) -> Option<OutputStandIn> {
         let format = self.cfg.output_format;
-        let texture = target.texture();
-        let drawable = refs.iter().any(|d| {
+        let refs: Vec<&SpriteDraw> = draws.iter().collect();
+        if !format.has_srgb_suffix() || !self.any_drawable(&refs) {
+            return None;
+        }
+        let format = format.remove_srgb_suffix();
+        let mut slot = self.stand_in.borrow_mut();
+        if slot
+            .as_ref()
+            .is_none_or(|s| s.size != size || s.format != format)
+        {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("output stand-in"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let blit_bg = self.blit_bind_group(&view, size, size, true, false);
+            *slot = Some(OutputStandIn {
+                view,
+                blit_bg,
+                size,
+                format,
+            });
+        }
+        slot.clone()
+    }
+
+    /// [`Renderer::draw_sprites_to_output`] onto the stand-in from [`Renderer::output_stand_in`].
+    pub fn draw_sprites_to_stand_in(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        stand_in: &OutputStandIn,
+        draws: &[SpriteDraw],
+    ) {
+        let refs: Vec<&SpriteDraw> = draws.iter().collect();
+        self.sprites_onto(encoder, &stand_in.view, stand_in.format, &refs);
+    }
+
+    /// Write the stand-in to `target` (a view of `RenderConfig::output_format`, cleared): the blit's sRGB decode
+    /// makes the hardware's encode store the stand-in's bytes.
+    pub fn resolve_stand_in(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        stand_in: &OutputStandIn,
+        target: &wgpu::TextureView,
+    ) {
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("stand-in to output"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        rp.set_pipeline(&self.pipes.blit);
+        rp.set_bind_group(0, &stand_in.blit_bg, &[]);
+        rp.draw(0..3, 0..1);
+    }
+
+    /// Whether any of `draws` has a registered image and frame.
+    fn any_drawable(&self, draws: &[&SpriteDraw]) -> bool {
+        draws.iter().any(|d| {
             self.sprite_images
                 .get(&d.image)
                 .is_some_and(|i| d.frame < i.frames.len())
-        });
-        if !drawable {
-            return;
-        }
-        if format.has_srgb_suffix()
-            && texture.format() == format
-            && texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
-            && texture.mip_level_count() == 1
-            && texture.sample_count() == 1
-            && texture.depth_or_array_layers() == 1
-        {
-            self.draw_sprites_via_scratch(encoder, target, &refs);
-            return;
-        }
-        self.sprites_onto(encoder, target, format, &refs);
+        })
     }
 
     fn sprites_onto(
@@ -1966,72 +2061,6 @@ impl Renderer {
             &self.sprite_images,
             draws,
         );
-    }
-
-    /// [`Renderer::draw_sprites_to_output`] for a copyable `*Srgb` target: copy to the scratch (raw bytes), draw
-    /// there, blit back decoded so the hardware's encode stores the same bytes.
-    fn draw_sprites_via_scratch(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        draws: &[&SpriteDraw],
-    ) {
-        let texture = target.texture();
-        let size = (texture.width(), texture.height());
-        let format = texture.format().remove_srgb_suffix();
-        let mut slot = self.sprite_scratch.borrow_mut();
-        if slot
-            .as_ref()
-            .is_none_or(|s| s.size != size || s.format != format)
-        {
-            let scratch = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("sprite scratch"),
-                size: texture.size(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = scratch.create_view(&wgpu::TextureViewDescriptor::default());
-            let blit_bg = self.blit_bind_group(&view, size, size, true, false);
-            *slot = Some(OutputScratch {
-                texture: scratch,
-                view,
-                blit_bg,
-                size,
-                format,
-            });
-        }
-        let Some(scratch) = slot.as_ref() else {
-            return;
-        };
-        encoder.copy_texture_to_texture(
-            texture.as_image_copy(),
-            scratch.texture.as_image_copy(),
-            texture.size(),
-        );
-        self.sprites_onto(encoder, &scratch.view, format, draws);
-        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("sprites to output"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        rp.set_pipeline(&self.pipes.blit);
-        rp.set_bind_group(0, &scratch.blit_bg, &[]);
-        rp.draw(0..3, 0..1);
     }
 
     /// Read a stage back as `(width, height, RGBA8)` (row 0 = top). The command buffers of the
@@ -2334,8 +2363,11 @@ fn smooth_with_colors_into(
     cols: &[[f32; 4]],
 ) {
     wavegen::smooth_wave_into(sp, pts);
-    let n = pts.len();
+    let n = pts.len().min(cols.len());
     sc.clear();
+    if n == 0 {
+        return;
+    }
     sc.reserve(sp.len());
     for c in &cols[..n - 1] {
         sc.push(*c);
@@ -2346,6 +2378,18 @@ fn smooth_with_colors_into(
 
 #[cfg(test)]
 mod stroke_tests;
+
+#[cfg(test)]
+mod smooth_tests {
+    use super::smooth_with_colors_into;
+
+    #[test]
+    fn empty_input_gives_empty_output() {
+        let (mut sp, mut sc) = (vec![[1.0; 2]], vec![[1.0; 4]]);
+        smooth_with_colors_into(&mut sp, &mut sc, &[], &[]);
+        assert!(sp.is_empty() && sc.is_empty());
+    }
+}
 
 #[cfg(test)]
 mod uv_output_tests {

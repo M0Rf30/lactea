@@ -943,3 +943,37 @@ fn constant_out_of_range_indices_are_type_errors() {
         "float a[2] = {1, 2}; float4 v = 1; float4x4 m = 1; ret = a[1] + v[3] + m[3][3] + m[3].x;",
     );
 }
+
+#[test]
+fn out_argument_index_side_effect_runs_once() {
+    let t = trg(
+        PassKind::Warp,
+        "void put(out float v) { v = 1; }",
+        "float a[3] = {0,0,0}; int i = 0; put(a[i++]); ret = a[1] + i;",
+    );
+    assert_eq!(t.wgsl.matches("i_10 + 1.0f").count(), 1, "{}", t.wgsl);
+}
+
+#[test]
+fn bad_template_types_hex_and_annotations() {
+    let o = Options::default();
+    let bad = |body: &str| translate(PassKind::Warp, &format!("shader_body {{ {body} }}"), &o);
+    assert!(matches!(
+        bad("vector<foo,3> v; ret = 1;"),
+        Err(TranslateError::Parse(_))
+    ));
+    assert!(matches!(
+        bad("matrix<foo,3,3> m; ret = 1;"),
+        Err(TranslateError::Parse(_))
+    ));
+    assert!(bad("vector<float,3> v = 0; matrix<float,3,3> m = 0; ret = v;").is_ok());
+    assert!(matches!(
+        translate(
+            PassKind::Warp,
+            "float g < a b c\nshader_body { ret = 1; }",
+            &o
+        ),
+        Err(TranslateError::Parse(_))
+    ));
+    assert!(bad("ret = 0xFFFFFFFFFFFFFFFF;").is_ok());
+}

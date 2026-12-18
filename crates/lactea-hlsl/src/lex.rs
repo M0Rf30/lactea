@@ -121,12 +121,16 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, TranslateError> {
                     i += 1;
                 }
                 let txt: String = b[h..i].iter().collect();
-                let v = i64::from_str_radix(&txt, 16)
+                let v = u64::from_str_radix(&txt, 16)
                     .map_err(|_| TranslateError::Lex(format!("bad hex literal 0x{txt}")))?;
                 while i < b.len() && matches!(b[i], 'u' | 'U' | 'l' | 'L') {
                     i += 1;
                 }
-                t = T::Int(v);
+                // above i64::MAX the value is a uint; ints are float-valued downstream anyway
+                t = match i64::try_from(v) {
+                    Ok(v) => T::Int(v),
+                    Err(_) => T::Float(v as f64),
+                };
             } else {
                 let mut is_float = false;
                 while i < b.len() && b[i].is_ascii_digit() {

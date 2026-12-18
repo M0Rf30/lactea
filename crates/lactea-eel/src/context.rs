@@ -132,8 +132,8 @@ impl Context {
     /// groups, calls, operands of right-associative operators and the like.  Deeper programs
     /// are rejected with a [`CompileError`].  A long left-associative chain such as
     /// `a+b+c+...` is not nesting: it compiles and runs however many terms it has (so do `&&` /
-    /// `||` chains, except under [`Dialect::NsEel2`], whose source rewriter turns those into
-    /// nested calls).
+    /// `||` chains, also under [`Dialect::NsEel2`], whose rewriter nests them as calls that
+    /// the parser walks iteratively).
     ///
     /// The parser, the lowering pass, the interpreter and the drop of the compiled tree are
     /// recursive, so the limit is only as safe as the stack of the calling thread.  Measured per

@@ -830,8 +830,45 @@ impl<'a> Parser<'a> {
 
     fn ns_call(&mut self, at: usize) -> PResult<CNode> {
         let name = self.func_name()?;
-        let args = self.call_args(true)?;
-        self.finish_call(at, &name, args, true)
+        if !Self::is_bool_call(&name) {
+            let args = self.call_args(true)?;
+            return self.finish_call(at, &name, args, true);
+        }
+        self.ns_bool_spine(at, name)
+    }
+
+    fn is_bool_call(name: &str) -> bool {
+        name.eq_ignore_ascii_case("_and") || name.eq_ignore_ascii_case("_or")
+    }
+
+    /// The rewriter nests a `&&` / `||` chain to the left (`_and(_or(_and(a,b),c),d)`): the first
+    /// argument of each call is the next call.  Walking that spine with a loop instead of
+    /// recursion makes the chain cost no nesting depth or stack, however many terms it has.
+    #[inline(never)]
+    fn ns_bool_spine(&mut self, at: usize, name: String) -> PResult<CNode> {
+        let mut spine = vec![(at, name)];
+        self.expect(b'(')?;
+        while let Tok::Func(n) = self.peek()
+            && Self::is_bool_call(n)
+            && *self.peek_at(1) == Tok::Ch(b'(')
+        {
+            let at = self.pos;
+            let n = self.func_name()?;
+            self.pos += 1;
+            spine.push((at, n));
+        }
+        let mut first = Some(self.ns_expr(0)?);
+        while let Some((at, name)) = spine.pop() {
+            let mut args = Vec::new();
+            args.extend(first.take());
+            while *self.peek() == Tok::Ch(b',') {
+                self.pos += 1;
+                args.push(self.ns_expr(0)?);
+            }
+            self.expect(b')')?;
+            first = Some(self.finish_call(at, &name, args, true)?);
+        }
+        first.ok_or_else(|| self.unexpected())
     }
 
     /// `NSEEL_code_compile`: each `;`-separated segment is parsed on its own and the first one

@@ -150,7 +150,8 @@ pub struct Md3PatternInstance {
 // the generators (pure)
 // ---------------------------------------------------------------------------------------------
 
-/// Fill the `(gx + 1) * (gy + 1)` mesh `vi` (`vi[y * (gx + 1) + x] = (a, c)`) with the pattern. `aspect` is
+/// Fill the `(gx + 1) * (gy + 1)` mesh `vi` (`vi[y * (gx + 1) + x] = (a, c)`) with the pattern; `vi` is resized to
+/// that length first. `aspect` is
 /// `(m_fAspectX, m_fAspectY)`. Pure: the same instance gives the same mesh, nothing is read from `vi`.
 ///
 /// `horizontal` fills the mesh with transposed loops and a running index (MD3's own quirk, which scrambles the
@@ -161,13 +162,10 @@ pub fn md3_fill_vertinfo(
     gx: usize,
     gy: usize,
     aspect: (f32, f32),
-    vi: &mut [[f32; 2]],
+    vi: &mut Vec<[f32; 2]>,
 ) {
-    assert_eq!(
-        vi.len(),
-        (gx + 1) * (gy + 1),
-        "vertinfo has one entry per mesh vertex"
-    );
+    vi.clear();
+    vi.resize((gx + 1) * (gy + 1), [0.0; 2]);
     let (ax, ay) = aspect;
     let (gxf, gyf) = (gx as f32, gy as f32);
     let [r1, r2, r3, r4, r5] = inst.r;

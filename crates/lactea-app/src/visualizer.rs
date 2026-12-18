@@ -43,6 +43,8 @@ pub trait Visualizer {
     }
     /// PCM that became audible since the previous call: interleaved f32 in [-1, 1].
     fn push_pcm(&mut self, interleaved: &[f32], channels: usize);
+    /// The PCM source's sample rate changed (a capture reopened on another device).
+    fn set_sample_rate(&mut self, _sample_rate: u32) {}
     /// Draw one frame into `view` (the swapchain view, in the format the visualizer was built for).
     /// `time` is seconds since the start of the run, `frame` the frame counter.
     fn render(

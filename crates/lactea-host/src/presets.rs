@@ -103,6 +103,8 @@ fn system_preset_dirs_in(xdg_data_dirs: Option<&std::ffi::OsStr>) -> Vec<PathBuf
 pub trait PlaylistFs {
     /// `projectm_playlist_add_path`: appends the presets [`scan_presets`] finds in `dir`, in sorted
     /// order. Returns how many the playlist accepted (its filter and `allow_duplicates` apply).
+    /// Files whose path is not valid UTF-8 cannot be named in a playlist: they are skipped with a
+    /// warning (`log`).
     fn add_path(&mut self, dir: &Path, recursive: bool, allow_duplicates: bool) -> u32;
 
     /// `projectm_playlist_insert_path`: like [`PlaylistFs::add_path`] but the first accepted
@@ -130,7 +132,14 @@ impl PlaylistFs for Playlist {
     ) -> u32 {
         let names: Vec<String> = scan_presets(dir, recursive)
             .iter()
-            .map(|p| p.to_string_lossy().into_owned())
+            .filter_map(|p| {
+                // A playlist holds UTF-8 names; a lossy copy would name a file that does not exist.
+                let name = p.to_str();
+                if name.is_none() {
+                    log::warn!("skipping preset with a non-UTF-8 path: {}", p.display());
+                }
+                name.map(str::to_owned)
+            })
             .collect();
         self.insert_presets(&names, index, allow_duplicates)
     }
@@ -211,6 +220,25 @@ mod tests {
             ["a.PRJM", "b.milk", "sub/d.milk"]
         );
         assert!(scan_presets(&d.join("missing"), true).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_preset_paths_are_skipped_not_mangled() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tree();
+        let odd = d.join(std::ffi::OsStr::from_bytes(b"bad-\xff.milk"));
+        // some filesystems (macOS) refuse such names: nothing to test there
+        if std::fs::write(&odd, b"").is_err() {
+            let _ = std::fs::remove_dir_all(d);
+            return;
+        }
+        // the scan itself returns the real path
+        assert!(scan_presets(&d, false).contains(&odd));
+        let mut p = Playlist::new(1);
+        assert_eq!(p.add_path(&d, false, false), 3);
+        assert!(p.items().iter().all(|i| Path::new(i).is_file()));
         let _ = std::fs::remove_dir_all(d);
     }
 

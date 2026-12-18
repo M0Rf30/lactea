@@ -33,7 +33,7 @@ lactea itself is `MIT OR Apache-2.0`.
 | `lactea-testutil` | GPU test helpers for tests (publish = false); dev-dependency of `lactea` and `lactea-render` | render |
 | `lactea-app` | Standalone: winit + PipeWire/cpal capture + file playback, preset browser; not published to crates.io; features `engine`, `pipewire`, `gles` | abi, host, lactea (optional) |
 | `lactea-cli` | `fdrender`: deterministic dumps and teacher forcing for fidelity work; not published | lactea, render, preset, abi (serde), host, compare |
-| `lactea-capi` | C ABI for non-Rust hosts (render into a host Vulkan image or read back RGBA8); not published to crates.io; feature `gles` | lactea, host |
+| `lactea-capi` | C API for non-Rust hosts (render into a host Vulkan image or read back RGBA8); not published to crates.io; feature `gles`. Not a frozen ABI: header and library must come from the same release ([`c-api.md`](integration/c-api.md)) | lactea, host |
 
 Embedding rule: library crates never create windows, surfaces, threads or audio devices and
 never touch the filesystem (presets/textures come in as bytes), so they also build for wasm. The

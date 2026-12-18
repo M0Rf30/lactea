@@ -452,6 +452,7 @@ impl Pipelines {
             samplers,
             sprite: Default::default(),
             burn: Default::default(),
+            sprite_out_srgb: Default::default(),
             sprite_out: Default::default(),
         }
     }
@@ -533,9 +534,29 @@ impl Pipelines {
         if format == INTERNAL_FORMAT {
             return self.sprites(device);
         }
-        self.sprite_out
-            .get_or_init(|| SpritePipes::new(device, &self.bgl_tex, format))
+        let cell = if format.has_srgb_suffix() {
+            &self.sprite_out_srgb
+        } else {
+            &self.sprite_out
+        };
+        cell.get_or_init(|| SpritePipes::new(device, &self.bgl_tex, format))
     }
+}
+
+/// Parse and validate a WGSL module on the CPU. Needs no device, so it reports a bad module synchronously; the web
+/// backend only surfaces wgpu's own module errors asynchronously (native validates through an error scope instead).
+/// Every capability is allowed: what the device lacks is left to the browser's own validation.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn validate_wgsl(label: &str, src: &str) -> Result<(), RenderError> {
+    let module = naga::front::wgsl::parse_str(src)
+        .map_err(|e| RenderError::Shader(format!("{label}: {}", e.emit_to_string(src))))?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|e| RenderError::Shader(format!("{label}: {}", e.emit_to_string(src))))?;
+    Ok(())
 }
 
 /// `s.wgsl` (entry `fs_main(in: VsOut) -> @location(0) vec4<f32>`) with a second output `@location(1)` = `in.uv.xy`.

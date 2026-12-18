@@ -91,6 +91,9 @@ struct Loaded {
     hue_offsets: [f32; 4],
     has_warp: bool,
     has_comp: bool,
+    /// The composite text was edited by [`Engine::inject_comp_effect`] from a user override, so
+    /// `preset.comp_shader` (not the override) holds the text to edit next.
+    comp_injected: bool,
     /// Frames rendered since the load.
     frames: u64,
     /// MilkDrop 2's `CBlendableFloat` blend state of this preset's base values (MD2-family soft cuts).
@@ -263,7 +266,9 @@ pub struct Engine {
     /// An idle renderer (the one every load builds into; also the base renderer before the first
     /// load). Invariant: `active` or `spare` is `Some`.
     spare: Option<Renderer>,
-    blender: Option<TransitionBlender>,
+    /// Transition blenders for `EngineConfig::output_format` and, once user sprites went over a `*Srgb` soft cut, for
+    /// its non-sRGB stand-in.
+    blenders: [Option<TransitionBlender>; 2],
     transition: Option<ActiveTransition>,
     clock: PresetClock,
     /// Owner of the expressions' `rand()` stream, shared by every preset (projectm-eval's static).
@@ -360,7 +365,7 @@ impl Engine {
             active: None,
             incoming: None,
             spare: Some(renderer),
-            blender: None,
+            blenders: [None, None],
             transition: None,
             clock: PresetClock {
                 now: 0.0,
@@ -669,8 +674,25 @@ impl Engine {
     /// Teacher forcing of the transition pass for the **next** [`Engine::render`] call: blend
     /// these `old` / `new` images (RGBA8, `width*height*4`, row 0 = top: the oracle's `old_out` /
     /// `new_out`) instead of the presets' own. No effect when no soft cut is drawn that frame.
-    pub fn force_next_blend_inputs(&mut self, inputs: Option<(Vec<u8>, Vec<u8>)>) {
+    ///
+    /// # Errors
+    /// [`EngineError::Unsupported`] when either image is not exactly `width*height*4` bytes.
+    pub fn force_next_blend_inputs(
+        &mut self,
+        inputs: Option<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), EngineError> {
+        if let Some((old, new)) = &inputs {
+            let want = self.cfg.width as usize * self.cfg.height as usize * 4;
+            if old.len() != want || new.len() != want {
+                return Err(EngineError::Unsupported(format!(
+                    "forced blend inputs must be {want} bytes (width*height*4), got {} and {}",
+                    old.len(),
+                    new.len()
+                )));
+            }
+        }
         self.forced_blend = inputs;
+        Ok(())
     }
 
     /// Teacher forcing of the **incoming** preset for the next [`Engine::render`] call (the
@@ -1020,7 +1042,12 @@ impl Engine {
     /// `ProjectM::StartPresetTransition`.
     fn commit(&mut self, mut slot: Slot, transition: Transition) {
         let soft = match transition {
-            Transition::Soft { seconds } if self.active.is_some() => Some(seconds),
+            // NaN/inf/non-positive durations would never end (or never start) a blend: cut instead
+            Transition::Soft { seconds }
+                if self.active.is_some() && seconds.is_finite() && seconds > 0.0 =>
+            {
+                Some(seconds)
+            }
             _ => None,
         };
         // already in a transition: complete it immediately
@@ -1317,6 +1344,7 @@ impl Engine {
             hue_offsets: hue_offsets(self.cfg.seed),
             has_warp,
             has_comp,
+            comp_injected: false,
             frames: 0,
             floats: Default::default(),
             start_time: self.last_time.unwrap_or(0.0),
@@ -1761,26 +1789,50 @@ impl Engine {
         }
 
         if blending {
-            self.draw_transition(encoder, target, clock.time, forced_blend);
-            // projectM draws user sprites after the transition, onto the output; `burn` also goes into both
-            // presets' feedback images
+            // projectM draws user sprites after the transition, onto the output. On a `*Srgb` output they must blend on
+            // the stored bytes, so the blend is composed in a non-sRGB stand-in and decoded onto the target afterwards.
+            let stand_in = self
+                .active
+                .as_ref()
+                .and_then(|a| a.renderer.output_stand_in(self.out_size, &user_draws));
+            match &stand_in {
+                Some(s) => self.draw_transition(
+                    encoder,
+                    s.view(),
+                    Some(s.format()),
+                    clock.time,
+                    forced_blend,
+                ),
+                None => self.draw_transition(encoder, target, None, clock.time, forced_blend),
+            }
+            // `burn` also goes into both presets' feedback images
             if !user_draws.is_empty() {
                 for slot in self.active.iter().chain(self.incoming.iter()) {
                     slot.renderer.burn_sprites(encoder, &user_draws);
                 }
                 if let Some(act) = self.active.as_ref() {
-                    act.renderer
-                        .draw_sprites_to_output(encoder, target, &user_draws);
+                    match &stand_in {
+                        Some(s) => {
+                            act.renderer
+                                .draw_sprites_to_stand_in(encoder, s, &user_draws);
+                            act.renderer.resolve_stand_in(encoder, s, target);
+                        }
+                        None => act
+                            .renderer
+                            .draw_sprites_to_output(encoder, target, &user_draws),
+                    }
                 }
             }
         }
     }
 
-    /// `PresetTransition::Draw`: blend the two finished images into `target`.
+    /// `PresetTransition::Draw`: blend the two finished images into `target`, a view of `EngineConfig::output_format`
+    /// or (`Some(format)`) of the non-sRGB stand-in `format` of a `*Srgb` output.
     fn draw_transition(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
+        stand_in: Option<wgpu::TextureFormat>,
         now: f64,
         forced: Option<(Vec<u8>, Vec<u8>)>,
     ) {
@@ -1791,9 +1843,9 @@ impl Engine {
         ) else {
             return;
         };
-        let blender = self
-            .blender
-            .get_or_insert_with(|| TransitionBlender::new(&self.device, self.cfg.output_format));
+        let blender = self.blenders[usize::from(stand_in.is_some())].get_or_insert_with(|| {
+            TransitionBlender::new(&self.device, stand_in.unwrap_or(self.cfg.output_format))
+        });
         let params = TransitionParams::new(
             tr.kind,
             tr.rand_static,

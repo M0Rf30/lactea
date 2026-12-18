@@ -1,6 +1,9 @@
 //! `lactea_playlist_*`: the C surface of `lactea::Playlist`, one function per
 //! `projectm_playlist_*` (`playlist_*.h`).
 //!
+//! Strings are UTF-8 (item names, paths, filter expressions); a string that is not is rejected
+//! with `lactea_last_error` set, never converted lossily into the name of another file.
+//!
 //! A playlist handle is independent of an engine. [`lactea_playlist_connect`] ties it to one: the
 //! `play_*` calls then read the preset file and load it into that engine (a soft cut of the engine's
 //! `soft_cut_duration` unless `hard_cut`), and a switch request of the engine (display time up,
@@ -10,10 +13,11 @@
 //! ([`lactea_playlist_set_preset_load_event_callback`]) takes over the loading, also without an
 //! engine.
 //!
-//! Host callbacks (switched, switch failed, load) must not call functions on the same playlist
-//! handle; they may use the engine, and may destroy it (the load callback included: the playlist then loads
-//! nothing more). The switched/failed callbacks run after the playlist call has finished its work; the load
-//! callback runs inside it.
+//! The load callback must not call functions on the same playlist handle: it runs inside the playlist call, which
+//! has the handle borrowed. It may use the engine, and may destroy it (the playlist then loads nothing more). The
+//! switched/failed callbacks and the engine's own callbacks run after the playlist call has finished its work and
+//! released the handle, so they may call anything, including `lactea_render*` (whose switch request the playlist
+//! answers by playing the next preset); only `lactea_playlist_destroy` is not allowed from a playlist callback.
 //!
 //! A switch the engine requests loads at most [`SWITCH_ATTEMPTS_PER_CALL`] presets per engine call: when that many
 //! failed in a row the retry loop waits for the next call, which continues it with the failures counted so far.
@@ -132,8 +136,8 @@ fn leak_array<S: AsRef<str>>(items: &[S]) -> *mut *mut c_char {
     Box::into_raw(v.into_boxed_slice()).cast()
 }
 
-/// The strings of a host `const char**` array; `None` when it is NULL with `count != 0` or an
-/// element is NULL.
+/// The strings of a host `const char**` array; `None` when it is NULL with `count != 0`, an
+/// element is NULL or an element is not valid UTF-8 (a lossy copy would name a file that does not exist).
 unsafe fn read_array(list: *const *const c_char, count: usize) -> Option<Vec<String>> {
     if count == 0 {
         return Some(Vec::new());
@@ -143,14 +147,19 @@ unsafe fn read_array(list: *const *const c_char, count: usize) -> Option<Vec<Str
     }
     unsafe { std::slice::from_raw_parts(list, count) }
         .iter()
-        .map(|&p| {
-            (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-        })
+        .map(|&p| unsafe { read_str(p) })
         .collect()
 }
 
+/// An owned copy of a host string; `None` when it is NULL or not valid UTF-8.
 unsafe fn read_str(p: *const c_char) -> Option<String> {
-    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    if p.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
 }
 
 /// Run `f` on a valid handle; NULL sets the error and gives `default` (also the result of a panic).
@@ -170,6 +179,11 @@ fn with_pl<T: Copy>(
 
 fn bad_arg(what: &str) {
     set_error(format!("{what} is NULL or invalid"));
+}
+
+/// [`read_str`] / [`read_array`] returned `None`.
+fn bad_str(what: &str) {
+    set_error(format!("{what} is NULL or not valid UTF-8"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -309,10 +323,11 @@ pub unsafe extern "C" fn lactea_playlist_item(
 
 /// `projectm_playlist_add_path`: appends the `.milk`, `.prjm` and `.milk2` files of the directory
 /// `path` (also below it with `recurse_subdirs`), sorted by path. Returns how many were added;
-/// the filter and `allow_duplicates` apply.
+/// the filter and `allow_duplicates` apply. Playlist entries are UTF-8: files whose path is not are
+/// skipped, and a `path` that is not valid UTF-8 adds nothing (`lactea_last_error` says why).
 ///
 /// # Safety
-/// `playlist` valid; `path` NUL-terminated.
+/// `playlist` valid; `path` NUL-terminated UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lactea_playlist_add_path(
     playlist: *mut LacteaPlaylist,
@@ -335,7 +350,7 @@ pub unsafe extern "C" fn lactea_playlist_add_path(
 /// (`UINT32_MAX` appends).
 ///
 /// # Safety
-/// `playlist` valid; `path` NUL-terminated.
+/// `playlist` valid; `path` NUL-terminated UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lactea_playlist_insert_path(
     playlist: *mut LacteaPlaylist,
@@ -346,7 +361,7 @@ pub unsafe extern "C" fn lactea_playlist_insert_path(
 ) -> u32 {
     with_pl(playlist, 0, |p| {
         let Some(path) = (unsafe { read_str(path) }) else {
-            bad_arg("path");
+            bad_str("path");
             return 0;
         };
         p.pl.insert_path(Path::new(&path), index, recurse_subdirs, allow_duplicates)
@@ -356,7 +371,7 @@ pub unsafe extern "C" fn lactea_playlist_insert_path(
 /// `projectm_playlist_add_preset`.
 ///
 /// # Safety
-/// `playlist` valid; `filename` NUL-terminated.
+/// `playlist` valid; `filename` NUL-terminated UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lactea_playlist_add_preset(
     playlist: *mut LacteaPlaylist,
@@ -372,7 +387,7 @@ pub unsafe extern "C" fn lactea_playlist_add_preset(
 /// duplicate rejected it.
 ///
 /// # Safety
-/// `playlist` valid; `filename` NUL-terminated.
+/// `playlist` valid; `filename` NUL-terminated UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lactea_playlist_insert_preset(
     playlist: *mut LacteaPlaylist,
@@ -382,7 +397,7 @@ pub unsafe extern "C" fn lactea_playlist_insert_preset(
 ) -> bool {
     with_pl(playlist, false, |p| {
         let Some(name) = (unsafe { read_str(filename) }) else {
-            bad_arg("filename");
+            bad_str("filename");
             return false;
         };
         p.pl.insert_preset(&name, index, allow_duplicates)
@@ -392,7 +407,7 @@ pub unsafe extern "C" fn lactea_playlist_insert_preset(
 /// `projectm_playlist_add_presets`: returns how many of the `count` names were added.
 ///
 /// # Safety
-/// `playlist` valid; `filenames` points to `count` NUL-terminated strings.
+/// `playlist` valid; `filenames` points to `count` NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lactea_playlist_add_presets(
     playlist: *mut LacteaPlaylist,
@@ -414,7 +429,7 @@ pub unsafe extern "C" fn lactea_playlist_add_presets(
 /// `projectm_playlist_insert_presets`: the accepted names keep their order from `index` on.
 ///
 /// # Safety
-/// `playlist` valid; `filenames` points to `count` NUL-terminated strings.
+/// `playlist` valid; `filenames` points to `count` NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lactea_playlist_insert_presets(
     playlist: *mut LacteaPlaylist,
@@ -425,7 +440,7 @@ pub unsafe extern "C" fn lactea_playlist_insert_presets(
 ) -> u32 {
     with_pl(playlist, 0, |p| {
         let Some(names) = (unsafe { read_array(filenames, count as usize) }) else {
-            bad_arg("filenames");
+            bad_str("filenames");
             return 0;
         };
         p.pl.insert_presets(&names, index, allow_duplicates)
@@ -494,7 +509,7 @@ pub unsafe extern "C" fn lactea_playlist_sort(
 /// added afterwards are checked, see `lactea_playlist_apply_filter`.
 ///
 /// # Safety
-/// `playlist` valid; `filter_list` points to `count` NUL-terminated strings.
+/// `playlist` valid; `filter_list` points to `count` NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lactea_playlist_set_filter(
     playlist: *mut LacteaPlaylist,
@@ -504,7 +519,7 @@ pub unsafe extern "C" fn lactea_playlist_set_filter(
     with_pl(playlist, (), |p| {
         match unsafe { read_array(filter_list, count) } {
             Some(list) => p.pl.set_filter(list),
-            None => bad_arg("filter_list"),
+            None => bad_str("filter_list"),
         }
     });
 }
@@ -604,45 +619,60 @@ fn drive(
     limit: Option<u32>,
     run: impl FnOnce(&mut Playlist, Loader<'_>) -> u32,
 ) -> u32 {
-    with_pl(h, 0, |p| {
-        let (load, load_user, events) = (p.load, p.load_user, p.events.clone());
-        let engine = &p.engine;
-        let handled = Cell::new(false);
-        let mut loader = |req: LoadRequest<'_>| -> Result<(), String> {
-            if let Some(cb) = load {
-                let name = cstring(req.filename);
-                if unsafe { cb(req.index, name.as_ptr(), req.hard_cut, load_user) } {
-                    handled.set(true);
-                    return Ok(());
-                }
-            }
-            // the callback may have destroyed the engine: the pointer is read after it
-            load_file(engine.get(), req.filename, req.hard_cut)
-        };
-        p.pl.set_attempt_limit(limit);
-        let position = run(&mut p.pl, &mut loader);
-        if limit.is_some()
-            && p.pl.has_pending_retry()
-            && let Some(e) = unsafe { p.engine.get().as_mut() }
-        {
-            e.outbox.retry_playlist = true;
+    guard_value(0, || {
+        if h.is_null() {
+            set_error("playlist is NULL");
+            return 0;
         }
+        // The only borrow of the handle: it ends before any engine callback runs. Delivering the engine's events
+        // can reach this handle again (a failed-load callback that renders, and that render's switch request is
+        // answered by `handle_switch_request`), so nothing may be borrowed across it. Only the load callback, which
+        // runs inside `run`, has the handle borrowed.
+        let (position, queued, handled, engine, hooks) = {
+            let p = unsafe { &mut *h };
+            let (load, load_user) = (p.load, p.load_user);
+            let engine = &p.engine;
+            let handled = Cell::new(false);
+            let mut loader = |req: LoadRequest<'_>| -> Result<(), String> {
+                if let Some(cb) = load {
+                    let name = cstring(req.filename);
+                    if unsafe { cb(req.index, name.as_ptr(), req.hard_cut, load_user) } {
+                        handled.set(true);
+                        return Ok(());
+                    }
+                }
+                // the callback may have destroyed the engine: the pointer is read after it
+                load_file(engine.get(), req.filename, req.hard_cut)
+            };
+            p.pl.set_attempt_limit(limit);
+            let position = run(&mut p.pl, &mut loader);
+            if limit.is_some()
+                && p.pl.has_pending_retry()
+                && let Some(e) = unsafe { p.engine.get().as_mut() }
+            {
+                e.outbox.retry_playlist = true;
+            }
+            // taken now: a nested drive on this handle must not deliver (or mis-flag) this call's events
+            let queued = std::mem::take(&mut *p.events.borrow_mut());
+            let hooks = (p.switched, p.switched_user, p.failed, p.failed_user);
+            (position, queued, handled.get(), p.engine.get(), hooks)
+        };
         // engine-side events (failed loads) and then the playlist's own
-        unsafe { deliver_events(p.engine.get()) };
-        let queued = std::mem::take(&mut *events.borrow_mut());
+        unsafe { deliver_events(engine) };
+        let (switched, switched_user, failed, failed_user) = hooks;
         for ev in queued {
             match ev {
                 // the host loaded it and announces the switch itself
-                PlEvent::Switched { .. } if handled.get() => {}
+                PlEvent::Switched { .. } if handled => {}
                 PlEvent::Switched { hard_cut, index } => {
-                    if let Some(f) = p.switched {
-                        unsafe { f(hard_cut, index, p.switched_user) };
+                    if let Some(f) = switched {
+                        unsafe { f(hard_cut, index, switched_user) };
                     }
                 }
                 PlEvent::Failed { filename, message } => {
-                    if let Some(f) = p.failed {
+                    if let Some(f) = failed {
                         let (n, m) = (cstring(&filename), cstring(&message));
-                        unsafe { f(n.as_ptr(), m.as_ptr(), p.failed_user) };
+                        unsafe { f(n.as_ptr(), m.as_ptr(), failed_user) };
                     }
                 }
             }
@@ -1197,5 +1227,89 @@ mod tests {
             assert!((*h).engine.get().is_null());
             lactea_playlist_destroy(h);
         }
+    }
+    #[test]
+    fn strings_that_are_not_utf8_are_rejected_not_mangled() {
+        unsafe {
+            let h = lactea_playlist_create(null_mut());
+            let bad = c"/p/\xff.milk";
+            assert!(!lactea_playlist_add_preset(h, bad.as_ptr(), false));
+            let msg = CStr::from_ptr(crate::lactea_last_error()).to_string_lossy();
+            assert!(msg.contains("UTF-8"), "{msg}");
+            assert_eq!(lactea_playlist_add_path(h, bad.as_ptr(), true, false), 0);
+            // one bad name rejects the whole batch: nothing is added
+            let names = [c"/p/a.milk".as_ptr(), bad.as_ptr()];
+            assert_eq!(lactea_playlist_add_presets(h, names.as_ptr(), 2, false), 0);
+            lactea_playlist_set_filter(h, [bad.as_ptr()].as_ptr(), 1);
+            assert_eq!(lactea_playlist_size(h), 0);
+            let mut n = 9;
+            let got = lactea_playlist_get_filter(h, &mut n);
+            assert_eq!(n, 0, "a rejected filter list leaves the filter alone");
+            lactea_playlist_free_string_array(got);
+            lactea_playlist_destroy(h);
+        }
+    }
+
+    /// Engine failed-load callback that renders a frame past the display time: the frame's switch request is
+    /// answered by the connected playlist while the failed load that raised the callback is still being reported.
+    unsafe extern "C" fn render_on_failure(
+        _preset: *const c_char,
+        _message: *const c_char,
+        user: *mut c_void,
+    ) {
+        let (engine, calls) = unsafe { &mut *user.cast::<(*mut LacteaEngine, u32)>() };
+        *calls += 1;
+        if *calls == 1 {
+            assert_eq!(
+                unsafe { lactea_render(*engine, 100.0, 1) },
+                LacteaStatus::Ok
+            );
+        }
+    }
+
+    #[test]
+    fn an_engine_callback_inside_a_playlist_call_may_trigger_another_playlist_switch() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("lactea-capi-reenter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| CString::new(dir.join(name).to_str().unwrap()).unwrap();
+        for f in ["a.milk", "b.milk"] {
+            std::fs::write(dir.join(f), lactea::IDLE_PRESET).unwrap();
+        }
+        unsafe {
+            let mut seen = Seen::default();
+            let user = (&raw mut seen).cast();
+            let mut state = (e, 0u32);
+            let h = lactea_playlist_create(e);
+            lactea_playlist_set_preset_switched_event_callback(h, Some(on_switched), user);
+            lactea_set_switch_failed_callback(e, Some(render_on_failure), (&raw mut state).cast());
+            for name in ["a.milk", "missing.milk", "b.milk"] {
+                assert!(lactea_playlist_add_preset(h, path(name).as_ptr(), false));
+            }
+            let mut s = std::mem::MaybeUninit::<LacteaSwitchSettings>::uninit();
+            lactea_get_switch_settings(e, s.as_mut_ptr());
+            let mut s = s.assume_init();
+            (s.preset_duration, s.easter_egg, s.soft_cut_duration) = (1.0, 0.0, 0.0);
+            assert_eq!(lactea_set_switch_settings(e, &s), LacteaStatus::Ok);
+            assert_eq!(lactea_playlist_set_position(h, 0, true), 0);
+            seen.switched.clear();
+
+            // `missing.milk` fails and is dropped, the list wraps and `a.milk` plays (position 0); the failure
+            // callback then renders a frame whose request plays the next preset, `b.milk` (position 1), before
+            // the call returns
+            assert_eq!(lactea_playlist_play_next(h, true), 0);
+            assert_eq!(state.1, 1);
+            assert_eq!(lactea_playlist_get_position(h), 1);
+            assert_eq!(lactea_playlist_size(h), 2);
+            // the nested switch is reported first, then the outer one
+            assert_eq!(seen.switched, [(false, 1), (true, 0)]);
+            lactea_playlist_destroy(h);
+            lactea_destroy(e);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -55,12 +55,13 @@ def one(args):
         tex = os.path.join(HERE, "build", "texpack", "textures")
         if os.path.isdir(tex):
             cmd += ["--texture-dir", tex]
-        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=a.timeout)
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=a.timeout)
+        except subprocess.TimeoutExpired:
+            return preset, "render timeout after %ds (%s)" % (a.timeout, sel), 0
         if r.returncode not in (0, 3):
             return preset, "render rc=%d (%s)" % (r.returncode, sel), 0
         trees[sel] = {s: tree(d, s) for s in CHECK}
-        if not a.keep:
-            pass
     bad = []
     nfiles = 0
     for s in CHECK:

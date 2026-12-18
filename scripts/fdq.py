@@ -6,7 +6,7 @@ per-stage PSNR (median / min over frames >= `--first`, default 1; use `--first 0
 
 mode `stepc` = step + the oracle's main[n] fed to the composite shader (isolates the composite pass).
 """
-import argparse, json, os, subprocess, sys
+import argparse, json, os, shutil, subprocess, sys
 import numpy as np
 from PIL import Image
 from concurrent.futures import ThreadPoolExecutor as ProcessPoolExecutor
@@ -53,6 +53,8 @@ def render(args):
     cmd += ["--inject-noise", ref] if mode == "free" else ["--teacher", ref]
     if mode == "stepc":
         cmd += ["--comp-from-ref"]
+    # Stale PNGs from a longer earlier run would otherwise be scored against this run's frames.
+    shutil.rmtree(out, ignore_errors=True)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     r = subprocess.run(cmd, capture_output=True, text=True)
     return stem, mode, r.returncode, r.stderr.strip().splitlines()[-1:] if r.returncode not in (0, 3) else []

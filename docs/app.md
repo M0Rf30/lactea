@@ -160,8 +160,7 @@ logged at `info`); `--no-download` turns that off. The pack texture folders join
   `OwnedDisplayHandle` (needed by GLES on Wayland, harmless elsewhere). App id `lactea`.
 * Surface format: first of `Bgra8Unorm`, `Rgba8Unorm`; otherwise the sRGB variant (then the
   visualizer is told the sRGB format and compensates — the engine does, see
-  `EngineConfig::output_format`); an sRGB surface is configured with `COPY_SRC` when the platform allows it, which user sprites
-  need to match a non-sRGB render. Present mode Fifo; `--no-vsync` prefers Mailbox, then Immediate.
+  `EngineConfig::output_format`); user sprites included. Present mode Fifo; `--no-vsync` prefers Mailbox, then Immediate.
 * Rendering is always at physical pixels (HiDPI aware); `Resized` events are coalesced into one
   reconfigure per frame and forwarded to `Visualizer::resize` (the engine clears its feedback image
   on resize, so mid-run resizes visibly restart the feedback). `Engine::resize` is fallible (a size beyond the

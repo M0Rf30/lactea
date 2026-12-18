@@ -70,7 +70,7 @@ pub use frame::{
     BlurParams, Borders, CustomWave, FrameInput, MainWave, MotionVectors, PassRandom, PostParams,
     ShapeImage, ShapeInstance, WarpGpu, WavePoint,
 };
-pub use renderer::{Renderer, readback_rgba8};
+pub use renderer::{OutputStandIn, Renderer, readback_rgba8};
 pub use rng::{Rng, mix64};
 pub use shader_ext::{BEATDROP_FFT_BINS, BEATDROP_WAVE_SAMPLES, BeatDropTexture, ShaderExt};
 pub use sprite::{

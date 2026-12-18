@@ -102,7 +102,8 @@ let lactea = null;
 // bumped on every show() call so a slow, superseded preset fetch never overrides a newer choice
 let showSeq = 0;
 
-async function show(i, blend = BLEND_SECONDS) {
+// `step` is the direction a failed preset is skipped in, so "previous" keeps walking backwards.
+async function show(i, blend = BLEND_SECONDS, step = 1) {
   if (!playlist.length) return;
   const seq = ++showSeq;
   // a preset that fails to load is skipped; give up after one pass over the playlist
@@ -119,14 +120,14 @@ async function show(i, blend = BLEND_SECONDS) {
     } catch (e) {
       if (seq !== showSeq) return;
       console.warn(`skipping ${p.name}: ${e.message ?? e}`);
-      i = index + 1;
+      i = index + step;
     }
   }
   $("name").textContent = "no preset in the playlist could be loaded";
 }
 
 const next = () => show(index + 1);
-const prev = () => show(index - 1);
+const prev = () => show(index - 1, BLEND_SECONDS, -1);
 const random = () => show(Math.floor(Math.random() * playlist.length));
 
 async function addFiles(files) {
@@ -334,9 +335,9 @@ async function main() {
   if (!navigator.gpu) {
     return fail("This demo needs WebGPU (Chrome/Edge 113+, Safari 26+, Firefox 141+ on Windows).");
   }
-  await init();
   fitCanvas();
   try {
+    await init();
     lactea = await Lactea.create(canvas, audioCtx.sampleRate, (Math.random() * 2 ** 32) >>> 0);
   } catch (e) {
     return fail(`Could not start: ${e.message ?? e}`);

@@ -11,6 +11,7 @@ Every probe is a v1 (no shader) preset with decay 0 (`fDecay=0`: the warp pass w
 
 and compare with `scripts/fdq.py overlays-probes ov_ --modes step --stages main`. The generated `ov_*.milk` and
 `ov_list.txt` are written into scripts/probes/; rerun this script to regenerate them.
+`gen_tie_probes.py` reads its preset header from the generated `ov_line.milk`.
 """
 import os
 

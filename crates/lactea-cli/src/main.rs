@@ -372,8 +372,8 @@ fn run(args: &Args) -> Result<i32> {
             args.auto_hard_cut
         );
     }
-    if width == 0 || height == 0 || args.fps == 0 {
-        bail!("size and fps must be positive");
+    if args.fps == 0 {
+        bail!("--fps must be positive");
     }
 
     let preset_bytes = std::fs::read(&args.preset)
@@ -767,7 +767,7 @@ fn run(args: &Args) -> Result<i32> {
                 engine.force_next_blend_inputs(Some((
                     lactea_compare::dump::Image::load_png(&o)?.rgba,
                     lactea_compare::dump::Image::load_png(&nw)?.rgba,
-                )));
+                )))?;
             }
         }
 

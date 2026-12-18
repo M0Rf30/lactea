@@ -237,8 +237,12 @@ pub fn fan_to_list(pts: &[[f32; 2]], colors: &[[f32; 4]]) -> Vec<WfVertex> {
 
 /// [`fan_to_list`] appended to `out`.
 pub fn push_fan_colors(out: &mut Vec<WfVertex>, pts: &[[f32; 2]], colors: &[[f32; 4]]) {
-    out.reserve(3 * pts.len().saturating_sub(2));
-    for i in 1..pts.len() - 1 {
+    let n = pts.len().min(colors.len());
+    if n < 3 {
+        return;
+    }
+    out.reserve(3 * (n - 2));
+    for i in 1..n - 1 {
         for k in [0, i, i + 1] {
             out.push(WfVertex {
                 pos: pts[k],
@@ -250,7 +254,10 @@ pub fn push_fan_colors(out: &mut Vec<WfVertex>, pts: &[[f32; 2]], colors: &[[f32
 
 /// [`fan_to_list`] appended to `out` for a fan whose centre has colour `centre` and every other vertex `rim`.
 pub fn push_fan(out: &mut Vec<WfVertex>, pts: &[[f32; 2]], centre: [f32; 4], rim: [f32; 4]) {
-    out.reserve(3 * pts.len().saturating_sub(2));
+    if pts.len() < 3 {
+        return;
+    }
+    out.reserve(3 * (pts.len() - 2));
     for i in 1..pts.len() - 1 {
         for k in [0, i, i + 1] {
             out.push(WfVertex {
@@ -1709,5 +1716,20 @@ mod tests {
         }
         assert!(v.iter().any(|m| m.uv[0] == 0.0) && v.iter().any(|m| m.uv[0] == 0.25));
         assert!(v.iter().all(|m| !m.uv[0].is_nan() && !m.uv[1].is_nan()));
+    }
+
+    /// A fan of fewer than three points has no triangle; an empty one used to underflow `len - 1`.
+    #[test]
+    fn degenerate_fans_are_empty() {
+        let c = [[1.0; 4]; 3];
+        for n in 0..3 {
+            let pts = vec![[0.0f32; 2]; n];
+            assert!(fan_to_list(&pts, &c[..n]).is_empty());
+            let mut out = Vec::new();
+            push_fan(&mut out, &pts, c[0], c[1]);
+            assert!(out.is_empty());
+        }
+        // colours shorter than the points never index past them
+        assert_eq!(fan_to_list(&[[0.0; 2]; 4], &c[..3]).len(), 3);
     }
 }

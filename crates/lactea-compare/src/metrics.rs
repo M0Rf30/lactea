@@ -326,16 +326,17 @@ pub fn resize_box(src: &Image, tw: u32, th: u32) -> Image {
             let x1 = (((tx as u64 + 1) * src.width as u64 / tw as u64) as u32)
                 .max(x0 + 1)
                 .min(src.width);
-            let mut acc = [0u32; 4];
+            let mut acc = [0u64; 4];
             for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = src.pixel(x, y);
+                let row = y as usize * src.width as usize;
+                let span = &src.rgba[(row + x0 as usize) * 4..(row + x1 as usize) * 4];
+                for p in span.chunks_exact(4) {
                     for c in 0..4 {
-                        acc[c] += p[c] as u32;
+                        acc[c] += u64::from(p[c]);
                     }
                 }
             }
-            let n = ((y1 - y0) * (x1 - x0)).max(1);
+            let n = (u64::from(y1 - y0) * u64::from(x1 - x0)).max(1);
             out.set_pixel(
                 tx,
                 ty,
@@ -441,6 +442,27 @@ pub fn contact_sheet(items: &[(u32, Image)], cols: u32, thumb_w: u32) -> Image {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn resize_box_averages_boxes_beyond_u32_channel_sums() {
+        // One 8192 x 2100 box of 255s sums to 4.39e9 per channel, past u32::MAX.
+        let src = Image::solid(8192, 2100, [255, 255, 255, 255]);
+        let out = resize_box(&src, 1, 1);
+        assert_eq!(out.pixel(0, 0), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn resize_box_averages_each_box() {
+        let mut src = Image::solid(4, 2, [0, 0, 0, 255]);
+        for x in 0..2 {
+            for y in 0..2 {
+                src.set_pixel(x, y, [200, 100, 0, 255]);
+            }
+        }
+        let out = resize_box(&src, 2, 1);
+        assert_eq!(out.pixel(0, 0), [200, 100, 0, 255]);
+        assert_eq!(out.pixel(1, 0), [0, 0, 0, 255]);
+    }
     use super::*;
 
     fn rng_image(w: u32, h: u32, mut s: u64) -> Image {

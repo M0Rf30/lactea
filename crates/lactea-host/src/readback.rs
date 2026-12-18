@@ -84,8 +84,16 @@ impl FrameReader {
     /// Record a copy of `texture` (the reader's size) into a free staging buffer. A finished frame
     /// nobody read yet is given up for it, the oldest first. Returns `false`, recording nothing, when
     /// every buffer still waits for the GPU: the frame is then not captured. Call
-    /// [`Self::submitted`] once `encoder` has been submitted.
+    /// [`Self::submitted`] once `encoder` has been submitted, before the next `copy`: a copy that
+    /// never got its `submitted` (the frame was abandoned, say by a panic between the two) is
+    /// dropped here, so its buffer is not lost.
     pub fn copy(&mut self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) -> bool {
+        for slot in &self.slots {
+            // No map was requested for a COPIED buffer, so it is free to take a new copy.
+            let _ = slot
+                .state
+                .compare_exchange(COPIED, IDLE, Ordering::AcqRel, Ordering::Acquire);
+        }
         let free = self
             .slots
             .iter()
@@ -132,8 +140,8 @@ impl FrameReader {
         true
     }
 
-    /// Request the mapping of the buffers [`Self::copy`] recorded into. Call after submitting the
-    /// encoder holding those copies.
+    /// Request the mapping of the buffer [`Self::copy`] recorded into. Call after submitting the
+    /// encoder holding that copy.
     pub fn submitted(&mut self) {
         for slot in &self.slots {
             if slot.state.load(Ordering::Acquire) != COPIED {
@@ -225,5 +233,34 @@ impl FrameReader {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_that_was_never_submitted_does_not_use_up_its_buffer() {
+        let Ok(gpu) = crate::gpu::init_gpu() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        let (texture, _) = crate::gpu::create_target(&gpu.device, 8, 4);
+        let mut reader = FrameReader::new(&gpu.device, 8, 4, 1);
+        let frame = |reader: &mut FrameReader| {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let copied = reader.copy(&mut enc, &texture);
+            (enc, copied)
+        };
+        // the frame is abandoned between `copy` and `submitted`
+        let (_abandoned, copied) = frame(&mut reader);
+        assert!(copied);
+        let (enc, copied) = frame(&mut reader);
+        assert!(copied, "the only buffer stayed COPIED forever");
+        gpu.queue.submit(Some(enc.finish()));
+        reader.submitted();
+        let mut out = vec![0u8; reader.frame_len()];
+        assert_eq!(reader.read_blocking(&gpu.device, &mut out), Ok(true));
     }
 }

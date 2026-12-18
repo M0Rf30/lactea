@@ -43,7 +43,11 @@ impl<K: Hash + Eq + Clone, V: Clone> LruCache<K, V> {
         }
     }
 
-    fn get(&mut self, key: &K) -> Option<V> {
+    fn get<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.tick += 1;
         let e = self.entries.get_mut(key)?;
         e.used = self.tick;
@@ -185,11 +189,9 @@ impl MediaCache {
     }
 }
 
-/// Everything a translation depends on besides the translator itself.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ShaderKey {
-    kind: PassKind,
-    src: String,
+/// The flags of a translation (everything but the kind and the source).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShaderFlags {
     derivative_uniformity_off: bool,
     floor_mod: bool,
     projectm_flavor: bool,
@@ -200,6 +202,62 @@ struct ShaderKey {
     reject_include_sampler_redeclaration: bool,
     rand_max_slot: u8,
     rand_strict_name: bool,
+}
+
+/// Everything a translation depends on besides the translator itself. Looked up through [`ShaderKeyView`] so a
+/// hit never copies the source.
+#[derive(Clone)]
+struct ShaderKey {
+    kind: PassKind,
+    flags: ShaderFlags,
+    src: String,
+}
+
+/// Borrowed form of [`ShaderKey`]; `Hash` / `Eq` agree with it by going through the same fields.
+trait ShaderKeyView {
+    fn view(&self) -> (PassKind, ShaderFlags, &str);
+}
+
+impl ShaderKeyView for ShaderKey {
+    fn view(&self) -> (PassKind, ShaderFlags, &str) {
+        (self.kind, self.flags, &self.src)
+    }
+}
+
+struct BorrowedShaderKey<'a>(PassKind, ShaderFlags, &'a str);
+
+impl ShaderKeyView for BorrowedShaderKey<'_> {
+    fn view(&self) -> (PassKind, ShaderFlags, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl PartialEq for dyn ShaderKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+impl Eq for dyn ShaderKeyView + '_ {}
+impl Hash for dyn ShaderKeyView + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.view().hash(state);
+    }
+}
+impl PartialEq for ShaderKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+impl Eq for ShaderKey {}
+impl Hash for ShaderKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.view().hash(state);
+    }
+}
+impl<'a> std::borrow::Borrow<dyn ShaderKeyView + 'a> for ShaderKey {
+    fn borrow(&self) -> &(dyn ShaderKeyView + 'a) {
+        self
+    }
 }
 
 type Translation = Result<Translated, TranslateError>;
@@ -222,9 +280,7 @@ impl ShaderCache {
         src: &str,
         opts: &HlslOptions,
     ) -> Arc<Translation> {
-        let key = ShaderKey {
-            kind,
-            src: src.to_owned(),
+        let flags = ShaderFlags {
             derivative_uniformity_off: opts.derivative_uniformity_off,
             floor_mod: opts.floor_mod,
             projectm_flavor: opts.projectm_flavor,
@@ -236,9 +292,17 @@ impl ShaderCache {
             rand_max_slot: opts.rand_max_slot,
             rand_strict_name: opts.rand_strict_name,
         };
-        if let Some(hit) = self.entries.get(&key) {
+        if let Some(hit) = self
+            .entries
+            .get(&BorrowedShaderKey(kind, flags, src) as &dyn ShaderKeyView)
+        {
             return hit;
         }
+        let key = ShaderKey {
+            kind,
+            flags,
+            src: src.to_owned(),
+        };
         let result = Arc::new(lactea_hlsl::translate(kind, src, opts));
         let bytes = src.len() + result.as_ref().as_ref().map_or(0, |t| t.wgsl.len());
         self.entries.insert(key, Arc::clone(&result), bytes);

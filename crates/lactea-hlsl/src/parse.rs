@@ -190,7 +190,10 @@ impl Parser {
         if name == "vector" && self.is_p_at(1, "<") {
             self.i += 2;
             let sc = self.ident()?;
-            let sc = builtin_type(&sc).and_then(|t| t.sc()).unwrap_or(Sc::F);
+            let sc = match builtin_type(&sc) {
+                Some(Ty::Sc(s)) => s,
+                _ => return perr(format!("unknown vector element type `{sc}`")),
+            };
             self.expect(",")?;
             let n = self.dim_lit()?;
             self.expect(">")?;
@@ -198,7 +201,10 @@ impl Parser {
         }
         if name == "matrix" && self.is_p_at(1, "<") {
             self.i += 2;
-            self.ident()?;
+            let sc = self.ident()?;
+            if !matches!(builtin_type(&sc), Some(Ty::Sc(_))) {
+                return perr(format!("unknown matrix element type `{sc}`"));
+            }
             self.expect(",")?;
             let r = self.dim_lit()?;
             self.expect(",")?;
@@ -292,7 +298,7 @@ impl Parser {
                 })?;
                 let pname = self.ident()?;
                 let pty = self.array_suffix(pty)?;
-                self.skip_semantic();
+                self.skip_semantic()?;
                 params.push(Param {
                     name: pname,
                     ty: pty,
@@ -303,7 +309,7 @@ impl Parser {
                 }
             }
             self.expect(")")?;
-            self.skip_semantic();
+            self.skip_semantic()?;
             if self.eat(";") {
                 return Ok(()); // forward declaration
             }
@@ -325,7 +331,7 @@ impl Parser {
                 None => self.ident()?,
             };
             let vty = self.array_suffix(ty.clone())?;
-            self.skip_semantic();
+            self.skip_semantic()?;
             let init = if self.eat("=") {
                 self.initializer()?
             } else {
@@ -345,7 +351,7 @@ impl Parser {
     }
 
     /// `: SEMANTIC`, `: register(..)`, `< annotations >`
-    fn skip_semantic(&mut self) {
+    fn skip_semantic(&mut self) -> R<()> {
         loop {
             if self.is_p(":") && self.peek_at(1).and_then(|t| t.ident()).is_some() {
                 self.i += 2;
@@ -365,7 +371,10 @@ impl Parser {
                     }
                 }
             } else if self.is_p("<") {
-                while let Some(t) = self.peek() {
+                loop {
+                    let Some(t) = self.peek() else {
+                        return perr("unterminated `<` annotation".to_string());
+                    };
                     let end = t.is(">");
                     self.i += 1;
                     if end {
@@ -376,6 +385,7 @@ impl Parser {
                 break;
             }
         }
+        Ok(())
     }
 
     fn array_suffix(&mut self, ty: Ty) -> R<Ty> {
@@ -523,7 +533,7 @@ impl Parser {
         loop {
             let name = self.ident()?;
             let vty = self.array_suffix(ty.clone())?;
-            self.skip_semantic();
+            self.skip_semantic()?;
             let init = if self.eat("=") {
                 self.initializer()?
             } else {
@@ -835,7 +845,8 @@ impl Parser {
         Ok((self.postfix()?, false))
     }
 
-    /// `(` of a cast or of `(float2(...`; `None` when it opens a plain parenthesised expression.
+    /// `(` of a cast or of `(float2(...`; in pm flavor `(float2(a,b)).x` is rejected on purpose, as in
+    /// projectM's hlslparser, which leaves the `)` pending and never applies a postfix to it; `None` when it opens a plain parenthesised expression.
     fn paren_prefix(&mut self) -> R<Option<(Expr, bool)>> {
         if let Some(name) = self.peek_at(1).and_then(|t| t.ident())
             && (self.type_of_name(name).is_some() || name == "vector" || name == "matrix")

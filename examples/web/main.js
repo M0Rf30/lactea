@@ -99,19 +99,25 @@ let playlist = [];
 let index = -1;
 let lastSwitch = 0;
 let lactea = null;
+// bumped on every show() call so a slow, superseded preset fetch never overrides a newer choice
+let showSeq = 0;
 
 async function show(i, blend = BLEND_SECONDS) {
   if (!playlist.length) return;
+  const seq = ++showSeq;
   // a preset that fails to load is skipped; give up after one pass over the playlist
   for (let tries = 0; tries < playlist.length; tries++) {
     index = ((i % playlist.length) + playlist.length) % playlist.length;
     const p = playlist[index];
     try {
-      lactea.load_preset(await p.bytes(), p.name, blend);
+      const bytes = await p.bytes();
+      if (seq !== showSeq) return;
+      lactea.load_preset(bytes, p.name, blend);
       $("name").textContent = `${index + 1}/${playlist.length} · ${p.name}`;
       lastSwitch = performance.now();
       return;
     } catch (e) {
+      if (seq !== showSeq) return;
       console.warn(`skipping ${p.name}: ${e.message ?? e}`);
       i = index + 1;
     }

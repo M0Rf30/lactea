@@ -522,6 +522,23 @@ fn remove_deletes_only_installed_packs() {
 }
 
 #[test]
+fn install_refuses_a_users_own_folder() {
+    let s = Scratch::new("userdir");
+    let store = PackStore::new(&s.0);
+    std::fs::create_dir_all(s.0.join("p")).unwrap();
+    std::fs::write(s.0.join("p/x.milk"), b"mine").unwrap();
+    let archive = good_archive(b"a");
+    let r = store.install(
+        &spec_for("p", 'a', &archive),
+        &MemFetch::new(archive),
+        &mut no_progress(),
+    );
+    assert!(matches!(r, Err(PackError::InvalidSpec(_))));
+    assert_eq!(std::fs::read(s.0.join("p/x.milk")).unwrap(), b"mine");
+    assert!(!s.0.join(".old-p").exists());
+}
+
+#[test]
 fn installed_ignores_foreign_metadata() {
     let s = Scratch::new("foreign");
     let store = PackStore::new(&s.0);

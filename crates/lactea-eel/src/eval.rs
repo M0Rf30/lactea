@@ -11,6 +11,9 @@ use std::sync::atomic::Ordering::Relaxed;
 pub(crate) const CLOSE: f64 = 0.00001;
 /// `MAX_LOOP_COUNT`
 pub(crate) const MAX_LOOP: i64 = 1_048_576;
+/// Iterations all `loop` / `while` bodies of one `Context::run` may execute together, however
+/// they nest.  `MAX_LOOP` alone bounds each loop, so nesting would multiply it.
+pub(crate) const LOOP_BUDGET: i64 = 4 * MAX_LOOP;
 
 /// C `(int32_t)double` as compiled for x86-64 (`cvttsd2si`): out of range / NaN -> `i32::MIN`.
 #[inline]
@@ -186,6 +189,17 @@ pub(crate) fn assign_op(op: AssignOp, cur: f64, r: f64) -> f64 {
 }
 
 impl Context {
+    /// Takes one iteration from the run's loop budget; false once it is spent.
+    #[inline]
+    pub(crate) fn spend_loop_iter(&mut self) -> bool {
+        if self.loop_budget > 0 {
+            self.loop_budget -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     pub(crate) fn un(&mut self, op: UnOp, x: f64) -> f64 {
         match op {
@@ -472,7 +486,7 @@ impl Context {
             n = MAX_LOOP;
         }
         let mut i = 0;
-        while i < n {
+        while i < n && self.spend_loop_iter() {
             vp = self.place(&args[1], Loc::Scratch(s));
             i += 1;
         }
@@ -488,7 +502,7 @@ impl Context {
             let v = self.read(vp);
             if cond_true(ns, v) {
                 left -= 1;
-                if left != 0 {
+                if left != 0 && self.spend_loop_iter() {
                     continue;
                 }
             }

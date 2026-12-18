@@ -275,6 +275,7 @@ impl App {
             args.shuffle,
             Duration::from_secs_f64(args.duration.max(0.0)),
             u64::from(browser_seed),
+            now,
         );
         if args.compat.md3() {
             presets.set_md3_time(
@@ -555,6 +556,15 @@ impl App {
         }
     }
 
+    /// The instant the preset timer is read at: the wall clock, except in `--deterministic` runs where it is
+    /// frame `n` at `n / fps` from the run's start, so preset rotation is a function of the frame count alone.
+    fn preset_clock(&self, now: Instant) -> Instant {
+        match &self.audio {
+            AudioFeed::Deterministic(w) => presets::frame_clock(self.start, self.frame, w.fps()),
+            _ => now,
+        }
+    }
+
     /// Navigate to the preset `nav` selects, skipping presets that fail to load.
     fn switch(&mut self, run: &mut Running, nav: Nav, now: Instant) {
         self.switch_with(run, nav, now, false);
@@ -610,7 +620,7 @@ impl App {
             match Self::load_entry_with(run, &entry, change, prepared) {
                 Ok(()) => {
                     self.follow_compat(run.viz.current_compat());
-                    self.presets.commit(idx, nav, now);
+                    self.presets.commit(idx, nav, self.preset_clock(now));
                     run.viz
                         .set_loaded_preset_duration(self.presets.loaded_duration());
                     log::info!(
@@ -702,7 +712,7 @@ impl App {
             },
             Action::ToggleFullscreen => self.toggle_fullscreen(&run.window),
             Action::ToggleLock => {
-                let locked = self.presets.toggle_lock();
+                let locked = self.presets.toggle_lock(self.preset_clock(Instant::now()));
                 log::info!("preset {}", if locked { "locked" } else { "unlocked" });
                 self.update_title(&run, true);
             }
@@ -942,7 +952,7 @@ impl App {
         } else if auto_cut {
             log::debug!("preset switch requested: auto hard cut");
             self.switch_with(&mut run, Nav::Auto, now, true);
-        } else if self.presets.auto_due(now) {
+        } else if self.presets.auto_due(self.preset_clock(now)) {
             log::debug!("preset switch requested: display time is up");
             self.switch(&mut run, Nav::Auto, now);
         }

@@ -108,6 +108,15 @@ pub fn browser_seed(seed: Option<u32>, deterministic: bool, clock: u128) -> u32 
     }
 }
 
+/// The clock the preset timer runs on in `--deterministic` runs: `start` plus `frame / fps`, so rotation
+/// depends on the frame count alone, never on how long frames took. Exact integer arithmetic: frame
+/// `k * fps` lands on `k` whole seconds.
+pub fn frame_clock(start: Instant, frame: u64, fps: u32) -> Instant {
+    let fps = u64::from(fps.max(1));
+    let nanos = (frame % fps) * 1_000_000_000 / fps;
+    start + Duration::new(frame / fps, nanos as u32)
+}
+
 /// Navigation and display timing on the engine's own `Playlist` (history, shuffle) and `PresetControl`
 /// (display time, lock, MD3 `TimeBetweenPresetsRand` draw), so the scope-less app and the C API follow one rule.
 /// The playlist holds the entry indices as its items; its positions are indices into `entries`.
@@ -126,7 +135,15 @@ pub struct PresetBrowser {
 
 #[cfg(feature = "engine")]
 impl PresetBrowser {
-    pub fn new(entries: Vec<PresetEntry>, shuffle: bool, duration: Duration, seed: u64) -> Self {
+    /// `epoch` is the zero point of the display-time clock: every `Instant` passed to the other methods is
+    /// measured from it, so a caller driving them from a synthetic clock ([`frame_clock`]) passes its origin.
+    pub fn new(
+        entries: Vec<PresetEntry>,
+        shuffle: bool,
+        duration: Duration,
+        seed: u64,
+        epoch: Instant,
+    ) -> Self {
         let mut playlist = lactea::Playlist::new(seed);
         for i in 0..entries.len() {
             playlist.add_preset(&i.to_string(), true);
@@ -140,7 +157,7 @@ impl PresetBrowser {
             entries,
             playlist,
             control,
-            epoch: Instant::now(),
+            epoch,
             current: None,
             never: duration.is_zero(),
             stalled: false,
@@ -185,11 +202,11 @@ impl PresetBrowser {
         self.control.preset_locked()
     }
 
-    pub fn toggle_lock(&mut self) -> bool {
+    pub fn toggle_lock(&mut self, now: Instant) -> bool {
         let locked = !self.control.preset_locked();
         self.control.set_preset_locked(locked);
         // A lock toggle restarts the timer so unlocking never flips the preset immediately.
-        self.control.start_preset(self.secs(Instant::now()));
+        self.control.start_preset(self.secs(now));
         locked
     }
 
@@ -341,7 +358,14 @@ pub struct PresetBrowser {
 
 #[cfg(not(feature = "engine"))]
 impl PresetBrowser {
-    pub fn new(entries: Vec<PresetEntry>, shuffle: bool, duration: Duration, seed: u64) -> Self {
+    /// `epoch`: the origin of the caller's clock, the start of the (not yet shown) first preset's timer.
+    pub fn new(
+        entries: Vec<PresetEntry>,
+        shuffle: bool,
+        duration: Duration,
+        seed: u64,
+        epoch: Instant,
+    ) -> Self {
         Self {
             entries,
             current: None,
@@ -349,7 +373,7 @@ impl PresetBrowser {
             locked: false,
             shuffle,
             duration,
-            loaded_at: Instant::now(),
+            loaded_at: epoch,
             rng: SplitMix64(seed),
             md3_time: None,
             md3_extra: Duration::ZERO,
@@ -407,10 +431,10 @@ impl PresetBrowser {
         self.locked
     }
 
-    pub fn toggle_lock(&mut self) -> bool {
+    pub fn toggle_lock(&mut self, now: Instant) -> bool {
         self.locked = !self.locked;
         // A lock toggle restarts the timer so unlocking never flips the preset immediately.
-        self.loaded_at = Instant::now();
+        self.loaded_at = now;
         self.locked
     }
 
@@ -546,7 +570,13 @@ mod tests {
     }
 
     fn browser(n: usize) -> PresetBrowser {
-        PresetBrowser::new(entries(n), false, Duration::from_secs(30), 1)
+        PresetBrowser::new(
+            entries(n),
+            false,
+            Duration::from_secs(30),
+            1,
+            Instant::now(),
+        )
     }
 
     fn go(b: &mut PresetBrowser, nav: Nav) -> usize {
@@ -583,9 +613,9 @@ mod tests {
         go(&mut b, Nav::Next);
         let later = Instant::now() + Duration::from_secs(31);
         assert!(b.auto_due(later));
-        assert!(b.toggle_lock());
+        assert!(b.toggle_lock(Instant::now()));
         assert!(!b.auto_due(later + Duration::from_secs(100)));
-        assert!(!b.toggle_lock());
+        assert!(!b.toggle_lock(Instant::now()));
         // Unlocking restarts the timer.
         assert!(!b.auto_due(Instant::now()));
     }
@@ -597,13 +627,39 @@ mod tests {
         assert!(!b.auto_due(Instant::now() + Duration::from_secs(3600)));
     }
 
+    /// A `--deterministic` run rotates on frame counts: the same frame rotates whatever the wall clock did
+    /// between the preset's start and now (the wall clock is only `t0`, the origin).
+    #[test]
+    fn frame_clock_rotation_is_exact_at_the_frame() {
+        let t0 = Instant::now();
+        for fps in [24u32, 60] {
+            let mut b = PresetBrowser::new(entries(3), false, Duration::from_secs(30), 1, t0);
+            let i = b.pick(Nav::Next).unwrap();
+            b.commit(i, Nav::Next, frame_clock(t0, 0, fps));
+            let last = 30 * u64::from(fps);
+            assert!(!b.auto_due(frame_clock(t0, last - 1, fps)), "fps {fps}");
+            assert!(b.auto_due(frame_clock(t0, last, fps)), "fps {fps}");
+        }
+        assert_eq!(frame_clock(t0, 90, 60), t0 + Duration::from_millis(1500));
+        assert_eq!(
+            frame_clock(t0, 1, 24),
+            t0 + Duration::from_nanos(41_666_666)
+        );
+    }
+
     fn go_at(b: &mut PresetBrowser, t0: Instant) {
         let i = b.pick(Nav::Next).unwrap();
         b.commit(i, Nav::Next, t0);
     }
 
     fn md3_browser(seed: u64, duration: u64, blend: u64, rand: f64) -> PresetBrowser {
-        let mut b = PresetBrowser::new(entries(3), false, Duration::from_secs(duration), seed);
+        let mut b = PresetBrowser::new(
+            entries(3),
+            false,
+            Duration::from_secs(duration),
+            seed,
+            Instant::now(),
+        );
         b.set_md3_time(Duration::from_secs(blend), rand);
         b
     }
@@ -797,7 +853,8 @@ mod tests {
     /// A stalled browser with a preset on screen never auto-advances either (the user must navigate).
     #[test]
     fn stalled_browser_with_current_preset_does_not_auto_advance() {
-        let mut b = PresetBrowser::new(entries(2), false, Duration::from_secs(1), 1);
+        let mut b =
+            PresetBrowser::new(entries(2), false, Duration::from_secs(1), 1, Instant::now());
         go(&mut b, Nav::Next);
         let later = Instant::now() + Duration::from_secs(60);
         assert!(b.auto_due(later));
@@ -815,8 +872,13 @@ mod tests {
         assert_ne!(a, b);
         // equal clocks give equal seeds: the logged seed reproduces the order
         let order = |seed: u32| -> Vec<usize> {
-            let mut b =
-                PresetBrowser::new(entries(50), true, Duration::from_secs(30), u64::from(seed));
+            let mut b = PresetBrowser::new(
+                entries(50),
+                true,
+                Duration::from_secs(30),
+                u64::from(seed),
+                Instant::now(),
+            );
             (0..8).map(|_| go(&mut b, Nav::Random)).collect()
         };
         assert_eq!(order(a), order(a));

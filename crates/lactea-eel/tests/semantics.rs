@@ -420,3 +420,49 @@ fn right_nested_sums_are_still_nesting() {
         assert!(ctx().compile(&src).is_err());
     });
 }
+
+/// One run shares a single iteration budget (4 * 1,048,576) between all loops, so nesting
+/// cannot multiply the per-loop cap.  Every iteration, outer ones included, spends one.
+#[test]
+fn nested_loops_share_one_iteration_budget() {
+    const BUDGET: f64 = 4_194_304.0;
+    let near_budget = |x: f64| x <= BUDGET && x > BUDGET - 16.0;
+    // The last two run in the exact interpreter: `exec3` is not lowered.
+    for src in [
+        "a = 0; loop(1e6, loop(1e6, a += 1)); a",
+        "a = 0; loop(1e6, while(a += 1)); a",
+        "a = 0; exec3(0, 0, loop(1e6, loop(1e6, a += 1))); a",
+        "a = 0; exec3(0, 0, loop(1e6, while(a += 1))); a",
+    ] {
+        let t = std::time::Instant::now();
+        let a = eval(src);
+        let dt = t.elapsed().as_secs_f64();
+        assert!(near_budget(a), "{src}: {a}");
+        // Without the shared budget this runs ~1e12 iterations; the bound only catches that.
+        assert!(dt < 10.0, "{src}: {dt} s");
+    }
+}
+
+#[test]
+fn loop_budget_is_per_run() {
+    let mut c = ctx();
+    let p = c.compile("a = 0; loop(1e6, loop(1e6, a += 1)); a").unwrap();
+    let first = c.run(&p);
+    assert!(first > 4_000_000.0);
+    assert_eq!(c.run(&p), first);
+}
+
+#[test]
+fn constant_loops_fold_without_iterating() {
+    let src = "while(1);".repeat(1000) + &"loop(1e6, loop(1e6, 1));".repeat(1000);
+    let t = std::time::Instant::now();
+    let mut c = ctx();
+    c.compile(&src).unwrap();
+    assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+    assert_eq!(eval("while(1)"), 1.0);
+    assert_eq!(eval("while(0.5)"), 0.5);
+    assert_eq!(eval("loop(3, 7)"), 7.0);
+    assert_eq!(eval("loop(0, 7)"), 0.0);
+    assert_eq!(eval("loop(-5, 7)"), -5.0);
+    assert_eq!(eval("loop(2e6, 7)"), 7.0);
+}

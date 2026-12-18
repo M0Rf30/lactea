@@ -13,6 +13,9 @@ pub struct WavFeed {
     pcm: Vec<f32>,
     sample_rate: u32,
     fps: u32,
+    /// The last frame [`Self::feed_frame`] delivered: a frame that is polled again (the swapchain skipped it)
+    /// must not push its PCM a second time.
+    fed: Option<u64>,
 }
 
 impl WavFeed {
@@ -26,6 +29,7 @@ impl WavFeed {
             pcm,
             sample_rate,
             fps: fps.max(1),
+            fed: None,
         }
     }
 
@@ -46,8 +50,23 @@ impl WavFeed {
         self.sample_frames() * self.fps as u64 / self.sample_rate as u64
     }
 
-    /// PCM (interleaved stereo) to push before rendering frame `n`; empty after the end.
-    pub fn frame_pcm(&self, n: u64) -> &[f32] {
+    /// Append the PCM frame `n` renders with: exactly `pcm_range(n)` sample frames, silence past the end of
+    /// the file (the headless renderer's padding, so the analyzer keeps running). Appends nothing when `n`
+    /// was already delivered, so each frame's PCM reaches the engine once however often the frame is retried.
+    pub fn feed_frame(&mut self, n: u64, out: &mut Vec<f32>) {
+        if self.fed == Some(n) {
+            return;
+        }
+        self.fed = Some(n);
+        let (a, b) = lactea_abi::pcm_range(n, self.sample_rate as u64, self.fps as u64);
+        let real = self.frame_pcm(n);
+        out.extend_from_slice(real);
+        let missing = (b - a) as usize - real.len() / 2;
+        out.resize(out.len() + missing * 2, 0.0);
+    }
+
+    /// The file's PCM (interleaved stereo) for frame `n`; empty after the end, short at the end.
+    fn frame_pcm(&self, n: u64) -> &[f32] {
         let (a, b) = lactea_abi::pcm_range(n, self.sample_rate as u64, self.fps as u64);
         let total = self.sample_frames();
         let (a, b) = (a.min(total), b.min(total));
@@ -72,6 +91,43 @@ mod tests {
         }
         assert_eq!(all, pcm);
         assert!(feed.frame_pcm(feed.video_frames() + 10).is_empty());
+    }
+
+    #[test]
+    fn past_the_end_is_silence_of_the_pcm_range_length() {
+        // 1 s @ 44100 Hz, 24 fps: frames alternate 1837 / 1838 sample frames.
+        let pcm = vec![0.5f32; 2 * 44_100];
+        let mut feed = WavFeed::from_pcm(pcm, 44_100, 24);
+        for n in [24u64, 25, 100] {
+            let (a, b) = lactea_abi::pcm_range(n, 44_100, 24);
+            let mut out = Vec::new();
+            feed.feed_frame(n, &mut out);
+            assert_eq!(out.len(), 2 * (b - a) as usize, "frame {n}");
+            assert!(out.iter().all(|&v| v == 0.0), "frame {n}");
+        }
+        // the frame straddling the end: real samples first, then the padding
+        let n = 23;
+        let (a, b) = lactea_abi::pcm_range(n, 44_100, 24);
+        let mut out = Vec::new();
+        feed.feed_frame(n, &mut out);
+        assert_eq!(out.len(), 2 * (b - a) as usize);
+        assert!(out[..2 * (44_100 - a) as usize].iter().all(|&v| v == 0.5));
+        assert!(out[2 * (44_100 - a) as usize..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn a_retried_frame_is_pushed_once() {
+        let pcm: Vec<f32> = (0..2 * 44_100).map(|i| i as f32).collect();
+        let mut feed = WavFeed::from_pcm(pcm, 44_100, 60);
+        let mut out = Vec::new();
+        feed.feed_frame(0, &mut out);
+        assert_eq!(out.len(), 2 * 735);
+        // the frame was skipped (no swapchain image) and polled again
+        out.clear();
+        feed.feed_frame(0, &mut out);
+        assert!(out.is_empty());
+        feed.feed_frame(1, &mut out);
+        assert_eq!(out[0], (2 * 735) as f32);
     }
 
     #[test]

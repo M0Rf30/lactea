@@ -11,6 +11,8 @@ pub enum T {
     Punct(&'static str),
 }
 
+pub type HideSet = Option<std::sync::Arc<[String]>>;
+
 #[derive(Clone, Debug)]
 pub struct Tok {
     pub t: T,
@@ -18,8 +20,9 @@ pub struct Tok {
     pub bol: bool,
     /// Whitespace directly before this token.
     pub space: bool,
-    /// Macro names this token must not be re-expanded by (C hide set).
-    pub hide: Vec<String>,
+    /// Macro names this token must not be re-expanded by (C hide set). Shared between the tokens of one
+    /// expansion so cloning a token never copies the names.
+    pub hide: HideSet,
 }
 
 impl Tok {
@@ -28,7 +31,7 @@ impl Tok {
             t,
             bol: false,
             space: true,
-            hide: Vec::new(),
+            hide: None,
         }
     }
     pub fn is(&self, p: &str) -> bool {
@@ -190,7 +193,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, TranslateError> {
             t,
             bol,
             space,
-            hide: Vec::new(),
+            hide: None,
         });
         bol = false;
         space = false;

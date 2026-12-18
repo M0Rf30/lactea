@@ -170,7 +170,7 @@ impl AudioFeed {
     pub fn poll(&mut self, now: Instant, frame: u64, out: &mut Vec<f32>) {
         match self {
             AudioFeed::Live { source, .. } => source.poll(now, out),
-            AudioFeed::Deterministic(w) => out.extend_from_slice(w.frame_pcm(frame)),
+            AudioFeed::Deterministic(w) => w.feed_frame(frame, out),
             AudioFeed::Silent | AudioFeed::Unavailable(_) => {}
         }
     }

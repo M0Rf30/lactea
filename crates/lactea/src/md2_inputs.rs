@@ -143,11 +143,34 @@ impl Md2Inputs {
         self.date = d;
     }
 
-    /// Feed the shader FFT's PCM history (created on first use: other modes never pay for it).
-    pub fn push_pcm(&mut self, interleaved: &[f32], channels: usize) {
+    /// The shader FFT, created on first use: other modes never pay for it.
+    fn shader_fft(&mut self) -> &mut BeatDropShaderFft {
         self.fft
             .get_or_insert_with(|| Box::new(BeatDropShaderFft::new()))
-            .push_pcm_f32(interleaved, channels);
+    }
+
+    /// Feed the shader FFT's PCM history with float PCM (`-1..1`).
+    pub fn push_pcm(&mut self, interleaved: &[f32], channels: usize) {
+        self.shader_fft().push_pcm_f32(interleaved, channels);
+    }
+
+    /// Feed the shader FFT's PCM history with signed 16-bit PCM.
+    pub fn push_pcm_i16(&mut self, interleaved: &[i16], channels: usize) {
+        self.shader_fft().push_pcm_i16(interleaved, channels);
+    }
+
+    /// Feed the shader FFT's PCM history with unsigned 8-bit PCM.
+    pub fn push_pcm_u8(&mut self, interleaved: &[u8], channels: usize) {
+        self.shader_fft().push_pcm_u8(interleaved, channels);
+    }
+
+    /// Start the shader FFT afresh from `pcm` (interleaved stereo float, oldest frame first): the engine switched into
+    /// BeatDrop mode, where nothing fed the history so far, and continues from the analyzer's samples. Older history
+    /// does not exist (the analyzer keeps 576 frames, the transform reads 2048): it is silence.
+    pub fn seed_pcm(&mut self, pcm: &[f32]) {
+        let mut fft = Box::new(BeatDropShaderFft::new());
+        fft.push_pcm_f32(pcm, 2);
+        self.fft = Some(fft);
     }
 
     /// `m_mouseX` / `m_mouseY`: `((2 x / w - 1) / 2) + .5` and `((1 - 2 y / h) / 2) + .5` inside the window (the

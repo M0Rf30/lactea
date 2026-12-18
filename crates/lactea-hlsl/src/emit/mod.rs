@@ -88,6 +88,8 @@ pub(crate) struct Emitted {
 pub(crate) struct UserFn {
     pub idx: usize,
     pub wname: Option<String>,
+    /// True while the body is being translated; a call reaching it is recursion.
+    pub translating: bool,
 }
 
 pub(crate) struct Tr<'a> {
@@ -337,9 +339,11 @@ impl<'a> Tr<'a> {
         }
         let mut fns: HashMap<String, Vec<UserFn>> = HashMap::new();
         for (idx, f) in prog.funcs.iter().enumerate() {
-            fns.entry(f.name.clone())
-                .or_default()
-                .push(UserFn { idx, wname: None });
+            fns.entry(f.name.clone()).or_default().push(UserFn {
+                idx,
+                wname: None,
+                translating: false,
+            });
         }
         Tr {
             prog,
@@ -538,6 +542,11 @@ impl<'a> Tr<'a> {
 
     // ---------- functions ----------
     pub fn translate_fn(&mut self, name: &str, idx_in_overloads: usize) -> R<String> {
+        if self.fns[name][idx_in_overloads].translating {
+            return Err(TranslateError::Unsupported(format!(
+                "recursive call to `{name}` (recursion is not allowed in HLSL)"
+            )));
+        }
         if let Some(w) = &self.fns[name][idx_in_overloads].wname {
             return Ok(w.clone());
         }
@@ -549,6 +558,7 @@ impl<'a> Tr<'a> {
             .and_then(|v| v.get_mut(idx_in_overloads))
         {
             o.wname = Some(wname.clone());
+            o.translating = true;
         }
         let f: &'a Func = &self.prog.funcs[fidx];
         let saved = std::mem::take(&mut self.cx);
@@ -611,6 +621,13 @@ impl<'a> Tr<'a> {
             Ok(out)
         })();
         self.cx = saved;
+        if let Some(o) = self
+            .fns
+            .get_mut(name)
+            .and_then(|v| v.get_mut(idx_in_overloads))
+        {
+            o.translating = false;
+        }
         let text = r?;
         self.fn_out.push(text);
         Ok(wname)

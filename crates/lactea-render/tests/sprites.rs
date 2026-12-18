@@ -321,3 +321,77 @@ fn images_beyond_the_device_texture_limit_are_rejected() {
     );
     r.set_sprite_image(0, 1, 1, &[&[0u8; 4]], true).unwrap();
 }
+
+/// Sprites drawn onto the host output store the same bytes on a `*Srgb` format as on `Rgba8Unorm` (the hardware would
+/// otherwise blend in linear space and encode brighter).
+#[test]
+fn output_sprites_match_across_srgb_and_unorm_formats() {
+    let (device, queue) = gpu_or_skip!();
+    let (w, h) = (8u32, 4u32);
+    // a ramp of destination bytes, the sprite covers all of it
+    let mut dst = Vec::new();
+    for i in 0..w * h {
+        let v = (i * 255 / (w * h - 1)) as u8;
+        dst.extend_from_slice(&[v, 255 - v, (v / 2).wrapping_add(40), 255]);
+    }
+    let texel = [204u8, 102, 51, 255];
+    let run = |format: wgpu::TextureFormat, mode: i32, rgba: [f32; 4]| -> Vec<u8> {
+        let mut r = Renderer::new(
+            &device,
+            &queue,
+            RenderConfig {
+                width: w,
+                height: h,
+                mesh: [16, 12],
+                output_format: format,
+                ..RenderConfig::default()
+            },
+        )
+        .expect("renderer");
+        r.set_sprite_image(0, 1, 1, &[&texel], true).unwrap();
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            target.as_image_copy(),
+            &dst,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            target.size(),
+        );
+        let view = target.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw_sprites_to_output(&mut enc, &view, &[draw(0, 0, mode, rgba, 2.0)]);
+        queue.submit(Some(enc.finish()));
+        read_rgba8(&device, &queue, &target, w, h)
+    };
+    for mode in 0..SPRITE_MODES as i32 {
+        for rgba in [[1.0, 1.0, 1.0, 0.4], [1.0, 0.6, 0.2, 0.7]] {
+            let plain = run(wgpu::TextureFormat::Rgba8Unorm, mode, rgba);
+            let srgb = run(wgpu::TextureFormat::Rgba8UnormSrgb, mode, rgba);
+            for (i, (a, b)) in plain.iter().zip(&srgb).enumerate() {
+                assert!(
+                    a.abs_diff(*b) <= 2,
+                    "mode {mode} rgba {rgba:?} byte {i}: unorm {a} vs srgb {b}"
+                );
+            }
+        }
+    }
+}

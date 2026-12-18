@@ -532,7 +532,8 @@ pub struct RenderConfig {
     /// In texels; added to warp UVs (`MD2: 0.5`, projectM/modern APIs: `0`).
     pub texel_offset: [f32; 2],
     /// Format of the host target view passed to `render_frame`. `*Srgb` formats are compensated so
-    /// stored bytes equal a non-sRGB render.
+    /// stored bytes equal a non-sRGB render. Sprites drawn onto the output (`Renderer::draw_sprites_to_output`) are
+    /// only compensated when the target texture also has `COPY_SRC`.
     pub output_format: wgpu::TextureFormat,
     /// Seeds noise textures, rotation matrices, hue offsets.
     pub seed: u64,

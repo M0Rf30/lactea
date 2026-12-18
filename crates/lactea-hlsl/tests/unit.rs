@@ -889,3 +889,57 @@ fn md3_prelude_sampler_redeclaration_follows_the_prelude() {
     o.md3 = true;
     assert!(translate_err(src, o).contains("sampler_fft"));
 }
+
+fn globals_err(globals: &str, body: &str) -> TranslateError {
+    let src = format!("{globals}\nshader_body\n{{\n{body}\n}}\n");
+    translate(PassKind::Comp, &src, &Options::default()).expect_err(body)
+}
+
+#[test]
+fn recursive_user_functions_are_rejected() {
+    for (g, b) in [
+        ("float f(float x) { return f(x); }", "ret = f(uv.x);"),
+        (
+            "float g(float x);\nfloat f(float x) { return g(x); }\nfloat g(float x) { return f(x); }",
+            "ret = f(uv.x);",
+        ),
+    ] {
+        let e = globals_err(g, b);
+        assert!(
+            matches!(e, TranslateError::Unsupported(_)) && e.message().contains("recurs"),
+            "{e}"
+        );
+    }
+    // a function called twice (not recursive) still works
+    trg(
+        PassKind::Comp,
+        "float f(float x) { return x * 2; }",
+        "ret = f(uv.x) + f(uv.y);",
+    );
+}
+
+#[test]
+fn constant_out_of_range_indices_are_type_errors() {
+    for b in [
+        "float a[2] = {1, 2}; ret = a[5];",
+        "float a[2] = {1, 2}; ret = a[2];",
+        "float a[2] = {1, 2}; ret = a[-1];",
+        "float a[2] = {1, 2}; ret = a[1 + 1];",
+        "float4 v = 1; ret = v[4];",
+        "float4 v = 1; ret = v[99999999999];",
+        "float4 v = 1; v[4] = 1; ret = v.x;",
+        "float4x4 m = 1; ret = m[5][5];",
+        "float4x4 m = 1; ret = m[0][4];",
+        "float4x4 m = 1; ret = m[4][0];",
+        "float4x4 m = 1; m[0][4] = 1; ret = m[0][0];",
+        "float4x4 m = 1; ret = m[4].x;",
+    ] {
+        let e = globals_err("", b);
+        assert!(matches!(e, TranslateError::Type(_)), "{b}: {e}");
+    }
+    trg(
+        PassKind::Comp,
+        "",
+        "float a[2] = {1, 2}; float4 v = 1; float4x4 m = 1; ret = a[1] + v[3] + m[3][3] + m[3].x;",
+    );
+}

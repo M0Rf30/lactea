@@ -202,6 +202,8 @@ pub enum Milk2Error {
         /// The key.
         key: &'static str,
     },
+    /// The input exceeds the 16 MiB cap every other entry point applies, like [`crate::ParseError::TooLarge`] for `.milk`.
+    TooLarge,
 }
 
 impl fmt::Display for Milk2Error {
@@ -210,6 +212,7 @@ impl fmt::Display for Milk2Error {
             Milk2Error::NotDouble => f.write_str("not a double preset (a marker line is missing)"),
             Milk2Error::InvalidNumber { key } => write!(f, "{key}: not a number"),
             Milk2Error::NumberOutOfRange { key } => write!(f, "{key}: number out of range"),
+            Milk2Error::TooLarge => f.write_str("preset larger than the size limit"),
         }
     }
 }
@@ -434,6 +437,9 @@ fn half_name(text: &[u8]) -> Option<String> {
 /// Returns [`Milk2Error::NotDouble`] when a marker is missing (load the file as a plain `.milk` then) and the
 /// other errors for a malformed number in a header key.
 pub fn parse_milk2(bytes: &[u8], previous: &Milk2Header) -> Result<Milk2, Milk2Error> {
+    if bytes.len() > crate::scan::MD2_MAX_FILE_SIZE {
+        return Err(Milk2Error::TooLarge);
+    }
     let mut markers = scan_markers(bytes).ok_or(Milk2Error::NotDouble)?;
     let keys = read_header(bytes, previous)?;
     if keys.sprite {
@@ -547,6 +553,15 @@ mod tests {
             i += 1;
         }
         s
+    }
+
+    #[test]
+    fn oversized_input_is_too_large() {
+        let bytes = vec![b'x'; crate::scan::MD2_MAX_FILE_SIZE + 1];
+        assert_eq!(
+            parse_milk2(&bytes, &Milk2Header::default()).err(),
+            Some(Milk2Error::TooLarge)
+        );
     }
 
     fn crlf(s: &str) -> Vec<u8> {

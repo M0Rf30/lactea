@@ -31,18 +31,22 @@ const NAME_CAP: usize = 125;
 /// `fgets(szRet, nMaxRetChars-3)` limit to 252 -> at most 251 characters per scanned line.
 const SCAN_FGETS_CHARS: usize = 251;
 
+/// One scanned line: its name is `data[start..start + len]`, the value starts at `bytepos`.
+/// Offsets are `u32` (the scan stops at 4 GiB; callers cap the input far below that) so a file
+/// of millions of tiny lines stays compact.
 struct Entry {
-    name: Vec<u8>,
-    bytepos: usize,
+    start: u32,
+    bytepos: u32,
+    len: u8,
 }
 
 /// Which importer's line semantics a [`Lookup`] follows.
-enum Backend {
+enum Backend<'a> {
     /// MD2's `_GetLineByName` scan with its cursor.  `first` maps a name to the index of its
     /// first entry: the linear search from the top, without the quadratic cost.
     Md2 {
         entries: Vec<Entry>,
-        first: HashMap<Vec<u8>, usize>,
+        first: HashMap<&'a [u8], usize>,
         cursor: usize,
     },
     /// projectM's `PresetFileParser`: one `std::map` of lower-cased keys, first occurrence wins.
@@ -53,7 +57,7 @@ enum Backend {
 
 pub struct Lookup<'a> {
     data: &'a [u8],
-    backend: Backend,
+    backend: Backend<'a>,
 }
 
 /// `char ch = fgetc(f)` compared against `EOF` on a signed-char platform: a real EOF and a
@@ -67,7 +71,7 @@ impl<'a> Lookup<'a> {
     /// First-call scan of `_GetLineByName`.
     pub fn new(data: &'a [u8]) -> Self {
         let mut entries = Vec::new();
-        let mut first: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut first: HashMap<&'a [u8], usize> = HashMap::new();
         let mut pos = 0usize;
         let getc = |pos: &mut usize| -> Option<u8> {
             let c = data.get(*pos).copied();
@@ -77,13 +81,13 @@ impl<'a> Lookup<'a> {
             c
         };
         loop {
-            let mut name: Vec<u8> = Vec::new();
+            if pos > u32::MAX as usize {
+                break;
+            }
+            let name_start = pos;
             let mut ch;
             loop {
                 ch = getc(&mut pos);
-                if name.len() < NAME_CAP {
-                    name.push(ch.unwrap_or(0xFF));
-                }
                 if matches!(ch, Some(b'\r') | Some(b'\n') | Some(b' ') | Some(b'=')) || is_eof(ch) {
                     break;
                 }
@@ -93,12 +97,20 @@ impl<'a> Lookup<'a> {
             }
             if ch == Some(b'=') || ch == Some(b' ') {
                 // szThisLineVarName[pos-1] = 0
-                name.pop();
+                // The name holds at most NAME_CAP characters of the line, the delimiter included
+                // when it fits; either way the last one is dropped.  Neither `=` nor ` ` is
+                // EOF, so every kept byte is a real input byte.
+                let kept = (pos - name_start).min(NAME_CAP) - 1;
+                let mut name = &data[name_start..name_start + kept];
                 if let Some(z) = name.iter().position(|&b| b == 0) {
-                    name.truncate(z);
+                    name = &name[..z];
                 }
-                first.entry(name.clone()).or_insert(entries.len());
-                entries.push(Entry { name, bytepos: pos });
+                first.entry(name).or_insert(entries.len());
+                entries.push(Entry {
+                    start: name_start as u32,
+                    bytepos: pos as u32,
+                    len: name.len() as u8,
+                });
                 // fgets(szRet, 252): up to 251 chars, stops after '\n'
                 let mut n = 0;
                 while n < SCAN_FGETS_CHARS {
@@ -181,11 +193,12 @@ impl<'a> Lookup<'a> {
                 cursor,
             } => (entries, first, cursor),
         };
-        let cur_ok = *cursor < entries.len() && entries[*cursor].name == nb;
+        let name_of = |e: &Entry| &self.data[e.start as usize..e.start as usize + e.len as usize];
+        let cur_ok = *cursor < entries.len() && name_of(&entries[*cursor]) == nb;
         if !cur_ok {
             *cursor = *first.get(nb)?;
         }
-        let mut p = entries[*cursor].bytepos;
+        let mut p = entries[*cursor].bytepos as usize;
         let mut out = Vec::new();
         while out.len() < max_chars {
             let c = self.data.get(p).copied();
@@ -311,7 +324,7 @@ pub fn decode(bytes: &[u8]) -> String {
 
 /// Sane line scanner used only for the raw unknown-key map: `key<sep>value` per line (a line ends
 /// at `\r` or `\n`), `[section]` headers and separator-less lines skipped.
-pub fn sane_entries(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub fn sane_entries(data: &[u8]) -> Vec<(&[u8], &[u8])> {
     let mut out = Vec::new();
     // The importers end a line at `\r` or `\n` alike, so a bare-CR file splits the same here.
     for line in data.split(|&b| b == b'\r' || b == b'\n') {
@@ -324,7 +337,7 @@ pub fn sane_entries(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         if key.is_empty() {
             continue;
         }
-        out.push((key.to_vec(), val.to_vec()));
+        out.push((key, val));
     }
     out
 }

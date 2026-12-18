@@ -472,3 +472,18 @@ fn update_dt_zero_first_frame_leaves_averages_untouched() {
     let f = a.update_dt(0.0).clone();
     assert_eq!((f.bass, f.mid, f.treb), (1.0, 1.0, 1.0));
 }
+
+#[test]
+fn pcm_f32_returns_the_ring_oldest_frame_first_in_float_units() {
+    let mut a = Analyzer::new(44100);
+    // 600 frames: the ring keeps the newest 576
+    let pcm: Vec<f32> = (0..600)
+        .flat_map(|i| [i as f32 / 1024.0, -(i as f32) / 1024.0])
+        .collect();
+    a.push_pcm_f32(&pcm, 2);
+    assert_eq!(a.pcm_f32(), pcm[2 * 24..]);
+    // integer pushes come back at the same scale
+    a.push_pcm_i16(&[16384, -16384], 2);
+    let got = a.pcm_f32();
+    assert_eq!(&got[got.len() - 2..], &[0.5, -0.5]);
+}

@@ -471,6 +471,42 @@ fn a_projectm_compile_error_falls_back_to_milkdrop2() {
     assert_eq!(rig.engine.current_compat(), Compat::ProjectM);
 }
 
+/// The shader FFT of the BeatDrop mode only hears PCM pushed while the mode is active; switching into it continues
+/// from the samples the analyzer already holds instead of starting from silence.
+#[test]
+fn switching_into_milkdrop2_seeds_the_shader_fft_from_the_pushed_pcm() {
+    // projectM rejects the split identifier, which sends the load to MilkDrop 2; `get_fft_peak` exists only there (and is no MilkDrop 3 evidence)
+    let text = "MILKDROP_PRESET_VERSION=201\nPSVERSION=2\nPSVERSION_WARP=0\nPSVERSION_COMP=2\nfDecay=1\nfWaveAlpha=0\nfGammaAdj=1\n\
+        per_frame_1=is_beat = 1;\nper_frame_2=k1 =  is_\nper_frame_3=beat*0;\n\
+        comp_1=`shader_body\ncomp_2=`{\ncomp_3=`  ret = float3(get_fft_peak(0.5), 0, 0);\ncomp_4=`}\n";
+    let tone: Vec<f32> = (0..1024)
+        .flat_map(|i| {
+            let s = 0.5 * (std::f32::consts::FRAC_PI_2 * i as f32).sin();
+            [s, s]
+        })
+        .collect();
+    let centre_red = |pcm: bool| -> Option<u8> {
+        let mut rig = Rig::new(cfg(Compat::ProjectM, true))?;
+        if pcm {
+            rig.engine.push_pcm_f32(&tone, 2);
+        }
+        let r = rig.load(text, "s.milk", Transition::Cut);
+        assert_eq!(r.compat, Compat::MilkDrop2, "{:?}", r.warnings);
+        assert!(r.shader_fallbacks.is_empty(), "{:?}", r.shader_fallbacks);
+        // no PCM after the switch: whatever the shader sees came across with it
+        Some(px(&rig.run(10), 32, 24)[0])
+    };
+    let Some(silent) = centre_red(false) else {
+        return eprintln!("skipping: no wgpu adapter");
+    };
+    assert_eq!(silent, 0);
+    let heard = centre_red(true).unwrap();
+    assert!(
+        heard > 20,
+        "the shader FFT is empty after the switch: {heard}"
+    );
+}
+
 #[test]
 fn a_preset_neither_mode_compiles_loads_under_projectm_with_the_part_dropped() {
     let mut rig = rig!(cfg(Compat::ProjectM, true));

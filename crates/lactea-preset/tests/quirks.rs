@@ -410,3 +410,18 @@ fn extra_splits_lines_like_the_importer() {
         ]
     );
 }
+
+#[test]
+fn many_tiny_lines_keep_first_occurrence_and_extra_order() {
+    // Millions of `a=` lines must not be cloned per line; the first one still wins and every
+    // line still reaches `extra`.
+    let mut t = String::from("zoom=1.5\n");
+    for i in 0..200_000 {
+        t.push_str(&format!("a={}\n", i % 10));
+    }
+    let p = Preset::parse(t.as_bytes()).unwrap();
+    assert_eq!(p.base.zoom, 1.5);
+    assert_eq!(p.extra.len(), 200_000);
+    assert_eq!(p.extra[0], ("a".to_string(), "0".to_string()));
+    assert_eq!(p.extra[199_999], ("a".to_string(), "9".to_string()));
+}

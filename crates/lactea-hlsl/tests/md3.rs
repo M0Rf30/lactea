@@ -422,11 +422,11 @@ fn macro_arguments_are_substituted_textually() {
     assert_eq!(t.wgsl.matches("fft_fetch(tex_sampler_fft, ").count(), 4);
     // the argument text lands inside the clamp, nested macros (`mouse_x`, `bass`) expanded in place
     for part in [
-        "clamp(select(0.75f, 0.25f, (mu.c[3].x > 0.5f)), 0.0f, 1.0f)",
-        "clamp(mx.mouse.x, 0.0f, 1.0f)",
-        "clamp(abs(sin(mu.c[2].x)), 0.0f, 1.0f)",
+        "min(max(select(0.75f, 0.25f, (mu.c[3].x > 0.5f)), 0.0f), 1.0f)",
+        "min(max(mx.mouse.x, 0.0f), 1.0f)",
+        "min(max(abs(sin(mu.c[2].x)), 0.0f), 1.0f)",
         // get_fft_hz = get_fft(clamp((f) / 24000.0, 0, 1)): two clamps, the argument divided by 24000 first
-        "clamp(clamp((((mu.c[3].x * 1000.0f) + 40.0f) / 24000.0f), 0.0f, 1.0f), 0.0f, 1.0f)",
+        "min(max(min(max((((mu.c[3].x * 1000.0f) + 40.0f) / 24000.0f), 0.0f), 1.0f), 0.0f), 1.0f)",
     ] {
         assert!(t.wgsl.contains(part), "{part}\n{}", t.wgsl);
     }

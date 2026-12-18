@@ -70,8 +70,10 @@ globals + functions + `@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32>
 | `pow(x,y)` | `pow(abs(x), y)`, and `pow(x, 1)` with a literal one is `x`: projectM's GLSL generator (hlslparser) does exactly this (D3D9 takes \|x\|); likewise `sqrt/log/log2/log10/rsqrt` take `abs(arg)`. Measured on the oracle with the `Infusion 2` warp shader: `pow(1-rad, 18)` is finite for `rad > 1` |
 | `round` | `floor(x+0.5)` (what D3DX9 emits), not WGSL's ties-to-even |
 | `atan2(y,x)` | WGSL `atan2(y,x)` (same argument order) |
-| `lerp/saturate/clamp/step/smoothstep` | `mix/saturate/clamp/step/smoothstep`, all operands splatted/truncated to one type first (WGSL requires identical types) |
-| `rsqrt`, `log10`, `sincos`, `modf` | `inverseSqrt`, `log(x)/log(10)`, two stores, `trunc` + remainder |
+| `lerp/saturate/clamp/step/smoothstep` | `mix/saturate/min(max(x, lo), hi)/step/smoothstep` (`clamp` is D3D's lower-bound-first form: WGSL `clamp` is undefined for `lo > hi`; int clamps too), all operands splatted/truncated to one type first (WGSL requires identical types) |
+| `rsqrt`, `log10`, `sincos`, `modf` | `inverseSqrt`, `log(x)/log(10)`, `x` copied into a temporary then two stores (so `sincos(a, a, c)` gives `a = sin(a0)`, `c = cos(a0)`), `trunc` + remainder |
+| `for (int i ..)` | the counter is declared in the enclosing block under a unique WGSL name and stays readable after the loop (D3DX); the latest loop's `i` wins after it |
+| `uv[0] = ..`, `uv_orig[1] += ..` | indexed writes to inputs behave like swizzle writes (`uv.x = ..`): the input gets a private copy; a constant index is bounds-checked, a dynamic index into a swizzled input is rejected |
 | `any/all` on floats | compared `!= 0` first |
 | ints (ps_2/ps_3: ints are floats) | `int/uint` are `f32` in WGSL. `float->int` conversion = `trunc`; `int/int` = `trunc(a/b)` (integer semantics); `+ - * %` are float ops on integral values; array indices use `i32()`. `bool` is a real WGSL `bool`; `bool -> float` is `f32(b)` |
 | implicit conversions | scalar splat, vector truncation (`float4 -> float3`, `float3 -> float`, `float2 -> float` takes `.x`), int/bool promotion; expanding conversions are errors. `float4x3 -> float3x3` matrix truncation inside `mul` (`mul(float3, float4x3)` is valid, like glslang) |

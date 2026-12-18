@@ -40,8 +40,8 @@ fn f_PS_0(p__vDiffuse_1: vec4<f32>, p__uv_3: vec4<f32>, p__rad_ang_5: vec2<f32>,
     var ret_8: vec3<f32> = vec3<f32>(0.0f);
     var p_9: vec2<f32> = (mx.mouse.xy - uv_4.xy);
     g_qj.w = (g_qj.w + mx.mouse.z);
-    let t_10 = vec2<f32>(clamp(uv_4.xy.x, 0.0f, 1.0f), 0.5f);
-    let t_11 = vec2<f32>(clamp(clamp(((440.0f * (1.0f + mx.q_hi[7].w)) / 24000.0f), 0.0f, 1.0f), 0.0f, 1.0f), 0.5f);
+    let t_10 = vec2<f32>(min(max(uv_4.xy.x, 0.0f), 1.0f), 0.5f);
+    let t_11 = vec2<f32>(min(max(min(max(((440.0f * (1.0f + mx.q_hi[7].w)) / 24000.0f), 0.0f), 1.0f), 0.0f), 1.0f), 0.5f);
     var bar_12: f32 = (((fft_fetch(tex_sampler_fft, t_10.x, true, false)).x * mx.q_hi[0].x) + (fft_fetch(tex_sampler_fft, t_11.x, true, false)).x);
     let t_13 = vec2<f32>((uv_4.xy.x * 3.0f), 0.0f);
     ret_8 = (((textureSample(tex_sampler_main, smp_sampler_main, (uv_4.xy + (p_9 * mx.mouse.w)))).xyz * (1.0f - bar_12)) + ((fft_fetch(tex_sampler_pw_fft, t_13.x, false, true)).x * g_qj.w));

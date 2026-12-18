@@ -211,6 +211,8 @@ impl Tr<'_> {
                 let out = match name {
                     "lerp" => format!("mix({}, {}, {})", s[0], s[1], s[2]),
                     "mad" => format!("({} * {} + {})", s[0], s[1], s[2]),
+                    // WGSL `clamp` is undefined for lo > hi; D3D is `min(max(x, lo), hi)`
+                    "clamp" => format!("min(max({}, {}), {})", s[0], s[1], s[2]),
                     _ => format!("{name}({}, {}, {})", s[0], s[1], s[2]),
                 };
                 Ok(V::new(out, ty))
@@ -362,7 +364,8 @@ impl Tr<'_> {
                 let x = self.expr(&args[0])?;
                 let ty = Ty::vec(Sc::F, x.ty.dim());
                 let xs = self.conv(&x, &ty)?;
-                let t = self.bind(V::new(xs, ty.clone()));
+                // out arguments are written on return: both results read the incoming `x`, even if it aliases one
+                let t = self.freeze(V::new(xs, ty.clone()));
                 let (ls, lc) = (self.lvalue(&args[1])?, self.lvalue(&args[2])?);
                 let s = self.conv(&V::new(format!("sin({})", t.s), ty.clone()), &ls.ty)?;
                 self.store(&ls, &s)?;

@@ -977,3 +977,70 @@ fn bad_template_types_hex_and_annotations() {
     ));
     assert!(bad("ret = 0xFFFFFFFFFFFFFFFF;").is_ok());
 }
+
+/// `sincos` out arguments are written on return: both results come from the incoming `x`, even if it aliases `s`.
+#[test]
+fn sincos_reads_x_once_when_it_aliases_an_output() {
+    let w = plain("float a = uv.x; float c; sincos(a, a, c); ret = float3(a, c, 0);");
+    let sin_l = w.lines().find(|l| l.contains("= sin(")).expect("sin");
+    let cos_l = w.lines().find(|l| l.contains("= cos(")).expect("cos");
+    let arg = |l: &str, f: &str| {
+        l.split(f)
+            .nth(1)
+            .unwrap()
+            .split(')')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let (sa, ca) = (arg(sin_l, "sin("), arg(cos_l, "cos("));
+    assert_eq!(sa, ca, "both read the same frozen copy:\n{w}");
+    assert!(
+        w.lines()
+            .any(|l| l.trim_start().starts_with(&format!("let {sa} = "))),
+        "x must be copied into a `let` before the stores:\n{w}"
+    );
+}
+
+/// D3D `clamp` is `min(max(x, lo), hi)`: WGSL `clamp` is undefined for lo > hi.
+#[test]
+fn clamp_is_min_max_not_wgsl_clamp() {
+    for body in [
+        "ret = clamp(uv.x * 2, uv.y, 0.5).xxx;",
+        "ret = float3(clamp(float2(-1, 3) * uv.x, float2(5, 0), float2(0, 4)), 0);",
+        "int k = (int)(uv.x * 9); ret = clamp(k, 1, -1).xxx;",
+    ] {
+        let w = plain(body);
+        assert!(!w.contains("clamp("), "{body}\n{w}");
+        assert!(w.contains("min(max("), "{body}\n{w}");
+    }
+}
+
+/// D3DX keeps a `for (int i ..)` counter visible after the loop; successive loops and shadowing still work.
+#[test]
+fn for_loop_counter_outlives_the_loop() {
+    let w = plain(
+        "int i = 7; ret.y = i; for (int i = 0; i < 3; i++) {} ret.x = i;\n\
+         for (int i = 0; i < 5; i++) {} ret.z = i;",
+    );
+    // the loop counters are declared outside any wrapping block, with distinct names
+    let decls = w.lines().filter(|l| l.contains("var i_")).count();
+    assert_eq!(decls, 3, "{w}");
+    assert!(
+        !w.contains("{\n        var i_"),
+        "counter must not sit in its own block:\n{w}"
+    );
+}
+
+/// `uv[0] = ..` on a written input takes the same private-copy path as `uv.x = ..`.
+#[test]
+fn indexed_assignment_to_inputs() {
+    let w = plain("uv[0] = uv[0] + 0.1 * sin(uv[1]); uv[1] = uv[1] * 0.5; ret = float3(uv, 0);");
+    assert!(w.contains(".x = ") && w.contains(".y = "), "{w}");
+    let w = plain(
+        "uv_orig[1] += 0.25; _qa[2] = 1.0; texsize[0] = 2.0; ret = float3(uv_orig, _qa.z + texsize.x);",
+    );
+    assert!(w.contains(".y = "), "{w}");
+    let src = "shader_body { uv[2] = 1.0; ret = 0; }";
+    assert!(translate(PassKind::Comp, src, &Options::default()).is_err());
+}

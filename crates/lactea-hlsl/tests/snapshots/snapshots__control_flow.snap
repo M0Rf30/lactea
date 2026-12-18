@@ -10,24 +10,22 @@ fn f_PS_0(p__vDiffuse_1: vec4<f32>, p__uv_3: vec4<f32>, p__rad_ang_5: vec2<f32>,
     var rad_ang_6: vec2<f32> = p__rad_ang_5;
     var ret_8: vec3<f32> = vec3<f32>(0.0f);
     var acc_9: vec3<f32> = vec3<f32>(0.0f);
-    {
-        var i_10: f32 = 0.0f;
-        loop {
-            if (!(i_10 < 6.0f)) { break; }
+    var i_10: f32 = 0.0f;
+    loop {
+        if (!(i_10 < 6.0f)) { break; }
+        {
             {
-                {
-                    if ((i_10 == 4.0f)) {
-                        break;
-                    }
-                    if (((i_10 % 2.0f) == 0.0f)) {
-                        continue;
-                    }
-                    acc_9 = (acc_9 + (textureSample(tex_sampler_main, smp_sampler_main, (uv_4.xy + (i_10 * 0.01f)))).xyz);
+                if ((i_10 == 4.0f)) {
+                    break;
                 }
+                if (((i_10 % 2.0f) == 0.0f)) {
+                    continue;
+                }
+                acc_9 = (acc_9 + (textureSample(tex_sampler_main, smp_sampler_main, (uv_4.xy + (i_10 * 0.01f)))).xyz);
             }
-            continuing {
-                i_10 = (i_10 + 1.0f);
-            }
+        }
+        continuing {
+            i_10 = (i_10 + 1.0f);
         }
     }
     var k_11: f32 = 0.0f;

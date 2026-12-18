@@ -19,7 +19,7 @@ impl Tr<'_> {
             ty = self.common(&ty, &ty, false)?;
         }
         if force_float {
-            ty = Ty::vec(Sc::F, ty.dim());
+            ty = fl(&ty);
         }
         let mut out = Vec::new();
         for v in vs {
@@ -75,7 +75,11 @@ impl Tr<'_> {
                 self.need(name, args, 1)?;
                 let v = self.expr(&args[0])?;
                 let keep_int = v.ty.sc() == Some(Sc::I);
-                let ty = Ty::vec(if keep_int { Sc::I } else { Sc::F }, v.ty.dim());
+                let ty = if keep_int {
+                    Ty::vec(Sc::I, v.ty.dim())
+                } else {
+                    fl(&v.ty)
+                };
                 let s = self.conv(&v, &ty)?;
                 Ok(V::new(format!("{name}({s})"), ty))
             }
@@ -85,11 +89,13 @@ impl Tr<'_> {
             | "log10" | "ddx_coarse" | "ddy_coarse" | "ddx_fine" | "ddy_fine" => {
                 self.need(name, args, 1)?;
                 let v = self.expr(&args[0])?;
-                let ty = Ty::vec(Sc::F, v.ty.dim());
+                let ty = fl(&v.ty);
                 if !v.ty.is_numeric_like() {
                     return terr(format!("`{name}` on {}", v.ty.name()));
                 }
                 let mut s = self.conv(&v, &ty)?;
+                // D3DX folds a literal argument exactly; only the run-time curve is the approximation
+                let literal_arg = self.d3d9_float_rules && is_const_text(&s);
                 if matches!(
                     name,
                     "acos" | "asin" | "exp" | "exp2" | "log" | "log2" | "log10" | "rsqrt" | "sqrt"
@@ -101,7 +107,22 @@ impl Tr<'_> {
                     // asin/acos beyond [-1,1]: projectM's GLSL generator (`GLSLGenerator.cpp`, `m_asinFunction` /
                     // `m_acosFunction`) substitutes a polynomial that "qualitatively matches DX9"; inside it is the plain
                     // function. The D3D9 rules (MD2 / MD3) are what that polynomial approximates, so they use it too.
-                    "asin" | "acos" if self.pm_flavor || self.d3d9_float_rules => {
+                    "asin" | "acos" if self.d3d9_float_rules => {
+                        return Ok(self.asin_acos_d3d9(name, s, ty, literal_arg));
+                    }
+                    "log2" | "log" | "log10" if self.d3d9_float_rules => {
+                        // D3DX9: `log2(0)` is -FLT_MAX, not -inf; `log` / `log10` are `log2` scaled, so they are finite too
+                        let w = wgsl_ty(&ty);
+                        let a = self.bind(V::new(format!("abs({s})"), ty.clone())).s;
+                        let l =
+                            format!("select(log2({a}), {w}(-3.4028235e38f), ({a} == {w}(0.0f)))");
+                        match name {
+                            "log2" => l,
+                            "log" => format!("({l} * {})", fmt_f32(std::f64::consts::LN_2)),
+                            _ => format!("({l} * {})", fmt_f32(std::f64::consts::LOG10_2)),
+                        }
+                    }
+                    "asin" | "acos" if self.pm_flavor => {
                         let t = self.bind(V::new(s, ty.clone())).s;
                         let one = format!("{}(1.0f)", wgsl_ty(&ty));
                         let k = "0.39269908169872415f";
@@ -152,6 +173,14 @@ impl Tr<'_> {
                 let (mut s, mut ty) = self.unify_all(&vs, !keep_int)?;
                 if keep_int {
                     ty = Ty::vec(Sc::I, ty.dim());
+                }
+                if name == "pow"
+                    && self.d3d9_float_rules
+                    && let Some(n) = literal_integer(&args[1])
+                    && n.abs() <= POW_EXPAND_MAX
+                {
+                    let base = self.runtime_args(&s[..1], &ty).remove(0);
+                    return self.pow_int_d3d9(base, ty, n);
                 }
                 if matches!(name, "pow" | "fmod") {
                     s = self.runtime_args(&s, &ty);
@@ -236,7 +265,7 @@ impl Tr<'_> {
             "normalize" => {
                 self.need(name, args, 1)?;
                 let v = self.expr(&args[0])?;
-                let ty = Ty::vec(Sc::F, v.ty.dim());
+                let ty = fl(&v.ty);
                 let s = self.conv(&v, &ty)?;
                 let s = self.runtime_args(&[s], &ty).remove(0);
                 if ty.dim() > 1 && self.d3d9_float_rules {
@@ -307,8 +336,11 @@ impl Tr<'_> {
             "rcp" => {
                 self.need(name, args, 1)?;
                 let v = self.expr(&args[0])?;
-                let ty = Ty::vec(Sc::F, v.ty.dim());
+                let ty = fl(&v.ty);
                 let s = self.conv(&v, &ty)?;
+                if self.d3d9_float_rules {
+                    return Ok(self.div_d3d9("1.0f".into(), s, &Ty::F, &ty, ty.clone(), false));
+                }
                 self.binary(BinOp::Div, V::new("1.0f", Ty::F), V::new(s, ty))
             }
             "ldexp" => {
@@ -376,10 +408,15 @@ impl Tr<'_> {
             "modf" => {
                 self.need(name, args, 2)?;
                 let x = self.expr(&args[0])?;
-                let ty = Ty::vec(Sc::F, x.ty.dim());
+                let mut ty = fl(&x.ty);
                 let xs = self.conv(&x, &ty)?;
-                let t = self.freeze(V::new(xs, ty.clone()));
+                let mut t = self.freeze(V::new(xs, ty.clone()));
                 let lv = self.lvalue(&args[1])?;
+                if self.d3d9_float_rules && ty.dim() > 1 && matches!(lv.ty, Ty::Vec(_, 1)) {
+                    // D3DX: a `float1` integral part makes the whole call one component wide
+                    ty = Ty::Vec(Sc::F, 1);
+                    t = V::new(format!("{}.x", mp(&t.s)), ty.clone());
+                }
                 let ip = self.conv(&V::new(format!("trunc({})", t.s), ty.clone()), &lv.ty)?;
                 self.store(&lv, &ip)?;
                 Ok(V::new(format!("({} - trunc({}))", t.s, t.s), ty))
@@ -403,6 +440,62 @@ impl Tr<'_> {
                 "unknown function or intrinsic `{name}`"
             ))),
         }
+    }
+
+    /// D3DX9 `asin` / `acos` of a run-time value: the runtime curve over the whole range,
+    /// `t = |x|; a = (((-0.0187293 t + 0.0742610) t - 0.2121144) t + 1.5707288) sqrt(|1 - t|)`,
+    /// `acos = x < 0 ? pi - a : a`, `asin = pi/2 - acos`. A literal argument inside `[-1, 1]` is folded exactly.
+    fn asin_acos_d3d9(&mut self, name: &str, s: String, ty: Ty, literal: bool) -> V {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let w = wgsl_ty(&ty);
+        let x = self.bind(V::new(s, ty.clone())).s;
+        let t = self.bind(V::new(format!("abs({x})"), ty.clone())).s;
+        let c = |v: f64| fmt_f32(v);
+        let p = format!(
+            "((({} * {t} + {}) * {t} - {}) * {t} + {})",
+            c(-0.0187293),
+            c(0.0742610),
+            c(0.2121144),
+            c(1.5707288)
+        );
+        let a = self
+            .bind(V::new(
+                format!("({p} * sqrt(abs({w}(1.0f) - {t})))"),
+                ty.clone(),
+            ))
+            .s;
+        let curve = if name == "acos" {
+            format!("select({a}, ({} - {a}), ({x} < {w}(0.0f)))", c(PI))
+        } else {
+            format!(
+                "({} - select({a}, ({} - {a}), ({x} < {w}(0.0f))))",
+                c(FRAC_PI_2),
+                c(PI)
+            )
+        };
+        let out = if literal {
+            format!("select({name}({x}), {curve}, ({t} > {w}(1.0f)))")
+        } else {
+            curve
+        };
+        V::new(out, ty)
+    }
+
+    /// D3DX9 `pow(x, n)` with a literal integer `n`: signed products (the sign of a negative base survives for odd
+    /// `n`), a reciprocal for a negative `n`.
+    fn pow_int_d3d9(&mut self, base: String, ty: Ty, n: i64) -> R<V> {
+        if n == 0 {
+            return Ok(V::new(format!("{}(1.0f)", wgsl_ty(&ty)), ty));
+        }
+        let x = self.bind(V::new(base, ty));
+        let mut p = x.clone();
+        for _ in 1..n.abs() {
+            p = self.binary(BinOp::Mul, p, x.clone())?;
+        }
+        if n < 0 {
+            p = self.binary(BinOp::Div, V::new("1.0f", Ty::F), p)?;
+        }
+        Ok(p)
     }
 
     /// WGSL const-evaluation rejects an intrinsic whose literal arguments fold to inf / NaN or leave its domain
@@ -451,7 +544,10 @@ impl Tr<'_> {
                 v
             }
             (Ty::Vec(..), Ty::Vec(..)) => {
-                let (s, _ty) = self.unify_all(&[a, b], true)?;
+                let (s, ty) = self.unify_all(&[a, b], true)?;
+                if ty.dim() == 1 {
+                    return Ok(V::new(format!("({} * {})", s[0], s[1]), Ty::F));
+                }
                 Ok(V::new(format!("dot({}, {})", s[0], s[1]), Ty::F))
             }
             (Ty::Vec(_, n), Ty::Mat(r, c)) => {
@@ -540,6 +636,20 @@ impl Tr<'_> {
     }
 }
 
+/// Largest `|n|` for which `pow(x, n)` with a literal integer exponent is expanded into products.
+const POW_EXPAND_MAX: i64 = 16;
+
+/// An integer-valued numeric literal exponent (optionally signed).
+fn literal_integer(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(v) => Some(*v),
+        Expr::Float(v) if v.fract() == 0.0 && v.abs() < 1e6 => Some(*v as i64),
+        Expr::Unary(UnOp::Plus, e) => literal_integer(e),
+        Expr::Unary(UnOp::Neg, e) => literal_integer(e).map(|v| -v),
+        _ => None,
+    }
+}
+
 /// `hlslparser` (projectM) replaces `pow(x, 1)` / `pow(x, 1.0)` with `x` when the exponent is a literal one.
 fn exponent_is_one(e: &Expr) -> bool {
     match e {
@@ -551,7 +661,7 @@ fn exponent_is_one(e: &Expr) -> bool {
 }
 
 /// Whether an emitted operand is built from numeric literals and `vecN<f32>` constructors only.
-fn is_const_text(s: &str) -> bool {
+pub(super) fn is_const_text(s: &str) -> bool {
     let mut any = false;
     let mut tok = String::new();
     for c in s.chars().chain(std::iter::once(' ')) {

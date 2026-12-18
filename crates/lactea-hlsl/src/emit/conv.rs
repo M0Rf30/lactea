@@ -37,6 +37,15 @@ impl Tr<'_> {
         }
         match (&v.ty, to) {
             (Ty::Sc(a), Ty::Sc(b)) => Ok(self.kind_conv(&v.s, *a, *b, 1)),
+            // `float1` is represented like the scalar; it replicates into wider vectors
+            (Ty::Sc(a) | Ty::Vec(a, 1), Ty::Sc(b) | Ty::Vec(b, 1)) => {
+                Ok(self.kind_conv(&v.s, *a, *b, 1))
+            }
+            (Ty::Vec(a, 1), Ty::Vec(b, _)) => {
+                let k = self.kind_conv(&v.s, *a, *b, 1);
+                Ok(format!("{}({k})", wgsl_ty(to)))
+            }
+            (Ty::Vec(_, 1), Ty::Mat(..)) => self.conv(&V::new(v.s.clone(), Ty::F), to),
             (Ty::Sc(a), Ty::Vec(b, n)) => {
                 let k = self.kind_conv(&v.s, *a, *b, 1);
                 Ok(format!("{}({k})", wgsl_ty(to))
@@ -127,20 +136,25 @@ impl Tr<'_> {
             sc = Sc::I;
         }
         let (da, db) = (a.dim(), b.dim());
-        let d = if da == 1 {
+        // a `float1` is not a scalar: it does not broadcast, so the result is one component wide
+        let width1 = matches!(a, Ty::Vec(_, 1)) || matches!(b, Ty::Vec(_, 1));
+        let d = if matches!(a, Ty::Sc(_)) {
             db
-        } else if db == 1 {
+        } else if matches!(b, Ty::Sc(_)) {
             da
         } else {
             da.min(db)
         };
+        if d == 1 && width1 {
+            return Ok(Ty::Vec(sc, 1));
+        }
         Ok(Ty::vec(sc, d))
     }
 
     /// Build a WGSL expression for the components of a value as a flat list of scalars.
     fn components(&mut self, v: &V) -> R<Vec<String>> {
         match &v.ty {
-            Ty::Sc(_) => Ok(vec![v.s.clone()]),
+            Ty::Sc(_) | Ty::Vec(_, 1) => Ok(vec![v.s.clone()]),
             Ty::Vec(_, n) => {
                 let b = self.bind(v.clone());
                 Ok((0..*n as usize)
@@ -171,6 +185,7 @@ impl Tr<'_> {
                 let s = self.conv(&args[0], ty)?;
                 Ok(V::new(s, ty.clone()))
             }
+            Ty::Vec(_, 1) if args.len() != 1 => terr("`float1` constructor needs one argument"),
             Ty::Vec(sc, n) => {
                 if args.len() == 1 {
                     let a = &args[0];

@@ -1,5 +1,6 @@
 //! Expression translation.
 
+use super::intrinsics::is_const_text;
 use super::*;
 
 const SW: [char; 4] = ['x', 'y', 'z', 'w'];
@@ -204,6 +205,7 @@ impl Tr<'_> {
                 let idx = self.index_str(i, Self::index_len(&bv.ty))?;
                 match &bv.ty {
                     Ty::Arr(el, _) => Ok(V::new(format!("{}[{idx}]", bv.s), (**el).clone())),
+                    Ty::Vec(s, 1) => Ok(V::new(bv.s.clone(), Ty::Sc(*s))),
                     Ty::Vec(s, _) => Ok(V::new(format!("{}[{idx}]", mp(&bv.s)), Ty::Sc(*s))),
                     Ty::Mat(_, c) => Ok(V::new(
                         format!("transpose({})[{idx}]", bv.s),
@@ -336,12 +338,13 @@ impl Tr<'_> {
             None => return terr(format!("unsupported member `.{m}` on {}", bv.ty.name())),
         };
         match &bv.ty {
-            Ty::Sc(s) => {
+            Ty::Sc(s) | Ty::Vec(s, 1) => {
                 if idx.iter().any(|&i| i != 0) {
                     return terr(format!("bad swizzle `.{m}` on scalar"));
                 }
                 if idx.len() == 1 {
-                    Ok(bv)
+                    // `.x` selects a component: a scalar, also from a `float1`
+                    Ok(V::new(bv.s, Ty::Sc(*s)))
                 } else {
                     let ty = Ty::vec(*s, idx.len() as u8);
                     Ok(V::new(format!("{}({})", wgsl_ty(&ty), bv.s), ty))
@@ -499,6 +502,9 @@ impl Tr<'_> {
                     self.line(format!("var {y}: {w} = {sb};"));
                     (sa, sb) = (x, y);
                 }
+                if op == Div && self.d3d9_float_rules && rt.sc() == Some(Sc::F) {
+                    return Ok(self.div_d3d9(sa, sb, &ta, &tb, rt, true));
+                }
                 let zero_div = matches!(op, Div | Rem)
                     && (sb == "0.0f" || (sb.starts_with("vec") && sb.ends_with("(0.0f)")));
                 // projectM: the GL compiler folds `0 * x` first and then evaluates the literal `0 / 0` to NaN, while the
@@ -520,9 +526,6 @@ impl Tr<'_> {
                         || (self.d3d9_float_rules && rt.sc() == Some(Sc::F)))
                 {
                     return Ok(self.mult_nan(sa, sb, &ta, &tb, rt));
-                }
-                if op == Div && self.d3d9_float_rules && rt.sc() == Some(Sc::F) {
-                    return Ok(self.div_d3d9(sa, sb, &ta, rt));
                 }
                 let o = match op {
                     Add => "+",
@@ -600,27 +603,84 @@ impl Tr<'_> {
         } else {
             format!("{wt}(0.0f)")
         };
+        if self.d3d9_float_rules {
+            // A zero factor only turns an Inf / NaN product into 0: a finite one keeps IEEE's signed zero
+            // (`-q * 0` is -0, which a later `1 / x` tells apart from +0).
+            let p = self.bind(V::new(format!("({a} * {b})"), rt.clone())).s;
+            return V::new(
+                format!(
+                    "select({p}, {zero}, (({p} != {p}) & (({a} == {zero}) | ({b} == {zero}))))"
+                ),
+                rt,
+            );
+        }
         V::new(
             format!("select(({a} * {b}), {zero}, (({a} == {zero}) | ({b} == {zero})))"),
             rt,
         )
     }
 
-    /// D3D9 `a / b`: `mul(a, rcp(b))` with the D3D9 product rule, so a zero dividend gives 0 whatever `b` is.
-    fn div_d3d9(&mut self, sa: String, sb: String, ta: &Ty, rt: Ty) -> V {
-        let wt = wgsl_ty(&rt);
-        let a = if ta.dim() == 1 && rt.dim() > 1 {
-            format!("{wt}({sa})")
-        } else {
-            sa
+    /// D3DX9 `a / b` = `a * rcp(b)`: `rcp(+-0)` is `+-FLT_MAX` (the sign of the zero), so a run-time `x / 0` is
+    /// `x * FLT_MAX` and `0 / 0` is the zero numerator's own signed zero; a product that overflows saturates to
+    /// `+-FLT_MAX` instead of infinity; a zero numerator stays zero against an Inf / NaN divisor. A nonzero divisor
+    /// divides as IEEE does. When both operands are literals (`fold_literals`) D3DX folds the division at compile time and a
+    /// zero divisor gives `+0`.
+    pub(super) fn div_d3d9(
+        &mut self,
+        sa: String,
+        sb: String,
+        ta: &Ty,
+        tb: &Ty,
+        rt: Ty,
+        fold_literals: bool,
+    ) -> V {
+        const MAX: &str = "3.4028235e38f";
+        let w = wgsl_ty(&rt);
+        let splat = |s: String, t: &Ty| {
+            if t.dim() == 1 && rt.dim() > 1 {
+                format!("{w}({s})")
+            } else {
+                s
+            }
         };
-        let a = self.bind(V::new(a, rt.clone())).s;
-        let zero = if rt.dim() == 1 {
-            "0.0f".to_string()
+        let both_literal = fold_literals && is_const_text(&sa) && is_const_text(&sb);
+        let a = self.bind(V::new(splat(sa, ta), rt.clone())).s;
+        let b = if is_const_text(&sb) {
+            // a `var` keeps WGSL const-evaluation from rejecting a literal zero divisor
+            let b = self.fresh("zdiv");
+            self.line(format!("var {b}: {w} = {};", splat(sb, tb)));
+            b
         } else {
-            format!("{wt}(0.0f)")
+            self.bind(V::new(splat(sb, tb), rt.clone())).s
         };
-        V::new(format!("select(({a} / {sb}), {zero}, ({a} == {zero}))"), rt)
+        let zero = format!("{w}(0.0f)");
+        let (max, neg_max) = (format!("{w}({MAX})"), format!("{w}(-{MAX})"));
+        let rc = self
+            .bind(V::new(
+                format!("clamp(({w}(1.0f) / {b}), {neg_max}, {max})"),
+                rt.clone(),
+            ))
+            .s;
+        let q = self
+            .bind(V::new(
+                format!("select(({a} / {b}), ({a} * {rc}), ({b} == {zero}))"),
+                rt.clone(),
+            ))
+            .s;
+        let q = self
+            .bind(V::new(
+                format!("select({q}, {a}, (({q} != {q}) & ({a} == {zero})))"),
+                rt.clone(),
+            ))
+            .s;
+        // saturate to +-FLT_MAX; a NaN passes through (`clamp` of NaN is unspecified)
+        let sat = format!("select(clamp({q}, {neg_max}, {max}), {q}, ({q} != {q}))");
+        let out = if both_literal {
+            format!("select({sat}, {zero}, ({b} == {zero}))")
+        } else {
+            sat
+        };
+        V::new(out, rt)
     }
 
     /// `a / b` where `b` is a literal containing a zero component: `0 / 0` is NaN for certain (see `binary`).
@@ -767,7 +827,7 @@ impl Tr<'_> {
                     TranslateError::Type("swizzle assignment on non-vector".into())
                 })?;
                 match (&base.ty, base.kind) {
-                    (Ty::Sc(_), LvKind::Plain(s)) => {
+                    (Ty::Sc(_) | Ty::Vec(_, 1), LvKind::Plain(s)) => {
                         if idx.len() != 1 || idx[0] != 0 {
                             return terr("bad swizzle on scalar lvalue");
                         }
@@ -835,6 +895,10 @@ impl Tr<'_> {
                     (LvKind::Plain(s), Ty::Arr(el, _)) => Ok(Lv {
                         kind: LvKind::Plain(format!("{s}[{idx}]")),
                         ty: (**el).clone(),
+                    }),
+                    (LvKind::Plain(s), Ty::Vec(sc, 1)) => Ok(Lv {
+                        kind: LvKind::Plain(s),
+                        ty: Ty::Sc(*sc),
                     }),
                     (LvKind::Plain(s), Ty::Vec(sc, _)) => Ok(Lv {
                         kind: LvKind::Plain(format!("{s}[{idx}]")),
@@ -977,6 +1041,7 @@ impl Tr<'_> {
                 3
             }),
             (Ty::Sc(_), Ty::Vec(..)) => Some(4),
+            (Ty::Vec(_, 1), Ty::Vec(_, m)) if *m > 1 => Some(5),
             (Ty::Vec(a, n), Ty::Vec(b, m)) if m <= n => Some(if a == b {
                 1 + (n - m) as u32
             } else {

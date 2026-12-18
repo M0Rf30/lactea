@@ -838,9 +838,9 @@ fn d3d9_rules_pin_edge_cases() {
     let s = "ret = smoothstep(uv.x, uv.y, 0.5 + uv.x);";
     assert!(on(s).contains("clamp("));
     assert!(off(s).contains("smoothstep("));
-    // asin / acos use the DX9 polynomial under D3D9 rules too
-    assert!(on("ret = asin(uv.x * 2);").contains("0.39269908169872415f"));
-    assert!(!off("ret = asin(uv.x * 2);").contains("0.39269908169872415f"));
+    // asin / acos use the D3DX runtime curve under D3D9 rules (tests/d3d9.rs checks the numbers)
+    assert!(on("ret = asin(uv.x * 2);").contains("0.0187293"));
+    assert!(!off("ret = asin(uv.x * 2);").contains("0.0187293"));
 }
 
 /// D3DX rejects a user shader that redeclares a sampler `include.fx` declares; projectM accepts it.

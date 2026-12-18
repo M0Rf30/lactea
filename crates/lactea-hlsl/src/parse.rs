@@ -13,6 +13,8 @@ pub struct Parser {
     /// Parse like projectM's hlslparser (see [`Parser::bin_expr`]): `(float2(..) ..)` priority reset, casts swallow the
     /// rest of the expression, `?:` arms are binary expressions. Off = textbook HLSL precedence.
     pub pm_flavor: bool,
+    /// `float1` is a distinct width-1 vector type (see [`builtin_type`]).
+    pub float1: bool,
     /// Current recursion depth of the nesting constructs (see [`MAX_NEST`]).
     depth: usize,
 }
@@ -70,6 +72,7 @@ impl Parser {
             typedefs: HashMap::new(),
             prog: Program::default(),
             pm_flavor: false,
+            float1: false,
             depth: 0,
         }
     }
@@ -141,7 +144,7 @@ impl Parser {
         if let Some(t) = self.typedefs.get(n) {
             return Some(t.clone());
         }
-        builtin_type(n)
+        builtin_type(n, self.float1)
     }
 
     fn skip_attrs(&mut self) {
@@ -190,19 +193,22 @@ impl Parser {
         if name == "vector" && self.is_p_at(1, "<") {
             self.i += 2;
             let sc = self.ident()?;
-            let sc = match builtin_type(&sc) {
+            let sc = match builtin_type(&sc, false) {
                 Some(Ty::Sc(s)) => s,
                 _ => return perr(format!("unknown vector element type `{sc}`")),
             };
             self.expect(",")?;
             let n = self.dim_lit()?;
             self.expect(">")?;
+            if n == 1 && sc == Sc::F && self.float1 {
+                return Ok(Some(Ty::Vec(Sc::F, 1)));
+            }
             return Ok(Some(Ty::vec(sc, n)));
         }
         if name == "matrix" && self.is_p_at(1, "<") {
             self.i += 2;
             let sc = self.ident()?;
-            if !matches!(builtin_type(&sc), Some(Ty::Sc(_))) {
+            if !matches!(builtin_type(&sc, false), Some(Ty::Sc(_))) {
                 return perr(format!("unknown matrix element type `{sc}`"));
             }
             self.expect(",")?;

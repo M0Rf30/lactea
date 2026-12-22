@@ -3,7 +3,8 @@
 | platform | how |
 |---|---|
 | Linux x86_64 | tarball from the [releases](https://github.com/M0Rf30/lactea/releases) (`lactea`, `lib/liblactea_capi.{so,a}`, `include/lactea.h`, C examples, `.desktop`, icon) |
-| Windows x86_64, macOS arm64 | zip / tarball from the releases |
+| Windows x86_64 | zip from the releases |
+| macOS arm64 | from source (no release binaries for now; open an issue if you need them) |
 | from source | `cargo install --path crates/lactea-app` |
 | Rust library | `cargo add lactea` |
 | Kodi 21 (Omega) | [`visualization.lactea`](https://github.com/M0Rf30/visualization.lactea) addon |

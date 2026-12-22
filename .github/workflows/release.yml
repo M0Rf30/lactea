@@ -85,30 +85,13 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  macos:
-    name: macos arm64
-    needs: verify
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: build
-        run: |
-          cargo build --locked --release -p lactea-app --no-default-features --features engine
-          cargo build --locked --release -p lactea-capi
-      - name: package
-        run: scripts/release_package.sh macos
-      - uses: actions/upload-artifact@v7
-        with:
-          name: macos-arm64
-          path: dist/*.tar.gz
-          if-no-files-found: error
+  # No macOS build: macOS runners are off until a user asks for macOS binaries
+  # (`scripts/release_package.sh macos` still packages one).
 
   publish:
     name: publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos]
+    needs: [linux, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

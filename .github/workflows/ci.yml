@@ -95,15 +95,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Metal interop: lactea-host/tests/metal.rs renders on the runner's Metal device (skips
-          # itself without one).
-          - name: macos, Metal
-            os: macos-latest
-            test: true
+          # No macOS job (Metal interop): macOS runners are off until a user asks for macOS builds.
           # Vulkan interop and read-back build on Windows; the runner has no Vulkan device.
           - name: windows, Vulkan
             os: windows-latest
-            test: false
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -111,8 +106,6 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p lactea-host -p lactea-capi --all-targets -- -D warnings -A clippy::approx_constant
-      - if: matrix.test
-        run: cargo test -p lactea-host --test metal -- --nocapture
 
   eel-oracle:
     name: eel differential vs projectm-eval (advisory)
@@ -159,9 +152,6 @@ jobs:
             args: --no-default-features --features engine
           - name: windows
             os: windows-latest
-            args: --no-default-features --features engine
-          - name: macos
-            os: macos-latest
             args: --no-default-features --features engine
     steps:
       - uses: actions/checkout@v7

@@ -94,6 +94,9 @@ struct Loaded {
     /// The composite text was edited by [`Engine::inject_comp_effect`] from a user override, so
     /// `preset.comp_shader` (not the override) holds the text to edit next.
     comp_injected: bool,
+    /// The text that replaced the encrypted composite placeholder at load (user override or decompiled MD3 cache
+    /// shader, plain `\n` lines); what [`Engine::inject_comp_effect`] edits until `comp_injected`.
+    encrypted_comp: Option<String>,
     /// Frames rendered since the load.
     frames: u64,
     /// MilkDrop 2's `CBlendableFloat` blend state of this preset's base values (MD2-family soft cuts).
@@ -1293,7 +1296,7 @@ impl Engine {
         frame_q = pf.q_after_init;
 
         // ---- shaders ----------------------------------------------------------------------
-        let (warp, comp) = self.build_shaders(&preset, &mut report);
+        let (warp, comp, encrypted_comp) = self.build_shaders(&preset, &mut report);
         let warp_iface = warp.as_ref().map(|s| s.interface.clone());
         let comp_iface = comp.as_ref().map(|s| s.interface.clone());
         let (has_warp, has_comp) = Self::install_shaders(renderer, warp, comp, &mut report);
@@ -1351,6 +1354,7 @@ impl Engine {
             has_warp,
             has_comp,
             comp_injected: false,
+            encrypted_comp,
             frames: 0,
             floats: Default::default(),
             start_time: self.last_time.unwrap_or(0.0),
@@ -1389,11 +1393,7 @@ impl Engine {
 
     /// Translate the preset's shaders following the PSVERSION rules of projectM (MilkDrop 2 with
     /// [`crate::Compat::md2_family`]).
-    fn build_shaders(
-        &mut self,
-        p: &Preset,
-        report: &mut PresetReport,
-    ) -> (Option<CompiledShader>, Option<CompiledShader>) {
+    fn build_shaders(&mut self, p: &Preset, report: &mut PresetReport) -> BuiltShaders {
         translate_shaders(
             p,
             self.cfg.compat,
@@ -2829,8 +2829,19 @@ fn encrypted_pass_source(
     None
 }
 
+/// The shaders [`translate_shaders`] built, and the text that replaced an encrypted composite placeholder (a user
+/// override or the decompiled MD3 cache shader, plain `\n` lines) for [`Engine::inject_comp_effect`] to edit later.
+type BuiltShaders = (
+    Option<CompiledShader>,
+    Option<CompiledShader>,
+    Option<String>,
+);
+
 /// Translate a preset's shaders following the PSVERSION rules of projectM (MilkDrop 2 with
 /// [`crate::Compat::md2_family`]). Needs no engine, so a worker thread can warm a [`ShaderCache`].
+///
+/// The MD3 shader cache holds MilkDrop 3 shaders: it is consulted only when the rules use the MD3 shader prelude
+/// (`CompatRules::md3_shader_prelude`); user overrides apply in every mode.
 fn translate_shaders(
     p: &Preset,
     compat: Compat,
@@ -2838,7 +2849,7 @@ fn translate_shaders(
     md3_cache: Option<&crate::Md3ShaderCache>,
     shader_cache: &mut ShaderCache,
     report: &mut PresetReport,
-) -> (Option<CompiledShader>, Option<CompiledShader>) {
+) -> BuiltShaders {
     let md2 = compat.md2_family();
     // projectM lowers float `%` / `fmod` to GLSL `mod` (floor semantics); MD2/HLSL truncates. Its hlslparser also
     // parses, emits asin/acos and prints float literals differently from the D3DX compiler (`projectm_flavor`).
@@ -2848,6 +2859,7 @@ fn translate_shaders(
     let rules = compat.rules();
     opts.d3d9_float_rules = rules.d3d9_float_rules;
     opts.md3 = rules.md3_shader_prelude;
+    let md3_cache = md3_cache.filter(|_| rules.md3_shader_prelude);
     opts.beatdrop = rules.md2_shader_inputs;
     opts.gl_varying_fold = rules.gl_varying_fold;
     opts.reject_include_sampler_redeclaration = rules.reject_include_sampler_redeclaration;
@@ -2905,15 +2917,19 @@ fn translate_shaders(
 
     // ---- composite ----------------------------------------------------------------
     let mut comp = None;
+    let mut encrypted_comp = None;
     if p.comp_ps_version > 0 {
-        let text = encrypted_pass_source(
+        encrypted_comp = encrypted_pass_source(
             PassKind::Comp,
             p.md32_handle(),
             overrides,
             md3_cache,
             report,
         )
-        .or_else(|| p.comp_shader.as_deref().map(code_to_source));
+        .filter(|t| !t.trim().is_empty());
+        let text = encrypted_comp
+            .clone()
+            .or_else(|| p.comp_shader.as_deref().map(code_to_source));
         let default_src = if md2 {
             default_comp_shader(
                 p.base.gamma_adj,
@@ -2962,7 +2978,7 @@ fn translate_shaders(
             }
         }
     }
-    (warp, comp)
+    (warp, comp, encrypted_comp)
 }
 
 /// The engine settings preset preparation depends on ([`Engine::preparer`]); cheap to clone, `Send`.

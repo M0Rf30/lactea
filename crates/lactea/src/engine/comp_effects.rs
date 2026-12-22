@@ -77,20 +77,9 @@ impl Engine {
             .as_deref()
             .filter(|t| !code_to_source(t).trim().is_empty());
         let ps = p.comp_ps_version;
-        // an encrypted preset's own text is a stub: the HLSL that runs is the host's override or the decompiled MD3
-        // cache shader (plain `\n` lines)
-        let mut scratch = PresetReport::default();
+        // an encrypted preset's own text is a stub: the HLSL that runs is what replaced it at load (plain `\n` lines)
         let override_text = (!slot.loaded.comp_injected)
-            .then(|| {
-                super::encrypted_pass_source(
-                    PassKind::Comp,
-                    p.md32_handle(),
-                    &self.cfg.shader_overrides,
-                    self.cfg.md3_shader_cache.as_deref(),
-                    &mut scratch,
-                )
-                .filter(|t| !t.trim().is_empty())
-            })
+            .then(|| slot.loaded.encrypted_comp.clone())
             .flatten();
         let base_text = match user {
             _ if override_text.is_some() => override_text
@@ -127,7 +116,7 @@ impl Engine {
         tmp.comp_shader = Some(new_text.clone());
         tmp.comp_ps_version = new_ps;
         let mut report = PresetReport::default();
-        let (_, comp) = self.build_shaders(&tmp, &mut report);
+        let (_, comp, _) = self.build_shaders(&tmp, &mut report);
         let Some(comp) = comp.filter(|_| report.comp == ShaderOutcome::User) else {
             return false;
         };

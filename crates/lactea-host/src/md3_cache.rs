@@ -15,7 +15,7 @@ pub fn load_md3_cache(dir: &Path) -> io::Result<Md3ShaderCache> {
     };
     let index = read(MD3_CACHE_INDEX_FILE)?;
     let data = read(MD3_CACHE_DATA_FILE)?;
-    Md3ShaderCache::parse(&index, &data).map_err(|e| {
+    Md3ShaderCache::parse(&index, data).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{}: {e}", dir.display()),
@@ -26,7 +26,13 @@ pub fn load_md3_cache(dir: &Path) -> io::Result<Md3ShaderCache> {
 /// The first `<ancestor>/cache` holding both cache files, walking up from `start` (a preset file or directory,
 /// itself included): MilkDrop 3 keeps `presets/` next to `cache/`.
 pub fn find_md3_cache_dir(start: &Path) -> Option<PathBuf> {
-    start.ancestors().find_map(|a| {
+    find_from(&std::env::current_dir().ok()?, start)
+}
+
+/// [`find_md3_cache_dir`] with `start` taken relative to `cwd`: a relative path's own ancestors stop at "", so
+/// `a.milk` given from inside `presets/` must still reach `../cache`.
+fn find_from(cwd: &Path, start: &Path) -> Option<PathBuf> {
+    cwd.join(start).ancestors().find_map(|a| {
         let dir = a.join("cache");
         (dir.join(MD3_CACHE_INDEX_FILE).is_file() && dir.join(MD3_CACHE_DATA_FILE).is_file())
             .then_some(dir)
@@ -56,7 +62,12 @@ mod tests {
         assert_eq!(find_md3_cache_dir(&presets), None, "needs both files");
         std::fs::write(cache.join(MD3_CACHE_DATA_FILE), b"").unwrap();
         assert_eq!(find_md3_cache_dir(&presets), Some(cache.clone()));
-        assert_eq!(find_md3_cache_dir(&presets.join("a.milk")), Some(cache));
+        assert_eq!(
+            find_md3_cache_dir(&presets.join("a.milk")),
+            Some(cache.clone())
+        );
+        // a bare file name given from inside `presets/deep`
+        assert_eq!(find_from(&presets, Path::new("a.milk")), Some(cache));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -6,12 +6,7 @@
 //! of the placeholder. Reading the cache the user's MilkDrop 3 installation ships lets those presets render as they do
 //! in MilkDrop 3 (interoperability); nothing from the cache is stored or shipped by lactea.
 //!
-//! Format (both files are obfuscated with the same 16-byte XOR pad, restarted at the start of every record):
-//! * `shaders3.bin`: an array of 24-byte index records `{ key: u64, kind: u32, offset: u64, size: u32 }`
-//!   (little endian, packed); `kind` is 0 for a pixel shader and 1 for a vertex shader.
-//! * `shaders3.dat`: the bytecode of each record at `offset .. offset + size`.
-//!
-//! A handle `h` is stored under `key = h.rotate_right(17) ^ HANDLE_MIX`.
+//! Both files are obfuscated; the index maps a mix of the handle to a byte range of the data file.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -25,7 +20,6 @@ const RECORD_LEN: usize = 24;
 const HANDLE_MIX: u64 = 0x9E37_19B9_7F4A_7C15;
 const PAD_SEEDS: [u32; 4] = [0xAA32_B193, 0xDA3E_1A26, 0x1E69_F31E, 0x043A_5401];
 
-/// The XOR pad: byte `i` is byte `i % 4` of seed `i % 4`, xored with `i * 0x25`.
 const PAD: [u8; 16] = {
     let mut pad = [0u8; 16];
     let mut i = 0;
@@ -124,7 +118,8 @@ impl fmt::Debug for Md3ShaderCache {
 impl Md3ShaderCache {
     /// Read the index (`shaders3.bin`) and the payloads (`shaders3.dat`). Every record must lie inside `data`; a
     /// later record with the same key replaces an earlier one.
-    pub fn parse(index: &[u8], data: &[u8]) -> Result<Self, Md3CacheError> {
+    pub fn parse(index: &[u8], data: impl Into<Vec<u8>>) -> Result<Self, Md3CacheError> {
+        let data = data.into();
         if !index.len().is_multiple_of(RECORD_LEN) {
             return Err(Md3CacheError::IndexLength(index.len()));
         }
@@ -159,10 +154,7 @@ impl Md3ShaderCache {
                 },
             );
         }
-        Ok(Self {
-            records,
-            data: data.to_vec(),
-        })
+        Ok(Self { records, data })
     }
 
     /// Number of records.
@@ -229,7 +221,7 @@ mod tests {
         ]);
         // obfuscated on disk
         assert_ne!(&data[..4], &warp[..4]);
-        let cache = Md3ShaderCache::parse(&index, &data).unwrap();
+        let cache = Md3ShaderCache::parse(&index, data).unwrap();
         assert_eq!(cache.len(), 2);
         assert_eq!(
             cache.shader(10_660_768_930_612_169_347),
@@ -245,7 +237,7 @@ mod tests {
     #[test]
     fn rejects_truncated_or_out_of_bounds_indexes() {
         assert_eq!(
-            Md3ShaderCache::parse(&[0; 23], &[]).unwrap_err(),
+            Md3ShaderCache::parse(&[0; 23], Vec::new()).unwrap_err(),
             Md3CacheError::IndexLength(23)
         );
         let (index, data) = Md3ShaderCache::build(&[(5, Md3ShaderKind::Pixel, &[1, 2, 3, 4])]);

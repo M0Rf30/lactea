@@ -163,7 +163,8 @@ pub struct EngineConfig {
     pub shader_overrides: HashMap<u64, ShaderOverride>,
     /// The user's own MilkDrop 3 shader cache: the compiled shaders of presets with encrypted shaders are looked up
     /// by their `MD31` / `MD32` handle, decompiled in memory and translated like preset text. Precedence per pass:
-    /// [`EngineConfig::shader_overrides`], then this cache, then the preset's placeholder text. Default: `None`.
+    /// [`EngineConfig::shader_overrides`], then this cache, then the preset's placeholder text. Used only under rules with
+    /// the MD3 shader prelude ([`Compat::MilkDrop3`]). Default: `None`.
     pub md3_shader_cache: Option<std::sync::Arc<Md3ShaderCache>>,
     /// Photosensitivity: the largest change per second of any colour channel of any pixel of the picture written to
     /// the `render` target (full 0..1 range per second; a channel flashing at `f` Hz swings by at most

@@ -354,6 +354,19 @@ fn rejects_what_it_cannot_read() {
 }
 
 #[test]
+fn deep_nesting_is_rejected_before_the_output_grows() {
+    // 100k nested `if_gt` blocks: without a cap the indented text would be quadratic in the input
+    let mut a = Asm::ps3();
+    for _ in 0..100_000 {
+        a.op(41, 1, &[src(TEMP, 0, "x"), src(TEMP, 0, "y")]);
+    }
+    assert!(matches!(
+        decompile_d3d9_ps(&a.bytes(), PassKind::Warp),
+        Err(DecompileError::Malformed(m)) if m.contains("nested")
+    ));
+}
+
+#[test]
 fn every_truncation_or_corruption_is_an_error_not_a_panic() {
     let code = sample_program();
     for len in (0..code.len()).step_by(4) {

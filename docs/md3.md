@@ -1059,6 +1059,10 @@ Direct3D 9 `ps_3_0` bytecode). Lactea reads the user's own copy of those files:
 - C API: `lactea_set_md3_shader_cache(engine, index, index_len, data, data_len)` takes the bytes of the two files;
   both pointers NULL clears the cache; a parse error is `LACTEA_STATUS_INVALID_ARGUMENT` with the last error set.
 
+The cache is consulted only under rules with the MD3 shader prelude (`CompatRules::md3_shader_prelude`:
+`Compat::MilkDrop3`, or `auto` when the preset resolves to it); under projectM or MilkDrop 2 the placeholder runs, as
+the cache shaders need MD3's shader inputs. `fdrender` defaults to projectM, so pass `--compat md3` or `auto`.
+
 Per pass (warp = `MD31`, comp = `MD32`) the source is, in order: a user override for the handle (below), the cache
 record (a pixel shader), the preset's own placeholder text. A record that is not a pixel shader, or that cannot be
 decompiled, adds a warning to `PresetReport::warnings` naming the key, handle and error and falls through to the

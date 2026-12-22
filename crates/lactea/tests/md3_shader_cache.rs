@@ -23,7 +23,7 @@ fn const_color_shader(rgba: [f32; 4]) -> Vec<u8> {
 fn cache(rgba: [f32; 4]) -> Arc<Md3ShaderCache> {
     let code = const_color_shader(rgba);
     let (index, data) = Md3ShaderCache::build(&[(HANDLE, Md3ShaderKind::Pixel, &code[..])]);
-    Arc::new(Md3ShaderCache::parse(&index, &data).unwrap())
+    Arc::new(Md3ShaderCache::parse(&index, data).unwrap())
 }
 
 /// Encrypted comp (`MD32`): the stub paints solid red.
@@ -69,6 +69,16 @@ fn render_centre(
 }
 
 fn run(preset: &str, setup: impl FnOnce(&mut Engine)) -> Option<[u8; 4]> {
+    run_with(Compat::MilkDrop3, preset, setup, |_| {})
+}
+
+/// Build an engine in `compat`, `setup` it, load `preset`, call `after_load`, render and read the centre pixel.
+fn run_with(
+    compat: Compat,
+    preset: &str,
+    setup: impl FnOnce(&mut Engine),
+    after_load: impl FnOnce(&mut Engine),
+) -> Option<[u8; 4]> {
     let Some((device, queue)) = lactea_testutil::gpu() else {
         eprintln!("SKIP: no wgpu adapter");
         return None;
@@ -80,7 +90,7 @@ fn run(preset: &str, setup: impl FnOnce(&mut Engine)) -> Option<[u8; 4]> {
             width: W,
             height: H,
             mesh: [16, 12],
-            compat: Compat::MilkDrop3,
+            compat,
             start_clean: true,
             ..Default::default()
         },
@@ -106,6 +116,7 @@ fn run(preset: &str, setup: impl FnOnce(&mut Engine)) -> Option<[u8; 4]> {
     engine
         .load_preset(preset.as_bytes(), "locked", Transition::Cut)
         .unwrap();
+    after_load(&mut engine);
     Some(render_centre(&device, &queue, &mut engine, &view, &target))
 }
 
@@ -162,5 +173,40 @@ fn warp_cache_replaces_stub() {
     assert!(
         cached[2] > 200 && cached[0] < 50,
         "cache paints blue: {cached:?}"
+    );
+}
+
+#[test]
+fn cache_is_ignored_outside_milkdrop3_rules() {
+    // projectM has no MD3 shader prelude: a cache shader would translate under the wrong rules
+    let Some(px) = run_with(
+        Compat::ProjectM,
+        &comp_preset(),
+        |e| e.set_md3_shader_cache(Some(cache([0.0, 0.0, 1.0, 1.0]))),
+        |_| {},
+    ) else {
+        return;
+    };
+    assert!(px[0] > 200 && px[2] < 50, "stub paints red: {px:?}");
+}
+
+#[test]
+fn comp_effect_edits_the_shader_resolved_at_load() {
+    // the cache is swapped after the load: the injected effect still edits the cache shader that is running
+    let Some(px) = run_with(
+        Compat::MilkDrop3,
+        &comp_preset(),
+        |e| e.set_md3_shader_cache(Some(cache([0.0, 0.0, 1.0, 1.0]))),
+        |e| {
+            e.set_md3_shader_cache(None);
+            assert!(e.inject_comp_effect(lactea::auto_cut::Effect::Invert));
+        },
+    ) else {
+        return;
+    };
+    // inverted blue is yellow; inverted stub red would be cyan
+    assert!(
+        px[0] > 200 && px[1] > 200 && px[2] < 50,
+        "inverted cache shader: {px:?}"
     );
 }

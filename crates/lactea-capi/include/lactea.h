@@ -917,7 +917,7 @@ LacteaStatus lactea_burn_texture_rgba(LacteaEngine *engine,
 
 // Hand the engine the user's own MilkDrop 3 shader cache (the contents of `shaders3.bin` and `shaders3.dat`): presets
 // with encrypted shaders (`MD31` / `MD32`) then run the shaders found there, decrypted and decompiled in memory.
-// Takes effect on the next preset load; a host `ShaderOverride` for the same handle still wins. The bytes are
+// Used only under MilkDrop 3 rules. Takes effect on the next preset load; a host `ShaderOverride` for the same handle still wins. The bytes are
 // parsed before the call returns and the buffers stay the caller's. Both pointers NULL clears the cache.
 //
 // Returns `LACTEA_STATUS_INVALID_ARGUMENT` when only one pointer is NULL or the files do not parse (see

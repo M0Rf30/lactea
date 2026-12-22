@@ -266,6 +266,10 @@ fn parse_ctab(body: &[u8], prog: &mut Program<'_>) -> Result<(), DecompileError>
         Ok(name.to_string())
     };
     let count = u32_at(12)? as usize;
+    // one entry per uniform or sampler: ps_3_0 has 224 float registers and 16 samplers
+    if count > 256 {
+        return malformed(format!("constant table claims {count} entries"));
+    }
     let info = u32_at(16)? as usize;
     for i in 0..count {
         let at = info.saturating_add(i.saturating_mul(20));
@@ -448,7 +452,14 @@ fn declare(params: &[u32], prog: &mut Program<'_>, kind: PassKind) -> Result<(),
                     ));
                 }
             };
-            prog.inputs.insert((d.ty, d.num), init.to_string());
+            if prog
+                .inputs
+                .insert((d.ty, d.num), init.to_string())
+                .is_some()
+            {
+                // two semantics packed into one register (`dcl_texcoord0 v0.xy`, `dcl_texcoord1 v0.zw`)
+                return unsupported(format!("input register {}/{} declared twice", d.ty, d.num));
+            }
         }
         t => return unsupported(format!("declaration of register type {t}")),
     }
@@ -474,6 +485,8 @@ struct Emitter<'p, 'a> {
     loops: usize,
     scratch: usize,
 }
+
+const MAX_DEPTH: usize = 64;
 
 const CMP_OPS: [&str; 7] = ["", ">", "==", ">=", "<", "!=", "<="];
 
@@ -718,8 +731,8 @@ impl Emitter<'_, '_> {
             SamplerDim::Volume => ("tex3D", 3),
             SamplerDim::Cube => ("texCUBE", 3),
         };
-        // projected / biased / lod lookups take the whole coordinate
-        let coord = if func_suffix.is_empty() {
+        // projected / biased / lod lookups take the whole coordinate, gradient lookups the sampler's dimension
+        let coord = if matches!(func_suffix, "" | "grad") {
             self.src_n(s[0], n)?
         } else {
             self.src_n(s[0], 4)?
@@ -833,7 +846,7 @@ impl Emitter<'_, '_> {
                 let v = format!("l{}", self.loops);
                 self.loops += 1;
                 self.line(&format!("for (int {v} = 0; {v} < {count}; {v}++) {{"));
-                self.depth += 1;
+                self.open()?;
             }
             39 | 29 | 43 => self.close()?,
             40 => {
@@ -845,18 +858,18 @@ impl Emitter<'_, '_> {
                     DecompileError::Unsupported(format!("b{} is not a literal", s[0].num))
                 })?;
                 self.line(&format!("if ({b}) {{"));
-                self.depth += 1;
+                self.open()?;
             }
             41 => {
                 let s = self.sources(insn, 2)?;
                 let c = self.compare(insn.control, s[0], s[1])?;
                 self.line(&format!("if ({c}) {{"));
-                self.depth += 1;
+                self.open()?;
             }
             42 => {
                 self.close()?;
                 self.line("else {");
-                self.depth += 1;
+                self.open()?;
             }
             44 => self.line("break;"),
             45 => {
@@ -889,6 +902,16 @@ impl Emitter<'_, '_> {
             95 => self.texld(insn, "lod", 0)?,
             op => return unsupported(format!("opcode {op}")),
         }
+        Ok(())
+    }
+
+    /// Enter a flow-control block. D3D9 nests at most 24 `if`s and 4 loops; the cap keeps hostile bytecode from
+    /// producing output quadratic in its length (every line is indented by the depth).
+    fn open(&mut self) -> Result<(), DecompileError> {
+        if self.depth >= MAX_DEPTH {
+            return malformed(format!("flow control nested deeper than {MAX_DEPTH}"));
+        }
+        self.depth += 1;
         Ok(())
     }
 

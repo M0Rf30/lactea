@@ -5,6 +5,7 @@
 //! `metal`), a WAV reader and, with the `packs` feature, downloadable preset packs ([`packs`]).
 
 pub mod gpu;
+pub mod md3_cache;
 #[cfg(target_vendor = "apple")]
 pub mod metal;
 #[cfg(feature = "packs")]
@@ -16,6 +17,7 @@ pub mod textures;
 pub mod vulkan;
 pub mod wav;
 
+pub use md3_cache::{find_md3_cache_dir, load_md3_cache};
 pub use presets::{
     PlaylistFs, is_preset_file, scan_preset_files, scan_presets, system_preset_dirs,
 };

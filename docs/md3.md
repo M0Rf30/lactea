@@ -26,10 +26,10 @@ Its behaviour was recovered by binary analysis, only to read and render MD3 pres
   here;
 - no MD3 code, binaries, presets or data are in the repository; tests use small hand-written fixtures.
 
-MD3's encrypted shaders (the `MD31` / `MD32` keys) are not shipped: lactea cannot and does not decrypt them.
-A preset that carries one still loads and runs the placeholder shader that stands in for it in the file, unless
-the host registers its own HLSL for the handle (`EngineConfig::shader_overrides`; library, `fdrender` and the app,
-no C API exposure).
+MD3's encrypted shaders (the `MD31` / `MD32` keys) are not shipped. lactea reads the user's own MilkDrop 3 shader
+cache, in memory only: nothing decrypted is written to disk, stored in the repository or shipped. A preset that
+carries one runs the shader from that cache; without a cache (or a usable record) it runs the placeholder shader that
+stands in for it in the file, and a host-registered HLSL for the handle (`EngineConfig::shader_overrides`) beats both.
 
 ## Resources
 
@@ -46,7 +46,7 @@ no C API exposure).
 | Sprites (`[SPRITE1_BEGIN]` blocks, layers 0-4, 11 blend modes, burn, GIF sprites and GIF shader textures) | Supported, see [Sprites](#sprites); no `sprites.ini`, user sprite or webcam layers |
 | Auto hard cuts (`AutoHardCutMode` 1..7) and the MD3 display time | Supported: "Auto hard cuts"; F8 / `--auto-hard-cut` / C API |
 | `.wave` / `.shape` files (single custom wave / shape import and export), MD3 `.milk` writer incl. sprite block | Supported (library / engine API; no app UI) |
-| Encrypted shaders (`MD31` / `MD32`) | The placeholder shader in the file runs unless the host registers its own HLSL for the handle (library, `fdrender`, app; no C API) |
+| Encrypted shaders (`MD31` / `MD32`) | Run from the user's own MilkDrop 3 shader cache (`EngineConfig::md3_shader_cache`, `--md3-cache` / auto-discovery, C `lactea_set_md3_shader_cache`); a host `ShaderOverride` wins; otherwise the placeholder in the file runs |
 
 MD3 pack (`~/M0Rf30/md3-re`, local smoke runs only; `fdrender --compat md3 --texture-dir <pack>/textures`, 30 frames):
 all 331 `.milk` and all 146 `.milk2` render with exit code 0, no shader fallback and no warning (before the MD3 work:
@@ -1028,7 +1028,7 @@ concern and not implemented here: a host should call `import_custom_wave(8, byte
   old-state copy.
 - MD3 writes `FFTAttack` / `FFTDecay` from process globals; here they are the preset's own values.
 - `MD31` / `MD32` handles are passed through verbatim to keep the file loadable by MD3; lactea only uses them to
-  look up a user-supplied shader override (see "Encrypted shaders (MD31 / MD32)").
+  look up a user-supplied shader override or a record of the MD3 shader cache (see "Encrypted shaders (MD31 / MD32)").
 - Under `Compat::ProjectM` only 4 custom slots run (`CompatRules::custom_slots`), so an import into slot >= 4
   edits the preset but draws nothing; hosts that send dropped files to slot 8 need a MilkDrop-family compat.
 
@@ -1041,12 +1041,34 @@ written, such a preset just fades the previous frame.
 
 ### Where the real shaders live
 
-MD3 resolves the handle against its own encrypted shader cache; Lactea does not read, decrypt or ship it. Users can
-supply their own HLSL via the override API below.
+MD3 resolves the handle against its own shader cache, `<MilkDrop3>/cache/shaders3.bin` + `shaders3.dat` (compiled
+Direct3D 9 `ps_3_0` bytecode). Lactea reads the user's own copy of those files:
+
+- `lactea_preset::Md3ShaderCache::parse(index, data)` reads the two files; `shader(handle)` returns the decrypted
+  bytecode of a record in memory. `lactea_hlsl::decompile_d3d9_ps` turns it into preset shader text (see `hlsl.md`),
+  which goes through the normal HLSL translation under `Compat::MilkDrop3`. Nothing decrypted is written, stored or
+  shipped; the cache files stay the user's.
+- Library: `EngineConfig::md3_shader_cache: Option<Arc<Md3ShaderCache>>` (default `None`) and
+  `Engine::set_md3_shader_cache` (next load); `Md3ShaderCache` / `Md3CacheError` are re-exported by `lactea`.
+  `lactea_host::load_md3_cache(dir)` reads a directory, `lactea_host::find_md3_cache_dir(start)` walks up from a
+  preset file or directory to the first `<ancestor>/cache` holding both files (the MilkDrop 3 install layout keeps
+  `presets/` next to `cache/`).
+- `fdrender` and the `lactea` app: `--md3-cache DIR` (an unreadable cache is an error); without it the cache is
+  discovered from the preset path (`fdrender`: `--preset` / `--preset2`; app: `--preset` / `--dir`) and an
+  unreadable one found that way is a warning. The log line is `md3 shader cache: N shaders from DIR`.
+- C API: `lactea_set_md3_shader_cache(engine, index, index_len, data, data_len)` takes the bytes of the two files;
+  both pointers NULL clears the cache; a parse error is `LACTEA_STATUS_INVALID_ARGUMENT` with the last error set.
+
+Per pass (warp = `MD31`, comp = `MD32`) the source is, in order: a user override for the handle (below), the cache
+record (a pixel shader), the preset's own placeholder text. A record that is not a pixel shader, or that cannot be
+decompiled, adds a warning to `PresetReport::warnings` naming the key, handle and error and falls through to the
+placeholder. A cache shader is reported as `ShaderOutcome::User`; if its translation fails the usual
+`ShaderFallback` applies. A `.milk2` half behaves like the override lookup: its own `MD31` / `MD32` handle is
+resolved against the cache.
 
 ### Substituting a shader you own
 
-Lactea renders the stub unless the host supplies HLSL for the handle:
+A host-supplied HLSL for the handle takes precedence over the cache:
 
 - `lactea::ShaderOverride { warp: Option<String>, comp: Option<String> }`: plain `\n`-separated HLSL in the same
   form as preset shader text (`shader_body` ... `{ ... }`), not the `\x01` line form.
@@ -1059,9 +1081,9 @@ Lactea renders the stub unless the host supplies HLSL for the handle:
   (repeatable) read the HLSL from `FILE`.
 
 Only HLSL the user already owns can be supplied this way. The handle is read independent of the stub marker, so an
-override applies whenever the key is present and the pass's `PSVERSION_*` is above 0.
+override (or a cache record) applies whenever the key is present and the pass's `PSVERSION_*` is above 0.
 
-Test: `crates/lactea/tests/encrypted_shader_override.rs` (stub colour, then override colour; skipped without a GPU).
+Tests: `crates/lactea/tests/encrypted_shader_override.rs` (stub colour, then override colour) and `crates/lactea/tests/md3_shader_cache.rs` (stub, cache, override beats cache); skipped without a GPU.
 
 ### `.milk2`
 
@@ -1071,7 +1093,8 @@ in a double preset stays its stub. The `.milk2` header reader (`lactea_preset::m
 Each half is built through the normal load path from its own text, where `Preset::md31_handle` / `md32_handle` read the
 first `MD31=` / `MD32=` line of that half and the override lookup applies. So a half whose own text carries
 `MD31` / `MD32` and a registered handle is substituted (a Lactea extension: MD3 itself does not do it), while such a
-line in the container header outside both halves is read by nothing but `detect_compat` (`EncryptedShaderKey`).
+line in the container header outside both halves is read by nothing but `detect_compat` (`EncryptedShaderKey`), so the
+cache is consulted for a half's handle only.
 
 ## Version history (3.x revisions)
 

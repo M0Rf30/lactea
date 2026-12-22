@@ -75,7 +75,9 @@ pub const VCS_VERSION: &str = env!("LACTEA_VCS_VERSION");
 
 use std::collections::HashMap;
 
-/// User-supplied HLSL for a locked MilkDrop 3 preset (see [`EngineConfig::shader_overrides`]).
+pub use lactea_preset::{Md3CacheError, Md3ShaderCache};
+
+/// User-supplied HLSL for a MilkDrop 3 preset with encrypted shaders (see [`EngineConfig::shader_overrides`]).
 #[derive(Clone, Debug, Default)]
 pub struct ShaderOverride {
     /// Replacement for the warp shader of the preset whose `MD31` handle matches.
@@ -155,9 +157,14 @@ pub struct EngineConfig {
     /// `zoom`). Default: the 13 patterns MD3 enables without a settings file.
     pub md3_transition_patterns: Vec<Md3Pattern>,
     /// Encrypted-shader overrides keyed by the preset's `MD31` / `MD32` handle (`docs/md3.md`, "Encrypted shaders").
-    /// A matching entry replaces the preset's shader text (the placeholder stub). Override text is plain
-    /// `\n`-separated HLSL, not the `\x01` form of preset text. Default: empty.
+    /// A matching entry replaces the preset's shader text (the placeholder stub) and wins over
+    /// [`EngineConfig::md3_shader_cache`]. Override text is plain `\n`-separated HLSL, not the `\x01` form of
+    /// preset text. Default: empty.
     pub shader_overrides: HashMap<u64, ShaderOverride>,
+    /// The user's own MilkDrop 3 shader cache: the compiled shaders of presets with encrypted shaders are looked up
+    /// by their `MD31` / `MD32` handle, decompiled in memory and translated like preset text. Precedence per pass:
+    /// [`EngineConfig::shader_overrides`], then this cache, then the preset's placeholder text. Default: `None`.
+    pub md3_shader_cache: Option<std::sync::Arc<Md3ShaderCache>>,
     /// Photosensitivity: the largest change per second of any colour channel of any pixel of the picture written to
     /// the `render` target (full 0..1 range per second; a channel flashing at `f` Hz swings by at most
     /// `limit / (2 f)`). `None` (default): off. Applied to the final picture, soft cuts and sprites included, and
@@ -192,6 +199,7 @@ impl Default for EngineConfig {
             blend_milk2: true,
             blend_time_user: 1.7,
             shader_overrides: HashMap::new(),
+            md3_shader_cache: None,
             flash_limit: None,
             render_scale: 1.0,
             keep_feedback_on_resize: false,

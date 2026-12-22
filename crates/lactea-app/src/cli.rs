@@ -215,6 +215,11 @@ pub struct Args {
     #[arg(long, value_name = "HANDLE=FILE")]
     pub shader_override_comp: Vec<String>,
 
+    /// MilkDrop 3 shader cache directory (holds shaders3.bin and shaders3.dat): presets with encrypted shaders run the
+    /// shaders found there. Default: `cache` next to the MilkDrop 3 `presets` directory of --preset / --dir, if present.
+    #[arg(long, value_name = "DIR")]
+    pub md3_cache: Option<PathBuf>,
+
     /// Engine: warp mesh cells (both even, at least 2).
     #[arg(long, default_value = "48x36", value_parser = parse_mesh, value_name = "WxH")]
     pub mesh: (u32, u32),

@@ -21,6 +21,7 @@ packs-ureq = ["packs", "dep:ureq"]
 [dependencies]
 lactea = { workspace = true }
 lactea-jpeg = { workspace = true }
+lactea-preset = { workspace = true }
 log = { workspace = true }
 image = { workspace = true, features = ["tga", "bmp"] }
 wgpu = { workspace = true }

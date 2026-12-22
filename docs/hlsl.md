@@ -171,7 +171,16 @@ only static scenes compare pixel for pixel):
   faceted fractal with the same cyan-to-deep-blue palette and framing, morphing differently with time (and `mouse`, which is
   `(-1, -1, 0, 0)` in `fdrender`, an unknown real cursor in the oracle); the exact shape was not compared.
 * A preset with encrypted shaders (`MD31` / `MD32`, e.g. `A story of lasers - Over Water.milk`) is black under Lactea (the placeholder shader
-  runs) while MD3 draws its laser scene: expected, see `md3.md`.
+  runs) while MD3 draws its laser scene: expected without the user's MD3 shader cache, see `md3.md`.
+
+## Compiled shaders (`decompile_d3d9_ps`)
+
+`lactea_hlsl::decompile_d3d9_ps(bytecode, PassKind) -> Result<String, DecompileError>` turns a compiled Direct3D 9
+pixel shader (`ps_2_0` / `ps_2_x` / `ps_3_0`, as found in the user's MilkDrop 3 shader cache) into preset shader text
+(`shader_body { ... }`, `\n` lines, the form of a `ShaderOverride`). The output is a register-level transcription, one
+statement per instruction, naming the uniforms and samplers of the shader's constant table, so it translates under the
+MD3 prelude (`Compat::MilkDrop3`). Predication, relative addressing, subroutines and `ps_1_x` are rejected with
+`DecompileError::Unsupported`. The engine wiring is in `md3.md`, "Encrypted shaders".
 
 ## BeatDrop prelude (`Options { beatdrop: true, .. }`, `Compat::MilkDrop2`)
 

@@ -26,6 +26,7 @@
 #![warn(missing_docs)]
 
 mod ast;
+mod d3dbc;
 mod emit;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -39,6 +40,7 @@ mod wrap;
 use lactea_abi::{PassKind, ShaderInterface, TexDim, TexSource};
 use std::fmt;
 
+pub use d3dbc::{DecompileError, decompile_d3d9_ps};
 pub use iface::rand_slot;
 pub use wrap::{
     beatdrop_wrapped_hlsl, default_comp_shader, default_warp_shader, md2_wrapped_hlsl,

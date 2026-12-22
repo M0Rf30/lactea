@@ -77,19 +77,26 @@ impl Engine {
             .as_deref()
             .filter(|t| !code_to_source(t).trim().is_empty());
         let ps = p.comp_ps_version;
-        // a locked preset's own text is a stub: the HLSL that runs is the host's override (plain `\n` lines)
+        // an encrypted preset's own text is a stub: the HLSL that runs is the host's override or the decompiled MD3
+        // cache shader (plain `\n` lines)
+        let mut scratch = PresetReport::default();
         let override_text = (!slot.loaded.comp_injected)
             .then(|| {
-                p.md32_handle()
-                    .and_then(|h| self.cfg.shader_overrides.get(&h))
-                    .and_then(|o| o.comp.as_deref())
-                    .filter(|t| !t.trim().is_empty())
+                super::encrypted_pass_source(
+                    PassKind::Comp,
+                    p.md32_handle(),
+                    &self.cfg.shader_overrides,
+                    self.cfg.md3_shader_cache.as_deref(),
+                    &mut scratch,
+                )
+                .filter(|t| !t.trim().is_empty())
             })
             .flatten();
         let base_text = match user {
-            _ if override_text.is_some() => {
-                override_text.unwrap_or_default().replace('\n', "\u{1}")
-            }
+            _ if override_text.is_some() => override_text
+                .as_deref()
+                .unwrap_or_default()
+                .replace('\n', "\u{1}"),
             Some(t) if ps >= 2 => t.to_string(),
             _ => default_comp_shader(
                 p.base.gamma_adj,

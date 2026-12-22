@@ -116,6 +116,11 @@ struct Args {
     /// the HLSL in FILE. Repeatable.
     #[arg(long, value_name = "HANDLE=FILE")]
     shader_override_comp: Vec<String>,
+    /// MilkDrop 3 shader cache directory (holds shaders3.bin and shaders3.dat): presets with encrypted shaders (`MD31` /
+    /// `MD32`) run the shaders found there. Default: `cache` next to the preset's MilkDrop 3 `presets` directory, if
+    /// present. Read in memory only; see docs/md3.md, "Encrypted shaders".
+    #[arg(long, value_name = "DIR")]
+    md3_cache: Option<PathBuf>,
     /// second preset: replaced at --switch-frame by a soft cut of --soft-cut seconds
     #[arg(long)]
     preset2: Option<PathBuf>,
@@ -483,6 +488,32 @@ fn run(args: &Args) -> Result<i32> {
         }
     }
 
+    let md3_shader_cache = match &args.md3_cache {
+        Some(dir) => Some((
+            dir.clone(),
+            lactea_host::load_md3_cache(dir).with_context(|| "--md3-cache")?,
+        )),
+        None => [Some(&args.preset), args.preset2.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|p| lactea_host::find_md3_cache_dir(p))
+            .and_then(|dir| match lactea_host::load_md3_cache(&dir) {
+                Ok(c) => Some((dir, c)),
+                Err(e) => {
+                    eprintln!("fdrender: warning: md3 shader cache: {e}");
+                    None
+                }
+            }),
+    }
+    .map(|(dir, c)| {
+        eprintln!(
+            "fdrender: md3 shader cache: {} shaders from {}",
+            c.len(),
+            dir.display()
+        );
+        std::sync::Arc::new(c)
+    });
+
     let gpu = gpu::init()?;
     eprintln!("fdrender: adapter {}", gpu.adapter_name);
     let mut engine = Engine::new(
@@ -504,6 +535,7 @@ fn run(args: &Args) -> Result<i32> {
             auto_hard_cut_mode: args.auto_hard_cut,
             volume_sensitivity: args.volume_sensitivity,
             shader_overrides,
+            md3_shader_cache,
             ..EngineConfig::default()
         },
     )

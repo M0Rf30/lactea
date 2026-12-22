@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-22
+
+### Added
+
+- Run MilkDrop 3 encrypted shaders from the user's shader cache ([#78](https://github.com/M0Rf30/lactea/pull/78))
+
+
 ## [0.3.7] - 2026-12-18
 
 ### Added

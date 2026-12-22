@@ -20,6 +20,7 @@ pub struct EngineOptions {
     /// Initial MD3 `AutoHardCutMode` (0..=7; acts only with `--compat milkdrop3`).
     pub auto_hard_cut_mode: u8,
     pub shader_overrides: std::collections::HashMap<u64, lactea::ShaderOverride>,
+    pub md3_shader_cache: Option<std::sync::Arc<lactea::Md3ShaderCache>>,
 }
 
 pub struct EngineVisualizer {
@@ -69,6 +70,7 @@ impl EngineVisualizer {
             },
             auto_hard_cut_mode: opts.auto_hard_cut_mode,
             shader_overrides: opts.shader_overrides.clone(),
+            md3_shader_cache: opts.md3_shader_cache.clone(),
             flash_limit: opts.flash_limit,
             render_scale: opts.render_scale,
             keep_feedback_on_resize: opts.keep_feedback_on_resize,

@@ -1483,6 +1483,7 @@ dependencies = [
  "image",
  "lactea",
  "lactea-jpeg",
+ "lactea-preset",
  "log",
  "objc2 0.6.5",
  "objc2-metal 0.3.2",

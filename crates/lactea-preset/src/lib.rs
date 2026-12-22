@@ -14,6 +14,7 @@
 
 mod cnum;
 mod detect;
+mod md3_cache;
 mod md3_io;
 pub mod milk2;
 mod scan;
@@ -25,6 +26,9 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 pub use detect::{DetectedCompat, DetectedFamily, Evidence, detect_compat};
+pub use md3_cache::{
+    MD3_CACHE_DATA_FILE, MD3_CACHE_INDEX_FILE, Md3CacheError, Md3ShaderCache, Md3ShaderKind,
+};
 pub use md3_io::{export_shape_file, export_wave_file, import_shape_file, import_wave_file};
 pub use scan::LINEFEED_CONTROL_CHAR;
 pub use sprite::PresetSprite;

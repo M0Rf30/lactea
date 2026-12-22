@@ -279,6 +279,41 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `--md3-cache` (an error when unreadable), else the cache next to the MilkDrop 3 presets of `--preset` / `--dir`
+/// (a warning when unreadable).
+#[cfg(feature = "engine")]
+fn load_md3_shader_cache(
+    args: &Args,
+) -> Result<Option<std::sync::Arc<lactea::Md3ShaderCache>>, String> {
+    let (dir, explicit) = match &args.md3_cache {
+        Some(d) => (d.clone(), true),
+        None => match args
+            .preset
+            .iter()
+            .chain(args.dir.iter())
+            .find_map(|p| lactea_host::find_md3_cache_dir(p))
+        {
+            Some(d) => (d, false),
+            None => return Ok(None),
+        },
+    };
+    match lactea_host::load_md3_cache(&dir) {
+        Ok(c) => {
+            log::info!(
+                "md3 shader cache: {} shaders from {}",
+                c.len(),
+                dir.display()
+            );
+            Ok(Some(std::sync::Arc::new(c)))
+        }
+        Err(e) if explicit => Err(format!("--md3-cache: {e}")),
+        Err(e) => {
+            log::warn!("md3 shader cache: {e}");
+            Ok(None)
+        }
+    }
+}
+
 #[cfg(feature = "engine")]
 fn parse_shader_overrides(
     args: &Args,
@@ -467,6 +502,7 @@ impl App {
                         keep_feedback_on_resize: self.args.keep_feedback_on_resize,
                         auto_hard_cut_mode: self.args.auto_hard_cut,
                         shader_overrides: parse_shader_overrides(&self.args)?,
+                        md3_shader_cache: load_md3_shader_cache(&self.args)?,
                     },
                 )
                 .map(|v| Box::new(v) as Box<dyn Visualizer>)

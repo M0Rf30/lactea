@@ -46,6 +46,8 @@ projectM-equivalent calls (`lactea_push_pcm_i16/u8`, `lactea_set_mesh_size`, `la
 `lactea_reset_textures`, `lactea_burn_texture_rgba`, `lactea_set_log_callback`, `lactea_vcs_version`, ...)
 and their mapping to `projectm_*` are listed in [`parity.md`](../parity.md). The compatibility
 mode is `cfg.compat = LACTEA_COMPAT_{PROJECTM,MILKDROP2,MILKDROP3,AUTO}`.
+`lactea_set_md3_shader_cache` (no projectM equivalent) hands the engine the bytes of the user's MilkDrop 3 shader
+cache for presets with encrypted shaders under the MilkDrop 3 rules; see [`md3.md`](../md3.md).
 
 ## Preset changes
 

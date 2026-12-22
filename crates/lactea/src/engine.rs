@@ -94,6 +94,9 @@ struct Loaded {
     /// The composite text was edited by [`Engine::inject_comp_effect`] from a user override, so
     /// `preset.comp_shader` (not the override) holds the text to edit next.
     comp_injected: bool,
+    /// The text that replaced the encrypted composite placeholder at load (user override or decompiled MD3 cache
+    /// shader, plain `\n` lines); what [`Engine::inject_comp_effect`] edits until `comp_injected`.
+    encrypted_comp: Option<String>,
     /// Frames rendered since the load.
     frames: u64,
     /// MilkDrop 2's `CBlendableFloat` blend state of this preset's base values (MD2-family soft cuts).
@@ -711,6 +714,11 @@ impl Engine {
         self.cfg.shader_overrides.insert(handle, shader);
     }
 
+    /// Set or clear the MilkDrop 3 shader cache ([`EngineConfig::md3_shader_cache`]). Takes effect on the next load.
+    pub fn set_md3_shader_cache(&mut self, cache: Option<std::sync::Arc<crate::Md3ShaderCache>>) {
+        self.cfg.md3_shader_cache = cache;
+    }
+
     /// What [`Engine::prepare_preset`] needs, detached from the engine: `Send`, so a worker thread can prepare the
     /// next preset while the render thread keeps drawing. Reflects the engine's compatibility mode and shader
     /// overrides now; a preset prepared before the mode changes still loads correctly, it just translates again.
@@ -719,6 +727,7 @@ impl Engine {
             compat: self.cfg.compat,
             auto_compat: self.cfg.auto_compat,
             overrides: self.cfg.shader_overrides.clone(),
+            md3_cache: self.cfg.md3_shader_cache.clone(),
         }
     }
 
@@ -1287,7 +1296,7 @@ impl Engine {
         frame_q = pf.q_after_init;
 
         // ---- shaders ----------------------------------------------------------------------
-        let (warp, comp) = self.build_shaders(&preset, &mut report);
+        let (warp, comp, encrypted_comp) = self.build_shaders(&preset, &mut report);
         let warp_iface = warp.as_ref().map(|s| s.interface.clone());
         let comp_iface = comp.as_ref().map(|s| s.interface.clone());
         let (has_warp, has_comp) = Self::install_shaders(renderer, warp, comp, &mut report);
@@ -1345,6 +1354,7 @@ impl Engine {
             has_warp,
             has_comp,
             comp_injected: false,
+            encrypted_comp,
             frames: 0,
             floats: Default::default(),
             start_time: self.last_time.unwrap_or(0.0),
@@ -1383,15 +1393,12 @@ impl Engine {
 
     /// Translate the preset's shaders following the PSVERSION rules of projectM (MilkDrop 2 with
     /// [`crate::Compat::md2_family`]).
-    fn build_shaders(
-        &mut self,
-        p: &Preset,
-        report: &mut PresetReport,
-    ) -> (Option<CompiledShader>, Option<CompiledShader>) {
+    fn build_shaders(&mut self, p: &Preset, report: &mut PresetReport) -> BuiltShaders {
         translate_shaders(
             p,
             self.cfg.compat,
             &self.cfg.shader_overrides,
+            self.cfg.md3_shader_cache.as_deref(),
             &mut self.shader_cache,
             report,
         )
@@ -2780,15 +2787,69 @@ mod shape_images;
 mod user_sprites;
 pub use extras::{DebugImage, TouchType};
 
+/// The text that replaces the placeholder of an encrypted pass (`MD31` warp / `MD32` comp `handle`), plain
+/// `\n`-separated: a user override wins, then the host's MilkDrop 3 cache (decompiled in memory). `None` keeps the
+/// preset's own text; a cache record that cannot be used is reported in `report.warnings` first.
+fn encrypted_pass_source(
+    pass: PassKind,
+    handle: Option<u64>,
+    overrides: &HashMap<u64, ShaderOverride>,
+    cache: Option<&crate::Md3ShaderCache>,
+    report: &mut PresetReport,
+) -> Option<String> {
+    let handle = handle?;
+    let warp = pass == PassKind::Warp;
+    let user = overrides.get(&handle).and_then(|o| {
+        if warp {
+            o.warp.as_ref()
+        } else {
+            o.comp.as_ref()
+        }
+    });
+    if let Some(t) = user {
+        return Some(t.clone());
+    }
+    let key = if warp { "MD31" } else { "MD32" };
+    let (kind, code) = cache?.shader(handle)?;
+    let problem = if kind != lactea_preset::Md3ShaderKind::Pixel {
+        format!("cache record is not a pixel shader ({kind:?})")
+    } else {
+        match lactea_hlsl::decompile_d3d9_ps(&code, pass) {
+            Ok(text) => {
+                log::info!("{key}={handle}: using the {pass:?} shader from the MD3 shader cache");
+                return Some(text);
+            }
+            Err(e) => format!("decompile failed: {e}"),
+        }
+    };
+    let msg =
+        format!("{key}={handle}: MD3 shader cache unusable, keeping the preset's text: {problem}");
+    log::warn!("{msg}");
+    report.warnings.push(msg);
+    None
+}
+
+/// The shaders [`translate_shaders`] built, and the text that replaced an encrypted composite placeholder (a user
+/// override or the decompiled MD3 cache shader, plain `\n` lines) for [`Engine::inject_comp_effect`] to edit later.
+type BuiltShaders = (
+    Option<CompiledShader>,
+    Option<CompiledShader>,
+    Option<String>,
+);
+
 /// Translate a preset's shaders following the PSVERSION rules of projectM (MilkDrop 2 with
 /// [`crate::Compat::md2_family`]). Needs no engine, so a worker thread can warm a [`ShaderCache`].
+///
+/// The MD3 shader cache holds MilkDrop 3 shaders: it is consulted only when the rules use the MD3 shader prelude
+/// (`CompatRules::md3_shader_prelude`); user overrides apply in every mode.
 fn translate_shaders(
     p: &Preset,
     compat: Compat,
     overrides: &HashMap<u64, ShaderOverride>,
+    md3_cache: Option<&crate::Md3ShaderCache>,
     shader_cache: &mut ShaderCache,
     report: &mut PresetReport,
-) -> (Option<CompiledShader>, Option<CompiledShader>) {
+) -> BuiltShaders {
     let md2 = compat.md2_family();
     // projectM lowers float `%` / `fmod` to GLSL `mod` (floor semantics); MD2/HLSL truncates. Its hlslparser also
     // parses, emits asin/acos and prints float literals differently from the D3DX compiler (`projectm_flavor`).
@@ -2798,6 +2859,7 @@ fn translate_shaders(
     let rules = compat.rules();
     opts.d3d9_float_rules = rules.d3d9_float_rules;
     opts.md3 = rules.md3_shader_prelude;
+    let md3_cache = md3_cache.filter(|_| rules.md3_shader_prelude);
     opts.beatdrop = rules.md2_shader_inputs;
     opts.gl_varying_fold = rules.gl_varying_fold;
     opts.reject_include_sampler_redeclaration = rules.reject_include_sampler_redeclaration;
@@ -2815,10 +2877,14 @@ fn translate_shaders(
     // ---- warp ---------------------------------------------------------------------
     let mut warp = None;
     if p.warp_ps_version > 0 {
-        let text = match p.md31_handle().and_then(|h| overrides.get(&h)) {
-            Some(ShaderOverride { warp: Some(w), .. }) => Some(w.clone()),
-            _ => p.warp_shader.as_deref().map(code_to_source),
-        };
+        let text = encrypted_pass_source(
+            PassKind::Warp,
+            p.md31_handle(),
+            overrides,
+            md3_cache,
+            report,
+        )
+        .or_else(|| p.warp_shader.as_deref().map(code_to_source));
         match text.filter(|t| !t.trim().is_empty()) {
             Some(src) => match &*shader_cache.translate(PassKind::Warp, &src, &opts) {
                 Ok(t) => {
@@ -2851,11 +2917,19 @@ fn translate_shaders(
 
     // ---- composite ----------------------------------------------------------------
     let mut comp = None;
+    let mut encrypted_comp = None;
     if p.comp_ps_version > 0 {
-        let text = match p.md32_handle().and_then(|h| overrides.get(&h)) {
-            Some(ShaderOverride { comp: Some(c), .. }) => Some(c.clone()),
-            _ => p.comp_shader.as_deref().map(code_to_source),
-        };
+        encrypted_comp = encrypted_pass_source(
+            PassKind::Comp,
+            p.md32_handle(),
+            overrides,
+            md3_cache,
+            report,
+        )
+        .filter(|t| !t.trim().is_empty());
+        let text = encrypted_comp
+            .clone()
+            .or_else(|| p.comp_shader.as_deref().map(code_to_source));
         let default_src = if md2 {
             default_comp_shader(
                 p.base.gamma_adj,
@@ -2904,7 +2978,7 @@ fn translate_shaders(
             }
         }
     }
-    (warp, comp)
+    (warp, comp, encrypted_comp)
 }
 
 /// The engine settings preset preparation depends on ([`Engine::preparer`]); cheap to clone, `Send`.
@@ -2913,6 +2987,7 @@ pub struct Preparer {
     compat: Compat,
     auto_compat: bool,
     overrides: HashMap<u64, ShaderOverride>,
+    md3_cache: Option<std::sync::Arc<crate::Md3ShaderCache>>,
 }
 
 impl Preparer {
@@ -2935,7 +3010,14 @@ impl Preparer {
             };
             let preset = Preset::parse_with(bytes, flavor)?;
             let mut report = PresetReport::default();
-            translate_shaders(&preset, compat, &self.overrides, &mut shaders, &mut report);
+            translate_shaders(
+                &preset,
+                compat,
+                &self.overrides,
+                self.md3_cache.as_deref(),
+                &mut shaders,
+                &mut report,
+            );
         }
         Ok(PreparedPreset {
             bytes: bytes.to_vec(),

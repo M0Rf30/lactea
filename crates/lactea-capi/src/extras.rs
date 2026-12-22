@@ -66,6 +66,54 @@ pub unsafe extern "C" fn lactea_burn_texture_rgba(
     })
 }
 
+/// Hand the engine the user's own MilkDrop 3 shader cache (the contents of `shaders3.bin` and `shaders3.dat`): presets
+/// with encrypted shaders (`MD31` / `MD32`) then run the shaders found there, decrypted and decompiled in memory.
+/// Used only under MilkDrop 3 rules. Takes effect on the next preset load; a host `ShaderOverride` for the same handle still wins. The bytes are
+/// parsed before the call returns and the buffers stay the caller's. Both pointers NULL clears the cache.
+///
+/// Returns `LACTEA_STATUS_INVALID_ARGUMENT` when only one pointer is NULL or the files do not parse (see
+/// `lactea_last_error`).
+///
+/// # Safety
+/// `engine` valid; `index` / `data` point to `index_len` / `data_len` readable bytes (or are NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lactea_set_md3_shader_cache(
+    engine: *mut LacteaEngine,
+    index: *const u8,
+    index_len: usize,
+    data: *const u8,
+    data_len: usize,
+) -> LacteaStatus {
+    with_engine_mut(engine, |e| {
+        if index.is_null() && data.is_null() {
+            e.engine.set_md3_shader_cache(None);
+            return LacteaStatus::Ok;
+        }
+        if index.is_null() || data.is_null() {
+            return fail(
+                LacteaStatus::InvalidArgument,
+                "index and data must both be NULL or both non-NULL",
+            );
+        }
+        if index_len > isize::MAX as usize || data_len > isize::MAX as usize {
+            return fail(LacteaStatus::InvalidArgument, "buffer size overflows");
+        }
+        let (index, data) = unsafe {
+            (
+                std::slice::from_raw_parts(index, index_len),
+                std::slice::from_raw_parts(data, data_len),
+            )
+        };
+        match lactea::Md3ShaderCache::parse(index, data) {
+            Ok(c) => {
+                e.engine.set_md3_shader_cache(Some(std::sync::Arc::new(c)));
+                LacteaStatus::Ok
+            }
+            Err(err) => fail(LacteaStatus::InvalidArgument, err),
+        }
+    })
+}
+
 /// `projectm_reset_textures`: forgets every decoded texture, rescans the `lactea_set_texture_dir` directory and
 /// resolves the running preset's textures again (call after the files or the texture callback's answers changed).
 ///

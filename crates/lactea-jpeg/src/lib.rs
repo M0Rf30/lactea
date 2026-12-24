@@ -59,6 +59,10 @@ fn err<T>(msg: &'static str) -> Res<T> {
 /// far less than 2 GiB).
 pub const MAX_DECODE_BYTES: u64 = 2 << 30;
 
+/// Most scans one stream may have. Each can touch every pixel for a few bytes of input; encoders write about 10, and at
+/// most 4 for a baseline image.
+const MAX_SCANS: u32 = 100;
+
 /// Element types of the decoder's planes: a zeroed `Vec` that is a `calloc`.
 trait Plane: Clone + Default {
     fn zeroed(n: usize) -> Vec<Self>;
@@ -1145,6 +1149,9 @@ impl<'a> Jpeg<'a> {
         while m != 0xd9 {
             if m == 0xda {
                 scans += 1;
+                if scans > MAX_SCANS {
+                    return err("too many scans");
+                }
                 self.process_scan_header()?;
                 self.parse_entropy_coded_data()?;
                 if self.rd.marker == MARKER_NONE {

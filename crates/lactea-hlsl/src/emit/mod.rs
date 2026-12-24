@@ -74,6 +74,12 @@ pub(crate) struct FnCtx {
     pub is_ps: bool,
 }
 
+/// Deepest translation recursion at which another function or global initializer is entered: `f0` calling `f1` calling
+/// `f2`... (and `a = b; b = c;`...) nests one body in the next, which the parser's per-body limits do not see.
+const MAX_ENTRY_DEPTH: usize = 256;
+/// What entering a body adds to the depth: its stack frames are as large as those of several expressions.
+const ENTRY_DEPTH: usize = 8;
+
 const SCOPE_OPEN: &str = "a function scope is always open while statements are translated";
 
 pub(crate) struct Emitted {
@@ -127,6 +133,8 @@ pub(crate) struct Tr<'a> {
     pub folds: Vec<String>,
     /// Set by [`Tr::limit_loops`]: every loop draws on the per-invocation `g_loop_budget`.
     pub loop_budget: Option<u32>,
+    /// Statements and expressions being translated, across the functions and global initializers they pull in.
+    pub depth: usize,
 }
 
 /// The float type of `t`'s width; a `float1` stays `float1` (it is not the scalar under the D3D9 float rules).
@@ -380,6 +388,7 @@ impl<'a> Tr<'a> {
             fold_roots: HashMap::new(),
             folds: Vec::new(),
             loop_budget: None,
+            depth: 0,
         }
     }
 
@@ -539,15 +548,28 @@ impl<'a> Tr<'a> {
         }
     }
 
+    /// Run `f`, the translation of a function body or global initializer, [`ENTRY_DEPTH`] levels deeper.
+    fn enter<X>(&mut self, f: impl FnOnce(&mut Self) -> R<X>) -> R<X> {
+        if self.depth > MAX_ENTRY_DEPTH {
+            return Err(TranslateError::Unsupported(
+                "functions or global initializers nested too deep".into(),
+            ));
+        }
+        self.depth += ENTRY_DEPTH;
+        let r = f(self);
+        self.depth -= ENTRY_DEPTH;
+        r
+    }
+
     fn emit_global_init(&mut self, wname: &str, ty: &Ty, init: &Expr) -> R<()> {
         let saved = std::mem::take(&mut self.cx);
         self.cx.scopes.push(HashMap::new());
         self.cx.indent = 0;
-        let r = (|| -> R<()> {
-            let v = self.init_value(ty, init)?;
-            self.line(format!("{wname} = {};", v));
+        let r = self.enter(|tr| {
+            let v = tr.init_value(ty, init)?;
+            tr.line(format!("{wname} = {};", v));
             Ok(())
-        })();
+        });
         let lines = std::mem::take(&mut self.cx.lines);
         self.cx = saved;
         r?;
@@ -583,11 +605,11 @@ impl<'a> Tr<'a> {
         if self.cx.is_ps && self.pm_flavor {
             self.undef_nan = undef::nan_vars(self.prog, f, &self.globals);
         }
-        let r = (|| -> R<String> {
+        let r = self.enter(|tr| {
             let mut params = Vec::new();
             let mut prologue = Vec::new();
             for p in &f.params {
-                let pn = self.fresh(&format!("p_{}", p.name));
+                let pn = tr.fresh(&format!("p_{}", p.name));
                 match p.dir {
                     Dir::In => {
                         if matches!(p.ty, Ty::Sampler(_) | Ty::Texture) {
@@ -596,12 +618,12 @@ impl<'a> Tr<'a> {
                             ));
                         }
                         params.push(format!("{pn}: {}", wgsl_ty(&p.ty)));
-                        let ln = self.declare(&p.name, &p.ty);
+                        let ln = tr.declare(&p.name, &p.ty);
                         prologue.push(format!("    var {ln}: {} = {pn};", wgsl_ty(&p.ty)));
                     }
                     Dir::Out | Dir::InOut => {
                         params.push(format!("{pn}: ptr<function, {}>", wgsl_ty(&p.ty)));
-                        self.cx.scopes.last_mut().expect(SCOPE_OPEN).insert(
+                        tr.cx.scopes.last_mut().expect(SCOPE_OPEN).insert(
                             p.name.clone(),
                             Local {
                                 w: pn,
@@ -612,15 +634,15 @@ impl<'a> Tr<'a> {
                     }
                 }
             }
-            self.cx.lines.extend(prologue);
-            self.push_scope();
+            tr.cx.lines.extend(prologue);
+            tr.push_scope();
             for s in &f.body {
-                self.stmt(s)?;
+                tr.stmt(s)?;
             }
-            self.pop_scope();
+            tr.pop_scope();
             if f.ret != Ty::Void && !matches!(f.body.last(), Some(Stmt::Return(_))) {
                 let z = zero_value(&f.ret);
-                self.line(format!("return {z};"));
+                tr.line(format!("return {z};"));
             }
             let ret = if f.ret == Ty::Void {
                 String::new()
@@ -628,13 +650,13 @@ impl<'a> Tr<'a> {
                 format!(" -> {}", wgsl_ty(&f.ret))
             };
             let mut out = format!("fn {wname}({}){ret} {{\n", params.join(", "));
-            for l in &self.cx.lines {
+            for l in &tr.cx.lines {
                 out.push_str(l);
                 out.push('\n');
             }
             out.push_str("}\n");
             Ok(out)
-        })();
+        });
         self.cx = saved;
         if let Some(o) = self
             .fns
@@ -660,8 +682,9 @@ pub(crate) fn zero_value(t: &Ty) -> String {
 impl Tr<'_> {
     /// `Options::max_loop_iterations`: guard the loops unless the shader provably stays within `max` anyway.
     pub fn limit_loops(&mut self, max: Option<u32>) {
-        self.loop_budget =
-            max.filter(|&m| bound::max_iterations(self.prog).is_none_or(|n| n > f64::from(m)));
+        self.loop_budget = max.filter(|&m| {
+            bound::max_iterations(self.prog, self.pm_flavor).is_none_or(|n| n > f64::from(m))
+        });
     }
 
     /// First statements of every iteration of a guarded loop ([`Tr::limit_loops`]): leave the loop once the

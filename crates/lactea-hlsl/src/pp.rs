@@ -23,6 +23,12 @@ fn charge(budget: &mut usize, n: usize) -> Result<(), TranslateError> {
     Ok(())
 }
 
+/// Charge for a copy of `toks`; a name also costs its text, which every copy allocates.
+fn charge_copy(budget: &mut usize, toks: &[Tok]) -> Result<(), TranslateError> {
+    let names: usize = toks.iter().filter_map(Tok::ident).map(str::len).sum();
+    charge(budget, toks.len() + names / 32)
+}
+
 fn hidden(hide: &HideSet, name: &str) -> bool {
     hide.as_ref().is_some_and(|h| h.iter().any(|n| n == name))
 }
@@ -270,8 +276,8 @@ fn expand(
         let hide = union(&tok.hide, &Some(Arc::from([name.clone()])));
         match &m.params {
             None => {
+                charge_copy(budget, &m.body)?;
                 let mut rep: Vec<Tok> = m.body.clone();
-                charge(budget, rep.len())?;
                 add_hide(&mut rep, &hide);
                 if let Some(r) = rep.first_mut() {
                     r.space = tok.space;
@@ -325,16 +331,17 @@ fn expand(
                 let mut rep: Vec<Tok> = Vec::new();
                 for b in &m.body {
                     if let Some(p) = b.ident().and_then(|n| params.iter().position(|q| q == n)) {
+                        charge_copy(budget, &eargs[p])?;
                         let mut a = eargs[p].clone();
                         if let Some(f) = a.first_mut() {
                             f.space = b.space;
                         }
                         rep.extend(a);
                     } else {
+                        charge_copy(budget, std::slice::from_ref(b))?;
                         rep.push(b.clone());
                     }
                 }
-                charge(budget, rep.len())?;
                 add_hide(&mut rep, &hide);
                 let rep = paste(rep)?;
                 for r in rep.into_iter().rev() {

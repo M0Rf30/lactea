@@ -34,16 +34,22 @@ struct Bounds<'a> {
     globals: HashMap<&'a str, Writes>,
     /// Bound of each function's body; `None` = unbounded, also while it is being computed (recursion).
     costs: HashMap<&'a str, Option<f64>>,
+    /// `Options::projectm_flavor`: the emitter rounds float literals to 6 digits.
+    pm_flavor: bool,
+    /// Statements and calls being walked, like `Tr::depth`.
+    depth: usize,
 }
 
 type Vars<'a> = HashMap<&'a str, Writes>;
 
 /// Upper bound on the loop iterations one invocation of `PS` runs, nested loops multiplied; `None` if there is none.
-pub(super) fn max_iterations(prog: &Program) -> Option<f64> {
+pub(super) fn max_iterations(prog: &Program, pm_flavor: bool) -> Option<f64> {
     let mut b = Bounds {
         funcs: HashMap::new(),
         globals: HashMap::new(),
         costs: HashMap::new(),
+        pm_flavor,
+        depth: 0,
     };
     for f in &prog.funcs {
         b.funcs.entry(&f.name).or_default().push(f);
@@ -52,6 +58,7 @@ pub(super) fn max_iterations(prog: &Program) -> Option<f64> {
     for f in &prog.funcs {
         b.scan_func(f, &mut all);
     }
+    let literal = |e| literal(e, pm_flavor);
     for d in &prog.globals {
         let mut w = all.get(d.name.as_str()).copied().unwrap_or_default();
         // without an initializer the value may come from the host (`time`, `q1`)
@@ -63,26 +70,30 @@ pub(super) fn max_iterations(prog: &Program) -> Option<f64> {
         w.unknown |= b.globals.contains_key(d.name.as_str());
         b.globals.insert(&d.name, w);
     }
-    b.call("PS")
+    // `fs_main` runs the initializers before `PS`
+    let inits = b.exprs(prog.globals.iter().filter_map(|d| d.init.as_ref()))?;
+    Some(inits + b.call("PS")?)
 }
 
 fn is_number(t: &Ty) -> bool {
     matches!(t, Ty::Sc(s) if *s != Sc::B)
 }
 
-fn literal(e: &Expr) -> Option<f64> {
+/// The value of a literal as the emitter writes it: an `f32`, of 6 digits with `pm_flavor`.
+fn literal(e: &Expr, pm_flavor: bool) -> Option<f64> {
     let x = match e {
-        Expr::Float(x) => *x,
-        Expr::Int(i) => *i as f64,
-        Expr::Unary(UnOp::Neg, a) => -literal(a)?,
-        Expr::Unary(UnOp::Plus, a) => literal(a)?,
+        Expr::Float(x) if pm_flavor => round_literal_6(*x),
+        Expr::Float(x) => f64::from(*x as f32),
+        Expr::Int(i) => f64::from(*i as f32),
+        Expr::Unary(UnOp::Neg, a) => -literal(a, pm_flavor)?,
+        Expr::Unary(UnOp::Plus, a) => literal(a, pm_flavor)?,
         _ => return None,
     };
     x.is_finite().then_some(x)
 }
 
 /// The constant `e` adds to the variable `name`.
-fn step_of(e: &Expr) -> Option<(&str, f64)> {
+fn step_of(e: &Expr, pm_flavor: bool) -> Option<(&str, f64)> {
     match e {
         Expr::IncDec { inc, e, .. } => match &**e {
             Expr::Ident(n) => Some((n, if *inc { 1.0 } else { -1.0 })),
@@ -90,7 +101,7 @@ fn step_of(e: &Expr) -> Option<(&str, f64)> {
         },
         Expr::Assign(Some(op @ (BinOp::Add | BinOp::Sub)), l, r) => match &**l {
             Expr::Ident(n) => {
-                let x = literal(r)?;
+                let x = literal(r, pm_flavor)?;
                 Some((n, if *op == BinOp::Add { x } else { -x }))
             }
             _ => None,
@@ -149,8 +160,8 @@ fn has_continue(s: &Stmt) -> bool {
 }
 
 /// Whether every iteration of a loop applies a step to `name`.
-fn always_steps(name: &str, body: &Stmt, step: Option<&Expr>) -> bool {
-    let steps = |e: &Expr| step_of(e).is_some_and(|(n, _)| n == name);
+fn always_steps(name: &str, body: &Stmt, step: Option<&Expr>, pm_flavor: bool) -> bool {
+    let steps = |e: &Expr| step_of(e, pm_flavor).is_some_and(|(n, _)| n == name);
     let in_header = step.is_some_and(|e| match e {
         Expr::Comma(v) => v.iter().any(steps),
         e => steps(e),
@@ -163,6 +174,10 @@ fn always_steps(name: &str, body: &Stmt, step: Option<&Expr>) -> bool {
 }
 
 impl<'a> Bounds<'a> {
+    fn literal(&self, e: &Expr) -> Option<f64> {
+        literal(e, self.pm_flavor)
+    }
+
     fn scan_func(&self, f: &'a Func, vars: &mut Vars<'a>) {
         for p in &f.params {
             vars.entry(&p.name).or_default().unknown = true;
@@ -187,7 +202,7 @@ impl<'a> Bounds<'a> {
         for d in decls {
             let w = vars.entry(&d.name).or_default();
             w.int |= d.ty == Ty::Sc(Sc::I);
-            match d.init.as_ref().map_or(Some(0.0), literal) {
+            match d.init.as_ref().map_or(Some(0.0), |e| self.literal(e)) {
                 Some(x) if is_number(&d.ty) => widen(&mut w.consts, x),
                 _ => w.unknown = true,
             }
@@ -198,7 +213,7 @@ impl<'a> Bounds<'a> {
     }
 
     fn scan_expr(&self, e: &'a Expr, vars: &mut Vars<'a>) {
-        if let Some((n, x)) = step_of(e) {
+        if let Some((n, x)) = step_of(e, self.pm_flavor) {
             let w = vars.entry(n).or_default();
             widen(&mut w.steps, x);
             w.fractional_step |= x.fract() != 0.0;
@@ -208,7 +223,7 @@ impl<'a> Bounds<'a> {
             Expr::Assign(op, l, r) => {
                 if let Some(n) = lvalue_base(l) {
                     let w = vars.entry(n).or_default();
-                    match literal(r) {
+                    match self.literal(r) {
                         Some(x) if op.is_none() && matches!(**l, Expr::Ident(_)) => {
                             widen(&mut w.consts, x)
                         }
@@ -246,7 +261,7 @@ impl<'a> Bounds<'a> {
 
     /// The values a loop limit may take.
     fn range(&self, e: &Expr, vars: &Vars) -> Option<Range> {
-        if let Some(x) = literal(e) {
+        if let Some(x) = self.literal(e) {
             return Some((x, x));
         }
         match e {
@@ -261,18 +276,24 @@ impl<'a> Bounds<'a> {
             }
             Expr::Binary(op, a, b) => {
                 let ((al, ah), (bl, bh)) = (self.range(a, vars)?, self.range(b, vars)?);
-                match op {
-                    BinOp::Add => Some((al + bl, ah + bh)),
-                    BinOp::Sub => Some((al - bh, ah - bl)),
+                let (lo, hi) = match op {
+                    BinOp::Add => (al + bl, ah + bh),
+                    BinOp::Sub => (al - bh, ah - bl),
                     BinOp::Mul => {
                         let p = [al * bl, al * bh, ah * bl, ah * bh];
-                        Some((
+                        (
                             p.iter().copied().fold(f64::INFINITY, f64::min),
                             p.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                        ))
+                        )
                     }
-                    _ => None,
-                }
+                    _ => return None,
+                };
+                // the shader rounds to `f32`, and a driver may reorder: the error scales with the largest operand
+                let largest = [al, ah, bl, bh, lo, hi]
+                    .iter()
+                    .fold(0.0f64, |m, x| m.max(x.abs()));
+                let err = largest * 4.0 * f64::from(f32::EPSILON);
+                Some((lo - err, hi + err))
             }
             _ => None,
         }
@@ -312,7 +333,8 @@ impl<'a> Bounds<'a> {
             walk_expr(e, &mut |e| self.scan_expr(e, &mut inside));
         }
         let w = inside.get(name)?;
-        (w.consts.is_none() && !w.unknown && always_steps(name, body, step)).then_some(trips)
+        (w.consts.is_none() && !w.unknown && always_steps(name, body, step, self.pm_flavor))
+            .then_some(trips)
     }
 
     /// `counter` as a local that only moves in direction `dir`, and the steps it needs to pass `limit`.
@@ -348,7 +370,19 @@ impl<'a> Bounds<'a> {
         let Some(fs) = self.funcs.get(name).cloned() else {
             return Some(0.0);
         };
+        if self.depth > MAX_ENTRY_DEPTH {
+            return None;
+        }
         self.costs.insert(name, None);
+        self.depth += ENTRY_DEPTH;
+        let worst = self.worst_body(fs);
+        self.depth -= ENTRY_DEPTH;
+        self.costs.insert(name, worst);
+        worst
+    }
+
+    /// The bound of the most expensive of the overloads `fs`.
+    fn worst_body(&mut self, fs: Vec<&'a Func>) -> Option<f64> {
         let mut worst = 0.0f64;
         for f in fs {
             let mut vars = Vars::new();
@@ -359,7 +393,6 @@ impl<'a> Bounds<'a> {
             }
             worst = worst.max(sum);
         }
-        self.costs.insert(name, Some(worst));
         Some(worst)
     }
 
@@ -376,6 +409,13 @@ impl<'a> Bounds<'a> {
     }
 
     fn stmt(&mut self, s: &'a Stmt, vars: &Vars) -> Option<f64> {
+        self.depth += 1;
+        let n = self.stmt_inner(s, vars);
+        self.depth -= 1;
+        n
+    }
+
+    fn stmt_inner(&mut self, s: &'a Stmt, vars: &Vars) -> Option<f64> {
         match s {
             Stmt::Block(v) => v.iter().map(|s| self.stmt(s, vars)).sum(),
             Stmt::Decl(ds) => self.exprs(ds.iter().filter_map(|d| d.init.as_ref())),

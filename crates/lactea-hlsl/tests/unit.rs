@@ -1044,3 +1044,97 @@ fn indexed_assignment_to_inputs() {
     let src = "shader_body { uv[2] = 1.0; ret = 0; }";
     assert!(translate(PassKind::Comp, src, &Options::default()).is_err());
 }
+
+/// Bodies nest in each other's translation, which the limits within one body do not see. The stack is that of a
+/// Rust thread.
+#[test]
+fn chains_of_functions_and_globals_are_bounded() {
+    let calls = |n: usize, open: &str, close: &str| {
+        let f = |i| format!("float f{i}() {{ return {open}f{}(){close}; }}\n", i + 1);
+        (0..n).map(f).collect::<String>() + &format!("float f{n}() {{ return 1; }}\n")
+    };
+    let globals = |n: usize| {
+        let g = |i| format!("static float g{i} = g{};\n", i + 1);
+        (0..n).map(g).collect::<String>() + &format!("static float g{n} = 1;\n")
+    };
+    let deep = ("(".repeat(100), ")".repeat(100));
+    let sum = " + 1".repeat(500);
+    for src in [
+        body_src(&calls(5000, "", ""), "ret = f0();"),
+        body_src(&calls(5000, "sin(1 + ", ")"), "ret = f0();"),
+        body_src(&calls(200, &deep.0, &deep.1), "ret = f0();"),
+        body_src(&calls(200, "", &sum), "ret = f0();"),
+        body_src(&globals(5000), "ret = g0;"),
+    ] {
+        let e = on_small_stack(2048, move || {
+            match translate(PassKind::Comp, &src, &Options::default()) {
+                Ok(t) => format!("translated {} bytes", t.wgsl.len()),
+                Err(e) => e.to_string(),
+            }
+        });
+        assert!(e.contains("nested too deep"), "{e}");
+    }
+    for src in [
+        body_src(&calls(20, "", ""), "ret = f0();"),
+        body_src(&globals(20), "ret = g0;"),
+    ] {
+        let t = translate(PassKind::Comp, &src, &Options::default()).unwrap();
+        naga_validate(&t.wgsl).unwrap();
+    }
+}
+
+#[test]
+fn array_dimensions_are_bounded() {
+    for dims in ["[1]".repeat(100_000), "[4096][4096]".into()] {
+        let e = translate_err(
+            body_src(&format!("static float a{dims};"), "ret = 1;"),
+            Options::default(),
+        );
+        assert!(e.contains("array with more than"), "{e}");
+    }
+    let src = body_src("static float a[4][8];", "ret = a[1][2];");
+    translate(PassKind::Comp, &src, &Options::default()).unwrap();
+}
+
+#[test]
+fn macro_copies_are_charged_before_they_are_made() {
+    // 6000 arguments tokens copied 6000 times
+    let args = format!("#define F(a) {}\n", "a ".repeat(6000));
+    let src = body_src(&args, &format!("F({}) ret = 1;", "x ".repeat(6000)));
+    let e = translate_err(src, Options::default());
+    assert!(e.contains("macro expansion too large"), "{e}");
+    // each level doubles the name
+    let name = format!("{}x{}", "D(".repeat(32), ")".repeat(32));
+    let src = body_src(
+        "#define D(a) a##a",
+        &format!("float {name} = 1; ret = {name};"),
+    );
+    let e = translate_err(src, Options::default());
+    assert!(e.contains("too long") || e.contains("invalid token"), "{e}");
+}
+
+/// A value used twice is written twice: folds are dropped when their text would explode, the shader still translates.
+#[test]
+fn varying_folds_of_reused_values_are_bounded() {
+    let small = folded(
+        PassKind::Comp,
+        &format!("float a = time; {} ret = uv.x + a;", "a += a; ".repeat(4)),
+    );
+    assert_eq!(small.folds.len(), 1);
+    for body in [
+        format!("float a = time; {} ret = uv.x + a;", "a += a; ".repeat(60)),
+        format!(
+            "float a = uv.x + time; {} ret = a;",
+            "a = a + a; ".repeat(60)
+        ),
+        format!(
+            "float a = time; {} ret = uv.x + a;",
+            "a += 1; ".repeat(5000)
+        ),
+        format!("float a = uv.x; {} ret = a;", "a = a + time; ".repeat(5000)),
+    ] {
+        let t = on_small_stack(2048, move || folded(PassKind::Comp, &body));
+        assert!(t.folds.is_empty());
+        assert!(!t.wgsl.contains("g_fold"));
+    }
+}

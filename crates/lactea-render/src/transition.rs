@@ -19,8 +19,6 @@
 //! The renderer only consumes the finished images; choosing the shader and the four static random
 //! integers (deterministically from the run seed) is the engine's job.
 
-use wgpu::util::DeviceExt;
-
 /// The six built-in transition shaders, in projectM's `TransitionShaderManager` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TransitionKind {
@@ -550,13 +548,12 @@ impl TransitionBlender {
             time_params: [p.time as f32, p.time_delta as f32, 0.0, 0.0],
             rand_static: p.rand_static,
         };
-        let buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("transition uniforms"),
-                contents: bytemuck::bytes_of(&u),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let buf = crate::renderer::buffer_init(
+            &self.device,
+            "transition uniforms",
+            &[u],
+            wgpu::BufferUsages::UNIFORM,
+        );
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("transition"),
             layout: &self.bgl,

@@ -13,7 +13,9 @@ load or runs degraded.
 | Stack (expressions) | expression tree depth | 64 levels, 256 under MilkDrop 3 | `lactea_eel::Context::set_max_depth` |
 | CPU (expressions) | `loop()` / `while()` iterations per frame, shared by a preset's code; `memcpy` / `memset` count one per 64 cells | 4,194,304 | `EngineConfig::loop_budget` |
 | Memory (expressions) | `megabuf` / `gmegabuf` bytes per preset | 64 MiB | `EngineConfig::memory_budget` |
+| Memory (custom shapes) | polygon sides per frame, all shapes and instances together; the rest is not drawn | 524,288 | `lactea_render::geom::MAX_SHAPE_SIDES_PER_FRAME` |
 | GPU (shaders) | loop iterations per shader invocation, shared by its loops | 65,536 | `EngineConfig::shader_loop_budget` |
+| CPU (images) | scans of one JPEG | 100 | `lactea-jpeg` |
 | Memory (images) | bytes one decode may allocate | JPEG 2 GiB, GIF 256 MiB; `lactea-host` 512 MiB (GIF 256 MiB) | `lactea_jpeg::decode_rgba_with_limit`, `lactea::decode_gif_with_limit`, `DirTextures::with_decode_limit` |
 
 ## How each limit was sized

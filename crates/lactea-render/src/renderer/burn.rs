@@ -4,7 +4,6 @@
 //! `ProjectM::BurnInTexture`: one textured quad copied into the image the next warp samples.
 
 use super::*;
-use wgpu::util::DeviceExt;
 
 const SRC: &str = r#"
 @group(0) @binding(0) var tex: texture_2d<f32>;
@@ -138,13 +137,12 @@ impl Renderer {
             .burn
             .get_or_init(|| BurnPipe::new(&self.device, &self.pipes.bgl_tex));
         let verts = quad((self.cfg.width, self.cfg.height), rect);
-        let buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("burn verts"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+        let buf = buffer_init(
+            &self.device,
+            "burn verts",
+            &verts,
+            wgpu::BufferUsages::VERTEX,
+        );
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("burn"),
             layout: &self.pipes.bgl_tex,

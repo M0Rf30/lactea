@@ -11,7 +11,6 @@
 
 use crate::config::RenderError;
 use crate::shaders;
-use wgpu::util::DeviceExt;
 
 /// Format of the shown-frame images: ten bits per channel, so steps of a fraction of an 8-bit level survive.
 pub const FLASH_STATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
@@ -204,13 +203,12 @@ impl FlashLimiter {
         }
         let next = 1 - self.shown;
         let params = [max_step, 0.0, 0.0, 0.0f32];
-        let ub = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("flash limit"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let ub = crate::renderer::buffer_init(
+            &self.device,
+            "flash limit",
+            &params,
+            wgpu::BufferUsages::UNIFORM,
+        );
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("flash limit"),
             layout: &self.bgl,

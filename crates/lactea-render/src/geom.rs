@@ -918,6 +918,23 @@ pub fn shape_geometry_into(
     g.sides = sides;
 }
 
+/// Most polygon sides all custom shapes of one frame draw together. MilkDrop 2's and projectM's largest preset (4 shapes
+/// of 1024 instances with 100 sides) needs 409,600; MilkDrop 3's 16 shapes with 500 sides would come to 8 million, over
+/// 2 GB of vertices.
+pub const MAX_SHAPE_SIDES_PER_FRAME: usize = 1 << 19;
+
+/// The leading `shapes` whose sides (clamped to `max_sides`) fit [`MAX_SHAPE_SIDES_PER_FRAME`]: the rest is not drawn.
+pub fn shapes_in_budget(shapes: &[ShapeInstance], max_sides: i32) -> &[ShapeInstance] {
+    let mut left = MAX_SHAPE_SIDES_PER_FRAME;
+    let over = shapes.iter().position(|s| {
+        let sides = s.sides.clamp(3, max_sides.max(3)) as usize;
+        let fits = sides <= left;
+        left = left.saturating_sub(sides);
+        !fits
+    });
+    &shapes[..over.unwrap_or(shapes.len())]
+}
+
 /// Darken-center triangle fan (clip space), colours: centre alpha 3/32, rim 0, written into `out` (cleared first).
 pub fn darken_center_triangles(out: &mut Vec<WfVertex>, aspect_y: f32, rules: &CompatRules) {
     let hs = 0.05f32;
@@ -1427,6 +1444,24 @@ mod tests {
         assert!(g.uv.is_empty());
         shape_geometry_into(&mut g, &small, 0.75, 0.75, 100, true);
         assert_eq!(g.uv, want.uv);
+    }
+
+    #[test]
+    fn shapes_beyond_the_frame_budget_are_not_drawn() {
+        let shapes = |n, sides| {
+            vec![
+                ShapeInstance {
+                    sides,
+                    ..Default::default()
+                };
+                n
+            ]
+        };
+        // the largest MilkDrop 2 / projectM preset is drawn whole, `sides` beyond the mode's limit included
+        assert_eq!(shapes_in_budget(&shapes(4096, i32::MAX), 100).len(), 4096);
+        // the largest MilkDrop 3 one is cut
+        let n = shapes_in_budget(&shapes(16 * 1024, 500), 500).len();
+        assert_eq!(n, MAX_SHAPE_SIDES_PER_FRAME / 500);
     }
 
     /// MilkDrop 3 (`max_shape_sides` 500): `sides` is `clamp(int(sides), 3, 500)`, the fan has `sides + 2` vertices.

@@ -26,7 +26,6 @@ use lactea_abi::{
     NoiseTex, PassKind, PassUniforms, ShaderInterface, TexDim, TexSource,
 };
 use std::collections::HashMap;
-use wgpu::util::DeviceExt;
 
 mod burn;
 mod fixed;
@@ -55,6 +54,10 @@ struct Tex {
     w: u32,
     h: u32,
 }
+
+/// The built-in noise textures (in [`noise::ALL_NOISE`] order) with and without `CompatRules::noisevol_row_stride`,
+/// generated when a renderer first needs them and shared by all its siblings.
+type NoiseSets = [std::sync::OnceLock<Vec<Tex>>; 2];
 
 fn create_target(device: &wgpu::Device, w: u32, h: u32, label: &str) -> Tex {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -356,26 +359,29 @@ fn check_frames(
     Ok(())
 }
 
-fn buffer_init<T: bytemuck::Pod>(
+/// A buffer holding `data`; the only way this crate creates one with contents.
+pub(crate) fn buffer_init<T: bytemuck::Pod>(
     device: &wgpu::Device,
     label: &str,
     data: &[T],
     usage: wgpu::BufferUsages,
 ) -> wgpu::Buffer {
     let bytes: &[u8] = bytemuck::cast_slice(data);
-    if bytes.is_empty() {
-        // zero-sized buffers are awkward; hand out a 16-byte dummy
-        return device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: &[0u8; 16],
-            usage,
-        });
-    }
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    // zero-sized buffers are awkward; hand out a 16-byte dummy
+    let bytes = if bytes.is_empty() { &[0; 16] } else { bytes };
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        contents: bytes,
+        size: (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
         usage,
-    })
+        mapped_at_creation: true,
+    });
+    // a lost device maps nothing, where wgpu's own `create_buffer_init` panics
+    if let Ok(mut view) = buffer.slice(..).get_mapped_range_mut() {
+        view.slice(..bytes.len()).copy_from_slice(bytes);
+        drop(view);
+        buffer.unmap();
+    }
+    buffer
 }
 
 /// Elements two neighbouring chunks of a [`Chunked`] upload share, so that a primitive (at most 3 vertices) lies wholly
@@ -383,7 +389,7 @@ fn buffer_init<T: bytemuck::Pod>(
 const CHUNK_OVERLAP: u64 = 6;
 
 /// One frame's vertex (or instance) data uploaded as buffers of at most `max_bytes` each (the device's
-/// `max_buffer_size`): a larger buffer is invalid and `create_buffer_init` panics on it. Chunk `k` holds elements
+/// `max_buffer_size`): a larger buffer is invalid. Chunk `k` holds elements
 /// `k * stride .. k * stride + stride + CHUNK_OVERLAP`; [`chunk_pieces`] splits a draw over the chunks.
 struct Chunked {
     bufs: Vec<Uploaded>,
@@ -1022,6 +1028,9 @@ pub struct Renderer {
     final_tex: Tex,
     blur: Vec<Tex>,
     noise: Vec<Tex>,
+    noise_sets: std::sync::Arc<NoiseSets>,
+    /// `noise` was replaced from outside ([`Renderer::inject_noise`]): siblings of any mode take it over.
+    noise_injected: bool,
     user_tex: HashMap<String, UserTex>,
     /// MD3 sprite images by id ([`Renderer::set_sprite_image`]).
     sprite_images: HashMap<u32, SpriteImage>,
@@ -1091,6 +1100,7 @@ impl Renderer {
         } else {
             upload_2d(&self.device, &self.queue, size, size, data, true, "noise")
         };
+        self.noise_injected = true;
         Ok(())
     }
 
@@ -1192,7 +1202,15 @@ impl Renderer {
         let pipes = std::sync::Arc::new(Pipelines::new(device, cfg.output_format));
         let out_size = (cfg.width, cfg.height);
         Ok(Self::assemble(
-            device, queue, cfg, out_size, 1.0, geom, pipes, None,
+            device,
+            queue,
+            cfg,
+            out_size,
+            1.0,
+            geom,
+            pipes,
+            Default::default(),
+            None,
         ))
     }
 
@@ -1205,7 +1223,7 @@ impl Renderer {
     }
 
     /// [`Renderer::sibling`] that follows another compatibility mode: same size, mesh, stroke setting, shared
-    /// pipelines and noise (neither depends on the mode), but its own images, shaders and textures, and the rules of
+    /// pipelines and noise (generated once per variant: projectM's volumes differ, `noisevol_row_stride`), but its own images, shaders and textures, and the rules of
     /// `compat`. What the engine builds into when an automatically selected mode changes.
     pub fn sibling_with_compat(&self, compat: Compat) -> Self {
         let mut cfg = self.cfg.clone();
@@ -1218,7 +1236,8 @@ impl Renderer {
             self.render_scale,
             self.geom.clone(),
             std::sync::Arc::clone(&self.pipes),
-            Some(self.noise.clone()),
+            std::sync::Arc::clone(&self.noise_sets),
+            self.noise_injected.then(|| self.noise.clone()),
         );
         #[cfg(feature = "diagnostics")]
         {
@@ -1239,7 +1258,8 @@ impl Renderer {
         render_scale: f32,
         geom: MeshGeometry,
         pipes: std::sync::Arc<Pipelines>,
-        shared_noise: Option<Vec<Tex>>,
+        noise_sets: std::sync::Arc<NoiseSets>,
+        injected_noise: Option<Vec<Tex>>,
     ) -> Self {
         let rules = cfg.compat.rules();
 
@@ -1257,23 +1277,25 @@ impl Renderer {
             .collect();
 
         let rng = Rng::new(cfg.seed);
-        let noise_tex = match shared_noise {
-            Some(n) => n,
-            None => {
+        let noise_injected = injected_noise.is_some();
+        let noise = injected_noise.unwrap_or_else(|| {
+            let generate = || {
                 let mut noise_rng = rng.fork(0x6E6F_6973);
-                let mut noise_tex = Vec::new();
-                for t in noise::ALL_NOISE {
+                let texture = |t| {
                     let data = noise::generate(t, &mut noise_rng, &rules);
                     let (size, _, vol) = noise::noise_spec(t);
-                    noise_tex.push(if vol {
+                    if vol {
                         upload_3d(device, queue, size, &data, "noise_vol")
                     } else {
                         upload_2d(device, queue, size, size, &data, true, "noise")
-                    });
-                }
-                noise_tex
-            }
-        };
+                    }
+                };
+                noise::ALL_NOISE.map(texture).to_vec()
+            };
+            noise_sets[usize::from(rules.noisevol_row_stride)]
+                .get_or_init(generate)
+                .clone()
+        });
         let rot = RotParams::randomize(&mut rng.fork(0x7072_6573));
         let dummy_2d = upload_2d(device, queue, 1, 1, &[0, 0, 0, 255], false, "dummy2d");
         let dummy_3d = upload_3d(device, queue, 1, &[0, 0, 0, 255], "dummy3d");
@@ -1312,7 +1334,9 @@ impl Renderer {
             warped,
             final_tex,
             blur,
-            noise: noise_tex,
+            noise,
+            noise_sets,
+            noise_injected,
             user_tex: HashMap::new(),
             sprite_images: HashMap::new(),
             anim_time: 0.0,

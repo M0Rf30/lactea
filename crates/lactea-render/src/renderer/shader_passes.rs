@@ -353,6 +353,25 @@ mod tests {
         assert_eq!(kept(&r), 4);
     }
 
+    /// projectM's noise volumes differ from MilkDrop 2's: a sibling in another mode must not sample this mode's.
+    #[test]
+    fn siblings_share_the_noise_of_their_mode() {
+        let (device, queue) = lactea_testutil::gpu_or_skip!();
+        let cfg = |compat| RenderConfig {
+            width: 32,
+            height: 32,
+            compat,
+            ..Default::default()
+        };
+        let volume = |r: &Renderer| r.noise[NoiseTex::VolHq.index()].texture.clone();
+        let pm = Renderer::new(&device, &queue, cfg(Compat::ProjectM)).unwrap();
+        let md2 = pm.sibling_with_compat(Compat::MilkDrop2);
+        assert!(volume(&md2) != volume(&pm));
+        // back in the first mode, and between modes with the same volumes, nothing is generated again
+        assert!(volume(&md2.sibling_with_compat(Compat::ProjectM)) == volume(&pm));
+        assert!(volume(&md2.sibling_with_compat(Compat::MilkDrop3)) == volume(&md2));
+    }
+
     #[test]
     fn only_the_passes_used_last_are_kept() {
         let (device, queue) = lactea_testutil::gpu_or_skip!();

@@ -10,7 +10,6 @@
 //! only turns a [`SpriteDraw`] into pixels.
 
 use std::collections::HashMap;
-use wgpu::util::DeviceExt;
 
 /// Number of blend modes (`0..=10`).
 pub const SPRITE_MODES: usize = 11;
@@ -355,11 +354,12 @@ impl SpritePipes {
         if groups.is_empty() {
             return;
         }
-        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sprite verts"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let buf = crate::renderer::buffer_init(
+            device,
+            "sprite verts",
+            &verts,
+            wgpu::BufferUsages::VERTEX,
+        );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sprites"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

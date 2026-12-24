@@ -34,7 +34,10 @@ if [ ! -f "$SRC/CMakeLists.txt" ]; then
 fi
 HEAD_SHA=$(git -C "$SRC" rev-parse HEAD)
 if [ "$HEAD_SHA" != "$SHA" ]; then
-  echo "[oracle] WARNING: $SRC is at $HEAD_SHA, oracle/PROJECTM_COMMIT says $SHA" >&2
+  # refrender stamps the pinned commit into every dump, so nothing else may be built under its name
+  echo "[oracle] ERROR: $SRC is at $HEAD_SHA, oracle/PROJECTM_COMMIT says $SHA" >&2
+  echo "[oracle] remove that checkout to have it cloned again, or check out the pinned commit and its submodules" >&2
+  exit 1
 fi
 
 # ---- 2. patches (skipped when the stamp matches) -------------------------------------------

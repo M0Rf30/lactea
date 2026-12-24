@@ -96,17 +96,27 @@ echo "rendered in $(( $(date +%s) - t0 )) s"
 
 # fdcompare corpus: compare only the presets we rendered (--filter takes one substring, so with
 # a FILTER pass it through; otherwise the whole set).
+failed=0
 for mode in free step; do
   cand="$FD"; [ $mode = step ] && cand="$STEP"
   mkdir -p "$REPORT/$mode"
   args=(corpus "$REF" "$cand" --out "$REPORT/$mode" --gate "$GATE")
   [ -n "$FILTER" ] && args+=(--filter "$FILTER")
-  [ -f "$REPORT/$mode/corpus.json" ] && cp "$REPORT/$mode/corpus.json" "$REPORT/$mode/corpus.prev.json" 2>/dev/null || true
+  # moved, not copied: the summary below must not find the previous run's report when this one fails
+  if [ -f "$REPORT/$mode/corpus.json" ]; then
+    mv -f "$REPORT/$mode/corpus.json" "$REPORT/$mode/corpus.prev.json"
+  fi
   set +e
   "$FDCOMPARE" "${args[@]}" >"$REPORT/$mode/stdout.txt" 2>"$REPORT/$mode/stderr.txt"
   rc=$?
   set -e
   echo "fdcompare $mode: exit $rc -> $REPORT/$mode/index.html"
+  # 0 all pass, 1 some below the gate; anything else compared nothing
+  if [ $rc -gt 1 ]; then
+    tail -n 3 "$REPORT/$mode/stderr.txt" >&2
+    failed=1
+  fi
 done
 
-python3 "$ROOT/scripts/fidelity_summary.py" "$REPORT" || true
+python3 "$ROOT/scripts/fidelity_summary.py" "$REPORT" || failed=1
+exit $failed

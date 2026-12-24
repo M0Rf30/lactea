@@ -235,5 +235,5 @@ jobs:
         run: shellcheck -S error scripts/*.sh oracle/*.sh examples/web/build.sh
       - name: python compile
         run: python3 -m py_compile scripts/*.py oracle/*.py fixtures/audio/gen_audio.py
-      - name: preset bundle script
-        run: python3 -m unittest discover -s scripts -p 'test_preset_bundle.py' -v
+      - name: script tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v

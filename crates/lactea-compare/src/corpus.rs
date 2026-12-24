@@ -396,7 +396,9 @@ pub fn run_corpus(
     };
     if let Some(bp) = &opts.baseline {
         let text = std::fs::read_to_string(bp).map_err(|e| Error::io(bp, e))?;
-        let base: CorpusReport = serde_json::from_str(&text).map_err(|e| Error::fmt(bp, e))?;
+        let mut base: CorpusReport = serde_json::from_str(&text).map_err(|e| Error::fmt(bp, e))?;
+        // a preset this run did not select has not disappeared
+        base.entries.retain(|e| keep(&e.preset));
         rep.baseline = Some(bp.display().to_string());
         rep.regressions = find_regressions(&base, &rep, opts.regress_psnr_db, opts.regress_ssim);
     }
@@ -429,17 +431,17 @@ pub fn find_regressions(
             }
             continue;
         };
-        if b.status == Status::Pass
-            && matches!(
-                c.status,
-                Status::Error | Status::MissingCand | Status::MissingRef
-            )
+        let broken = matches!(c.status, Status::Error | Status::MissingCand);
+        // a preset that failed its gate still rendered: not rendering at all is worse
+        if (b.status == Status::Pass && (broken || c.status == Status::MissingRef))
+            || (b.status == Status::Fail && broken)
         {
             push(
                 &b.preset,
                 None,
                 format!(
-                    "pass -> {}{}",
+                    "{} -> {}{}",
+                    b.status.as_str(),
                     c.status.as_str(),
                     c.error
                         .as_deref()
@@ -905,5 +907,25 @@ mod tests {
         // `only_ref` was never passing so is not a regression
         assert!(rep2.regressions.iter().all(|g| g.preset != "only_ref"));
         assert!(render_table(&rep2, 100, false).contains("REGRESSION"));
+
+        // a failing preset that no longer renders got worse
+        let c3 = td.path().join("c3");
+        write_preset(&c3, "a b/good", 4, 0);
+        let rep3 = run_corpus(&r, &c3, &td.path().join("out3"), &opts2).unwrap();
+        assert!(
+            rep3.regressions
+                .iter()
+                .any(|g| g.preset == "bad" && g.reason.starts_with("fail -> ")),
+            "{:?}",
+            rep3.regressions
+        );
+
+        // a filtered run is compared with the presets it selected only
+        let filtered = CorpusOptions {
+            filter: Some("bad".into()),
+            ..opts2
+        };
+        let rep4 = run_corpus(&r, &c, &td.path().join("out4"), &filtered).unwrap();
+        assert!(rep4.regressions.is_empty(), "{:?}", rep4.regressions);
     }
 }

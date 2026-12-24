@@ -211,7 +211,8 @@ typedef void (*LacteaPlaylistSwitchFailedFn)(const char *preset_filename,
 
 // Loads the preset at `index` yourself (`projectm_playlist_preset_load_event`): return `true` when
 // handled (the playlist then does nothing else and raises no switched event), `false` to let it
-// load the file.
+// load the file. It must not use the playlist (such a call does nothing and sets `lactea_last_error`); it may use
+// the engine, whose callbacks then run once the playlist call has finished its work.
 typedef bool (*LacteaPlaylistLoadFn)(uint32_t index,
                                      const char *filename,
                                      bool hard_cut,

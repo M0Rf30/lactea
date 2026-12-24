@@ -794,7 +794,7 @@ impl Engine {
         name: &str,
         transition: Transition,
     ) -> Result<PresetReport, EngineError> {
-        let result = self.load_preset_inner(bytes, name, transition);
+        let result = self.load_preset_inner(bytes, name, transition.bounded());
         if let Err(e) = &result {
             log::error!("preset '{name}' failed to load: {e}");
             self.on_switch_failed
@@ -1083,12 +1083,7 @@ impl Engine {
     /// `ProjectM::StartPresetTransition`.
     fn commit(&mut self, mut slot: Slot, transition: Transition) {
         let soft = match transition {
-            // NaN/inf/non-positive durations would never end (or never start) a blend: cut instead
-            Transition::Soft { seconds }
-                if self.active.is_some() && seconds.is_finite() && seconds > 0.0 =>
-            {
-                Some(seconds)
-            }
+            Transition::Soft { seconds } if self.active.is_some() && seconds > 0.0 => Some(seconds),
             _ => None,
         };
         // already in a transition: complete it immediately

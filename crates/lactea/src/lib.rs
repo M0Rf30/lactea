@@ -267,12 +267,27 @@ pub struct FrameClock {
 pub enum Transition {
     /// Immediately (projectM hard cut).
     Cut,
-    /// Blend old and new preset over `seconds` (projectM's default soft cut is 3 s). A
-    /// non-positive duration behaves like a cut one frame later.
+    /// Blend old and new preset over `seconds` (projectM's default soft cut is 3 s), at most
+    /// [`Transition::MAX_SECONDS`]. A duration that is not positive and finite is a cut.
     Soft {
         /// Blend duration in seconds.
         seconds: f64,
     },
+}
+
+impl Transition {
+    /// Longest soft cut: a day. Both presets render until a blend ends.
+    pub const MAX_SECONDS: f64 = 86_400.0;
+
+    /// The transition the engine runs: a blend always ends.
+    fn bounded(self) -> Self {
+        match self {
+            Self::Soft { seconds } if seconds.is_finite() && seconds > 0.0 => Self::Soft {
+                seconds: seconds.min(Self::MAX_SECONDS),
+            },
+            _ => Self::Cut,
+        }
+    }
 }
 
 /// The soft cut in progress ([`Engine::transition_info`]).

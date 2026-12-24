@@ -159,6 +159,21 @@ fn state_var(e: &Engine, name: &str) -> f64 {
         .unwrap_or_else(|| panic!("no variable {name}"))
 }
 
+/// A blend that never ends would keep both presets running with the old one on screen.
+#[test]
+fn an_endless_soft_cut_is_a_cut() {
+    for seconds in [f64::INFINITY, f64::NAN, -1.0] {
+        let mut r = rig!(1);
+        let load = |r: &mut Rig, p: &str, t| {
+            r.engine.load_preset(p.as_bytes(), "p", t).unwrap();
+        };
+        load(&mut r, &solid(1.0, 0.0, 0.0), Transition::Cut);
+        r.run_to(2);
+        load(&mut r, &solid(0.0, 1.0, 0.0), Transition::Soft { seconds });
+        assert_eq!(centre(&r.step()), [0, 255, 0], "{seconds}");
+    }
+}
+
 /// `CosineInterp` (`0.5 - 0.5 cos(pi x)`).
 #[allow(clippy::approx_constant, clippy::excessive_precision)] // MD2's own rounded pi
 fn cosine(p: f32) -> f32 {

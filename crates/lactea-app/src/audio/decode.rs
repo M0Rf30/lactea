@@ -14,6 +14,10 @@ use symphonia::core::meta::MetadataOptions;
 
 use super::to_stereo;
 
+/// Sample rates that are played. A header can claim any: 0 divides by zero, and the resampler's filter grows with a
+/// high rate, its output with a low one.
+const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 1_000..=6_144_000;
+
 pub struct AudioDecoder {
     path: PathBuf,
     format: Box<dyn FormatReader>,
@@ -51,6 +55,12 @@ fn open_track(format: &dyn FormatReader, path: &Path) -> Result<Track, String> {
         .sample_rate
         .or(audio.sample_rate)
         .ok_or_else(|| format!("{}: unknown sample rate", path.display()))?;
+    if !SAMPLE_RATES.contains(&sample_rate) {
+        return Err(format!(
+            "{}: unusable sample rate {sample_rate} Hz",
+            path.display()
+        ));
+    }
     let channels = audio
         .channels
         .as_ref()
@@ -219,6 +229,16 @@ mod tests {
         assert_eq!(pcm[2 * 50], 0.5);
         assert_eq!(pcm[2 * 50 + 1], 0.5);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_unusable_sample_rates() {
+        let p = std::env::temp_dir().join(format!("lactea-rate-{}.wav", std::process::id()));
+        for rate in [0, 1, u32::MAX / 8] {
+            write_wav_f32(&p, rate, 2, &vec![vec![0.5, 0.5]; 100]);
+            assert!(AudioDecoder::open(&p).is_err(), "{rate} Hz");
+        }
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]

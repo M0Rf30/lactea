@@ -40,8 +40,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # lactea-eel-oracle (clones and builds projectm-eval) is not linted here; lactea-app has its own step. `approx_constant` is allowed: the MD2/projectM ports
-      # deliberately use its literals.
+      # lactea-eel-oracle (clones and builds projectm-eval) is not linted here; lactea-app has its own step.
+      # `approx_constant` is allowed: the MD2/projectM ports deliberately use its literals.
       - name: clippy (workspace minus app/eel-oracle)
         run: >
           cargo clippy --workspace --all-targets
@@ -69,7 +69,8 @@ jobs:
         run: >
           cargo test
           -p lactea-abi -p lactea-eel -p lactea-preset -p lactea-audio
-          -p lactea-hlsl -p lactea-compare -p lactea-host
+          -p lactea-hlsl -p lactea-compare -p lactea-host -p lactea-jpeg
+          --features lactea-host/packs
 
   gpu-tests:
     name: test (software Vulkan, advisory)
@@ -88,7 +89,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libvulkan-dev
       - run: python3 fixtures/audio/gen_audio.py
       - name: render / engine / cli tests
-        run: cargo test -p lactea-render -p lactea -p lactea-cli
+        run: cargo test -p lactea-render -p lactea -p lactea-cli -p lactea-hlsl -p lactea-host
       # Every C API engine owns its device. The runner's Vulkan loader (1.3.275) crashes in
       # vkSetDebugUtilsObjectNameEXT while another thread creates or destroys a device, so these
       # tests run one at a time (the Rust tests share one device, lactea_testutil::gpu).

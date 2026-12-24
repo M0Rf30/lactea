@@ -243,6 +243,10 @@ mod tests {
     #[test]
     fn a_copy_that_was_never_submitted_does_not_use_up_its_buffer() {
         let Ok(gpu) = crate::gpu::init_gpu() else {
+            assert!(
+                std::env::var_os("LACTEA_REQUIRE_GPU").is_none(),
+                "no wgpu adapter (LACTEA_REQUIRE_GPU is set)"
+            );
             eprintln!("skipping: no wgpu adapter");
             return;
         };

@@ -33,7 +33,8 @@ impl Renderer {
         let mut tri: Vec<MeshVertex> = Vec::new();
         let mut edge: Vec<[f32; 2]> = Vec::new();
         let mut segs: Vec<WfVertex> = Vec::new();
-        for (si, s) in f.shapes.iter().enumerate() {
+        let shapes = geom::shapes_in_budget(&f.shapes, rules.max_shape_sides);
+        for (si, s) in shapes.iter().enumerate() {
             // a textured shape with an `image=` samples that user texture; its texture aspect is 1
             let image = s.image.as_ref().filter(|_| s.textured);
             geom::shape_geometry_into(

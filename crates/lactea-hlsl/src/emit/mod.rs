@@ -317,11 +317,29 @@ pub(crate) fn builtin_uniform(name: &str, prelude: impl Into<Prelude>) -> Option
     None
 }
 
+/// WGSL name of the HLSL global `name`, distinct from those `taken` and from every other name the emitter writes:
+/// WGSL has no `__` prefix, so leading underscores are dropped and `_a` would meet `a`; the emitter has `g_` variables
+/// of its own; and a local of [`Tr::fresh`] ends in `_<n>` and would hide a global that does.
+fn global_wname(name: &str, taken: &mut HashSet<String>) -> String {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut w = format!("g_{}", name.trim_start_matches('_'));
+    while matches!(w.as_str(), "g_loop_budget" | "g_nan_bits")
+        || w.strip_prefix("g_fold").is_some_and(digits)
+        || w.rsplit_once('_').is_some_and(|(_, n)| digits(n))
+        || taken.contains(&w)
+    {
+        w.push('x');
+    }
+    taken.insert(w.clone());
+    w
+}
+
 impl<'a> Tr<'a> {
     pub fn new(prog: &'a Program, prelude: impl Into<Prelude>) -> Tr<'a> {
         let prelude = prelude.into();
         let assigned = assigned_idents(prog);
         let mut globals: HashMap<String, GInfo> = HashMap::new();
+        let mut wnames = HashSet::new();
         for (order, d) in prog.globals.iter().enumerate() {
             if globals.contains_key(&d.name) {
                 continue; // redeclaration (e.g. user re-declares an include.fx sampler)
@@ -353,7 +371,7 @@ impl<'a> Tr<'a> {
                     decl: d.clone(),
                     order,
                     kind,
-                    wname: format!("g_{}", d.name.trim_start_matches('_')),
+                    wname: global_wname(&d.name, &mut wnames),
                     emitted: false,
                     shadow,
                 },
@@ -689,7 +707,7 @@ impl Tr<'_> {
 
     /// First statements of every iteration of a guarded loop ([`Tr::limit_loops`]): leave the loop once the
     /// invocation's budget is spent. The budget is a module-level private variable, so it is per invocation and shared
-    /// by nested loops and by the loops of called functions; fresh names always end in `_<n>`, so it cannot collide.
+    /// by nested loops and by the loops of called functions; [`global_wname`] and [`Tr::fresh`] keep off its name.
     pub fn loop_guard(&mut self) {
         let Some(n) = self.loop_budget else { return };
         let decl = format!("var<private> g_loop_budget: u32 = {n}u;");

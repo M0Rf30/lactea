@@ -24,7 +24,8 @@
 //! during the call). The image may be in any layout and its contents are discarded; it is left in
 //! `VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL`, with the colour writes finished as soon as the
 //! submission has executed. On the same queue a pipeline barrier (`COLOR_ATTACHMENT_OUTPUT` ->
-//! whatever you do next) is enough; with `wait = true` the call blocks until the GPU is done, so any
+//! whatever you do next) is enough, and the call's rendering waits for what you submitted to that
+//! queue before; with `wait = true` the call blocks until the GPU is done, so any
 //! queue can use the image afterwards. Destroy the engine before the `VkDevice`.
 //!
 //! Where wgpu has no Vulkan backend (Apple) the functions exist and return `LACTEA_STATUS_GPU`.
@@ -199,7 +200,8 @@ pub unsafe extern "C" fn lactea_create_vulkan(
 
 /// Render one frame into `image`, a `VkImage` of the engine's size and the `image_format` given to
 /// `lactea_create_vulkan`, created with `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`. `image` is passed as
-/// `uint64_t` (non-dispatchable handle). Contents and layout on entry do not matter; on exit the
+/// `uint64_t` (non-dispatchable handle). Contents and layout on entry do not matter, and work submitted
+/// earlier to the same queue may still use the image: the rendering waits for it. On exit the
 /// image is in `VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL`. `wait` blocks until the GPU finished the
 /// frame; without it the work is only submitted (same-queue ordering plus your own barrier is
 /// enough, and the image must stay alive until that work has executed). `time` and `frame` as in
@@ -363,7 +365,10 @@ mod imp {
         if let Err(status) = crate::check_finite(&[("time", time)]) {
             return status;
         }
-        match unsafe { host_vk::wrap_image(&e.device, image, e.width, e.height, format) } {
+        let texture = unsafe {
+            host_vk::acquire_image(&e.device, &e.queue, image, e.width, e.height, format)
+        };
+        match texture {
             Ok(texture) => crate::render_to_host_texture(e, texture, time, frame, wait),
             Err(err) => fail(LacteaStatus::Gpu, err),
         }

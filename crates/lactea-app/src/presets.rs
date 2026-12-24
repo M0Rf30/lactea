@@ -290,7 +290,8 @@ impl PresetBrowser {
         }
         let configured = self.playlist.shuffle();
         match nav {
-            Nav::Prev => self.navigate(false, lactea::Playlist::previous_index),
+            // back through the history, not recording the failed entry: "previous" would return to it every time
+            Nav::Prev => self.playlist.last_index().map(|i| i as usize),
             Nav::Random => self.navigate(true, lactea::Playlist::next_index),
             Nav::Auto => self.navigate(configured, lactea::Playlist::next_index),
             Nav::Next => self.navigate(false, lactea::Playlist::next_index),
@@ -755,6 +756,29 @@ mod tests {
         let failed = b.pick(Nav::Prev).unwrap();
         assert_eq!(failed, 2);
         assert_eq!(b.after_failure(failed, Nav::Prev, 1), Some(1));
+    }
+
+    /// 0 and 2 load, 1 does not: "previous" gets past it, and past it again.
+    #[test]
+    fn previous_does_not_return_to_a_broken_preset() {
+        let mut b = browser(4);
+        let step = |b: &mut PresetBrowser, nav| {
+            let mut i = b.pick(nav).unwrap();
+            let mut tried = 1;
+            while i == 1 {
+                i = b.after_failure(i, nav, tried).unwrap();
+                tried += 1;
+            }
+            b.commit(i, nav, Instant::now());
+            i
+        };
+        assert_eq!(step(&mut b, Nav::Next), 0);
+        assert_eq!(step(&mut b, Nav::Next), 2);
+        assert_eq!(step(&mut b, Nav::Prev), 0);
+        assert_eq!(step(&mut b, Nav::Prev), 3);
+        assert_eq!(step(&mut b, Nav::Prev), 2);
+        assert_eq!(step(&mut b, Nav::Prev), 0);
+        assert_eq!(step(&mut b, Nav::Prev), 3);
     }
 
     #[cfg(unix)]

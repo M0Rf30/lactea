@@ -19,14 +19,14 @@
 //!    has them unless that wgpu needs fewer extensions than this one: [`open_device`] names the
 //!    first one missing.
 //! 3. [`open_device`] wraps the device as a `wgpu::Device` + `wgpu::Queue` for `lactea::Engine`.
-//! 4. Every frame, [`wrap_image`] turns the host's `VkImage` into a `wgpu::Texture` to render into.
+//! 4. Every frame, [`acquire_image`] turns the host's `VkImage` into a `wgpu::Texture` to render into.
 //!
 //! Layout and synchronisation: lactea submits to the host's queue (`queue_family_index` /
 //! `queue_index`, externally synchronised like any queue: do not submit to it from another thread at
 //! the same time). The image may be in any layout and its contents are discarded; after the
 //! submission it is in `VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL` with the colour writes finished
 //! once the work has executed. On the same queue a pipeline barrier (`COLOR_ATTACHMENT_OUTPUT` ->
-//! whatever comes next) is enough. Drop the engine and the wrapped device before the `VkDevice`, and
+//! whatever comes next) is enough, and [`acquire_image`] waits for what was submitted to that queue before. Drop the engine and the wrapped device before the `VkDevice`, and
 //! keep each image alive until the work rendering into it has executed.
 //!
 //! Present where wgpu has a Vulkan backend: Windows and non-Apple Unix.
@@ -292,15 +292,93 @@ pub unsafe fn open_device(host: &VulkanHost<'_>) -> Result<(wgpu::Device, wgpu::
 /// wgpu assume an undefined layout and discard the old contents, so it never relies on a layout the
 /// host moved the image to in between.
 ///
+/// Nothing makes the rendering wait for earlier uses of the image: they must have finished (a fence, or a semaphore the
+/// queue already waited for). [`acquire_image`] adds that wait for uses on the same queue.
+///
 /// # Safety
 /// `device` comes from [`open_device`]; `image` is a valid image of that `VkDevice` matching the
-/// description above, alive until the work rendering into it has executed.
+/// description above, not in use by the GPU, alive until the work rendering into it has executed.
 pub unsafe fn wrap_image(
     device: &wgpu::Device,
     image: u64,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
+) -> Result<wgpu::Texture, String> {
+    let entry = wgpu::TextureUses::UNINITIALIZED;
+    unsafe { wrap(device, image, width, height, format, entry) }
+}
+
+/// [`wrap_image`], and submit a barrier to `queue` that makes the rendering wait for everything submitted to it before,
+/// such as the host sampling or copying the image's last frame.
+///
+/// # Safety
+/// As for [`wrap_image`], but work submitted earlier to the same `VkQueue` may still use the image. `queue` belongs to
+/// `device`.
+pub unsafe fn acquire_image(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    image: u64,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> Result<wgpu::Texture, String> {
+    // wgpu's transition from an undefined layout waits for nothing, so the image reaches wgpu already transitioned
+    let entry = wgpu::TextureUses::COLOR_TARGET;
+    let texture = unsafe { wrap(device, image, width, height, format, entry) }?;
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lactea host image"),
+    });
+    let barrier = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        )
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(vk::Image::from_raw(image))
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let raw = unsafe { device.as_hal::<Vulkan>() }.map(|d| d.raw_device().clone());
+    let recorded = unsafe {
+        encoder.as_hal_mut::<Vulkan, _, _>(|encoder| {
+            let (Some(raw), Some(encoder)) = (raw, encoder) else {
+                return false;
+            };
+            raw.cmd_pipeline_barrier(
+                encoder.raw_handle(),
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+            true
+        })
+    };
+    if !recorded {
+        return Err("the Vulkan device is lost".into());
+    }
+    queue.submit([encoder.finish()]);
+    Ok(texture)
+}
+
+/// The image as a texture wgpu believes to be in the state `entry`.
+unsafe fn wrap(
+    device: &wgpu::Device,
+    image: u64,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    entry: wgpu::TextureUses,
 ) -> Result<wgpu::Texture, String> {
     if image == 0 {
         return Err("image is VK_NULL_HANDLE".into());
@@ -350,7 +428,7 @@ pub unsafe fn wrap_image(
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             },
-            wgpu::TextureUses::UNINITIALIZED,
+            entry,
             // The host's image holds defined contents: no lazy clear (wgpu 30 behaviour).
             true,
         )

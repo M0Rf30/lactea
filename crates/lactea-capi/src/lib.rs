@@ -823,6 +823,8 @@ fn preset_started(e: &mut LacteaEngine, soft: Option<f64>) {
     let now = e.engine.last_frame_time();
     match soft {
         Some(seconds) => {
+            // as long as the engine blends
+            let seconds = seconds.min(lactea::Transition::MAX_SECONDS);
             // PresetControl ends the smoothing state after its own soft-cut setting; borrow it for
             // this blend and give the setting back when the blend is over.
             e.restore_soft_cut

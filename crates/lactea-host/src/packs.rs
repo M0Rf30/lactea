@@ -304,10 +304,11 @@ impl PackStore {
     }
 
     /// Download, verify and unpack `spec` into `<root>/<id>`, replacing an older install. The
-    /// archive goes to `<root>/.partial-<id>`, is hashed while it downloads, unpacked into
-    /// `<root>/.staging-<id>` (the single top-level folder stripped) and only then swapped in, so a
+    /// archive goes to `<root>/.partial-*`, is hashed while it downloads, unpacked into
+    /// `<root>/.staging-*` (the single top-level folder stripped) and only then swapped in, so a
     /// failure at any step leaves the previous install untouched and no partial files behind.
-    /// Installing a spec with a new `rev` is an update.
+    /// Installing a spec with a new `rev` is an update. Several processes may install the same pack at once: each works
+    /// on files of its own, and one of the installs stays.
     pub fn install(
         &self,
         spec: &PackSpec,
@@ -328,15 +329,13 @@ impl PackStore {
         fs::create_dir_all(&self.root)
             .map_err(io_err(|| format!("creating {}", self.root.display())))?;
 
-        let partial = self.root.join(format!(".partial-{}", spec.id));
-        let staging = self.root.join(format!(".staging-{}", spec.id));
-        let old = self.root.join(format!(".old-{}", spec.id));
+        self.remove_stale();
+        let scratch = scratch_name(&spec.id);
+        let partial = self.root.join(format!(".partial-{scratch}"));
+        let staging = self.root.join(format!(".staging-{scratch}"));
+        let old = self.root.join(format!(".old-{scratch}"));
         let dest = self.root.join(&spec.id);
-        // Leftovers of a crashed run; the guard also removes them when this call ends.
         let _cleanup = Cleanup(vec![partial.clone(), staging.clone(), old.clone()]);
-        remove_path(&partial)?;
-        remove_path(&staging)?;
-        remove_path(&old)?;
 
         let actual = {
             let file = File::create(&partial)
@@ -383,15 +382,19 @@ impl PackStore {
 
         // A non-empty directory cannot be renamed over, so the old install steps aside first and
         // comes back if the swap fails.
-        let had_old = dest.exists();
-        if had_old {
-            fs::rename(&dest, &old).map_err(io_err(|| format!("replacing {}", dest.display())))?;
-        }
+        let had_old = match fs::rename(&dest, &old) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(PackError::Io(format!("replacing {}", dest.display()), e)),
+        };
         if let Err(e) = fs::rename(&staging, &dest) {
-            if had_old {
-                let _ = fs::rename(&old, &dest);
+            // Another process may have put its install there in between; the same revision is as good as ours.
+            if !self.is_current(spec) {
+                if had_old {
+                    let _ = fs::rename(&old, &dest);
+                }
+                return Err(PackError::Io(format!("installing {}", dest.display()), e));
             }
-            return Err(PackError::Io(format!("installing {}", dest.display()), e));
         }
         Ok(InstalledPack {
             preset_dirs: preset_dirs_of(&dest, &spec.presets),
@@ -400,6 +403,24 @@ impl PackStore {
             rev: spec.rev.clone(),
             dir: dest,
         })
+    }
+
+    /// Remove what installs that crashed left behind (best effort). Younger files may belong to a running install.
+    fn remove_stale(&self) {
+        let now = unix_time().as_secs();
+        for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let started = name.to_str().and_then(|n| {
+                let n = [".partial-", ".staging-", ".old-"]
+                    .iter()
+                    .find_map(|kind| n.strip_prefix(kind))?;
+                // a name without a time is a leftover too
+                Some(n.split('-').next()?.parse().unwrap_or(0))
+            });
+            if started.is_some_and(|t: u64| now.saturating_sub(t) > STALE_SECONDS) {
+                let _ = remove_path(&entry.path());
+            }
+        }
     }
 
     /// Delete an installed pack.
@@ -447,6 +468,29 @@ impl PackStore {
             .flat_map(|p| p.texture_dirs)
             .collect()
     }
+}
+
+/// Age after which the working files of an install are leftovers: no download takes a day.
+const STALE_SECONDS: u64 = 86_400;
+
+fn unix_time() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// `<seconds>-<nanoseconds>-<process>-<count>-<id>`: the working files of one install. The time tells leftovers
+/// ([`PackStore::remove_stale`]) and sandboxes that number their processes alike apart.
+fn scratch_name(id: &str) -> String {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let now = unix_time();
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let process = std::process::id();
+    format!(
+        "{}-{}-{process}-{count}-{id}",
+        now.as_secs(),
+        now.subsec_nanos()
+    )
 }
 
 fn check_id(id: &str) -> Result<(), PackError> {

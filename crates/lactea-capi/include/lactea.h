@@ -1282,7 +1282,8 @@ LacteaEngine *lactea_create_vulkan(const LacteaConfig *config, const LacteaVulka
 
 // Render one frame into `image`, a `VkImage` of the engine's size and the `image_format` given to
 // `lactea_create_vulkan`, created with `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`. `image` is passed as
-// `uint64_t` (non-dispatchable handle). Contents and layout on entry do not matter; on exit the
+// `uint64_t` (non-dispatchable handle). Contents and layout on entry do not matter, and work submitted
+// earlier to the same queue may still use the image: the rendering waits for it. On exit the
 // image is in `VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL`. `wait` blocks until the GPU finished the
 // frame; without it the work is only submitted (same-queue ordering plus your own barrier is
 // enough, and the image must stay alive until that work has executed). `time` and `frame` as in

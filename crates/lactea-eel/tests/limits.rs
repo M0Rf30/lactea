@@ -101,3 +101,69 @@ fn memory_budget_bounds_memset() {
     assert_eq!(cx.megabuf(65536), 0.0);
     assert!(gm.memory_budget_exhausted());
 }
+
+/// Offsets near the limits of `int32_t`, where the clipping arithmetic of the C code overflows.
+#[test]
+fn memcpy_and_memset_accept_any_range() {
+    let args = [
+        "-10000000000",
+        "-2147483648",
+        "-8388608",
+        "-2",
+        "0",
+        "5",
+        "65536",
+        "8388607",
+        "2147483647",
+    ];
+    for dialect in [Dialect::ProjectMEval, Dialect::NsEel2] {
+        let gm = Arc::new(GlobalMemory::with_dialect(dialect));
+        let mut cx = Context::new(gm);
+        for d in args {
+            for s in args {
+                for n in args {
+                    let p = cx
+                        .compile(&format!("memcpy({d}, {s}, {n}); memset({d}, 0, {n});"))
+                        .unwrap();
+                    cx.run(&p);
+                }
+            }
+        }
+        // a negative count moves nothing, wherever it would start
+        let p = cx
+            .compile("memset(0, 3, 9); memcpy(-10000000000, 5, -2); memset(-5, 7, -2147483648);")
+            .unwrap();
+        cx.run(&p);
+        assert_eq!((cx.megabuf(0), cx.megabuf(8)), (3.0, 3.0), "{dialect:?}");
+    }
+}
+
+#[test]
+fn memcpy_and_memset_draw_on_the_loop_budget() {
+    let gm = Arc::new(GlobalMemory::new());
+    gm.set_loop_budget(Some(10_000));
+    let mut cx = Context::new(gm.clone());
+    let p = cx
+        .compile("memset(0, 1, 64000); memcpy(64000, 0, 64000);")
+        .unwrap();
+    cx.run(&p);
+    assert_eq!(gm.loop_iterations_used(), 2000);
+    assert_eq!(cx.megabuf(127_999), 1.0);
+    // what the budget cannot cover does nothing, and is reported
+    gm.refill_loop_budget();
+    for op in ["memset(0, 2, 8388608);", "memcpy(1, 0, 8000000);"] {
+        let p = cx.compile(op).unwrap();
+        cx.run(&p);
+        assert!(gm.loop_budget_exhausted(), "{op}");
+        gm.refill_loop_budget();
+    }
+    assert_eq!(cx.megabuf(0), 1.0);
+    // without a host budget the cap per run still ends the loop
+    let mut cx = Context::new(Arc::new(GlobalMemory::new()));
+    let n = cx.var("n");
+    let p = cx
+        .compile("loop(1000000, memset(0, 0, 8388608); n = n + 1);")
+        .unwrap();
+    cx.run(&p);
+    assert!(cx.get(n) < 40.0, "{}", cx.get(n));
+}

@@ -26,8 +26,10 @@ const MAX_NEST: usize = 128;
 /// Tallest expression tree accepted. Left-associative chains (`a+b+c+...`) are built by a loop, not by recursion, so
 /// they need their own bound: later passes walk the tree recursively.
 const MAX_EXPR_HEIGHT: usize = 512;
-/// Largest array extent; MilkDrop shaders use arrays of a few elements.
+/// Most elements of an array, all dimensions multiplied; MilkDrop shaders use arrays of a few elements.
 const MAX_ARRAY_LEN: i64 = 4096;
+/// Most dimensions of an array: `Ty::Arr` nests one level per dimension and is walked recursively.
+const MAX_ARRAY_DIMS: usize = 8;
 
 type R<X> = Result<X, TranslateError>;
 
@@ -396,6 +398,7 @@ impl Parser {
 
     fn array_suffix(&mut self, ty: Ty) -> R<Ty> {
         let mut dims = Vec::new();
+        let mut len = 1i64;
         while self.is_p("[") {
             self.i += 1;
             let n = if self.is_p("]") {
@@ -408,6 +411,12 @@ impl Parser {
             };
             self.expect("]")?;
             dims.push(n as usize);
+            len = len.saturating_mul(n.max(1));
+            if dims.len() > MAX_ARRAY_DIMS || len > MAX_ARRAY_LEN {
+                return perr(format!(
+                    "array with more than {MAX_ARRAY_DIMS} dimensions or {MAX_ARRAY_LEN} elements"
+                ));
+            }
         }
         let mut t = ty;
         for d in dims.into_iter().rev() {

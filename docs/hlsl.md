@@ -279,13 +279,16 @@ All commands: `CARGO_TARGET_DIR=target-hlsl cargo test -p lactea-hlsl [--test X]
 
 * Shader loops: `Options::max_loop_iterations` (default 65,536, `EngineConfig::shader_loop_budget`) bounds the iterations
   one invocation may run. `emit/bound.rs` first looks for a static bound (local counters with constant start, step and
-  limit, multiplied through nesting and calls); a shader within the limit is emitted unchanged, in any other every loop
+  limit, multiplied through nesting and calls, global initializers included, literals rounded as emitted); a shader within the limit is emitted unchanged, in any other every loop
   counts down `g_loop_budget` and breaks at 0. The counter is left out where it can be because it changes how the driver
   unrolls and folds the loop, and with that the last bit of the result.
 * Input limits (errors, never a stack overflow): nesting of parentheses, calls, prefix operators, blocks, initializer
   lists and `?:` arms up to 128 levels; macro calls nested in macro arguments and `#if` expressions up to 128; an
   expression tree at most 512 nodes tall (`a + b + c + ...` chains and `.x.y` / `[i][j]` suffix chains included);
-  `vector<T, N>` / `matrix<T, R, C>` extents 1..=4; array extents 1..=4096. Real shaders stay far below these. A value
+  `vector<T, N>` / `matrix<T, R, C>` extents 1..=4; arrays of at most 8 dimensions and 4096 elements in all; identifiers of 1024 characters; functions and
+  global initializers that pull in one another about 25 deep (`MAX_ENTRY_DEPTH`, less when the calls sit in nested
+  expressions). Real shaders stay far below these. The varying folds have a size limit too, past which a shader is
+  translated without them. A value
   whose WGSL text nests parentheses deeper than 32 is bound to a `let`, so a 400-term sum still passes naga (about 190
   chained operators otherwise fail its front end).
 * glslang itself deviates from D3D HLSL in a few places (we follow D3D): `%` is `OpFMod`

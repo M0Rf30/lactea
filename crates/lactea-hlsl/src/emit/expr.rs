@@ -82,7 +82,10 @@ impl Tr<'_> {
     }
 
     pub fn expr(&mut self, e: &Expr) -> R<V> {
-        let v = self.expr_value(e)?;
+        self.depth += 1;
+        let v = self.expr_value(e);
+        self.depth -= 1;
+        let v = v?;
         let v = match self.fold_roots.get(&(e as *const Expr as usize)).cloned() {
             Some(spec) => self.read_folds(v, &spec),
             None => v,

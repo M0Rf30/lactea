@@ -4,6 +4,13 @@ use super::*;
 
 impl Tr<'_> {
     pub fn stmt(&mut self, s: &Stmt) -> R<()> {
+        self.depth += 1;
+        let r = self.stmt_inner(s);
+        self.depth -= 1;
+        r
+    }
+
+    fn stmt_inner(&mut self, s: &Stmt) -> R<()> {
         match s {
             Stmt::Empty => Ok(()),
             Stmt::Block(v) => {

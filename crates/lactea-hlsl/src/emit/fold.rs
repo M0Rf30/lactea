@@ -27,6 +27,11 @@ use lactea_abi::PassKind;
 
 /// Extra varyings the vertex stage may carry (4 per `vec4` location).
 const MAX_FOLDS: usize = 16;
+/// Most nodes the text of all folds of a shader may expand to. A value used twice is written twice, so
+/// `a += a; a += a; ...` doubles the text every time; a shader past the limit is translated without folds.
+const MAX_FOLD_TEXT: usize = 1 << 14;
+/// Deepest expression a fold may have: rendering it, and naga's parser after it, recurse.
+const MAX_FOLD_DEPTH: usize = 100;
 
 type N = usize;
 
@@ -50,7 +55,12 @@ enum Input {
 
 #[derive(Clone, Debug)]
 enum Kind {
-    Conv,
+    /// A constant or uniform.
+    Leaf(Expr),
+    /// An operation on convergent values.
+    ConvNeg(N),
+    ConvBin(BinOp, N, N),
+    ConvCall(String, Vec<N>),
     Load(Input, usize),
     Add(N, N),
     Sub(N, N),
@@ -67,8 +77,6 @@ enum Kind {
 struct Node {
     kind: Kind,
     class: Class,
-    /// `Conv`: the scalar expression (free of locals).
-    ast: Option<Expr>,
     srcs: Vec<N>,
     uses: Vec<N>,
     /// Feeds a store, an `if` condition or a discard.
@@ -102,7 +110,7 @@ struct An<'t, 'a> {
 }
 
 impl<'t, 'a> An<'t, 'a> {
-    fn push(&mut self, kind: Kind, class: Class, ast: Option<Expr>, srcs: Vec<N>) -> N {
+    fn push(&mut self, kind: Kind, class: Class, srcs: Vec<N>) -> N {
         let n = self.nodes.len();
         for &s in &srcs {
             self.nodes[s].uses.push(n);
@@ -110,7 +118,6 @@ impl<'t, 'a> An<'t, 'a> {
         self.nodes.push(Node {
             kind,
             class,
-            ast,
             srcs,
             uses: Vec::new(),
             exit: false,
@@ -120,20 +127,20 @@ impl<'t, 'a> An<'t, 'a> {
         n
     }
 
-    /// A convergent scalar, interned by its expression.
-    fn conv(&mut self, ast: Expr) -> N {
-        let key = format!("c{ast:?}");
+    /// A convergent scalar, interned by its operation and operands (themselves interned).
+    fn conv(&mut self, kind: Kind) -> N {
+        let key = format!("c{kind:?}");
         if let Some(&n) = self.intern.get(&key) {
             return n;
         }
-        let n = self.push(Kind::Conv, Class::Conv, Some(ast), Vec::new());
+        let n = self.push(kind, Class::Conv, Vec::new());
         self.intern.insert(key, n);
         n
     }
 
     /// An unmovable instruction consuming `srcs`.
     fn other(&mut self, srcs: Vec<N>) -> N {
-        self.push(Kind::Other, Class::Unmov, None, srcs)
+        self.push(Kind::Other, Class::Unmov, srcs)
     }
 
     fn load(&mut self, input: Input, c: usize) -> N {
@@ -141,7 +148,7 @@ impl<'t, 'a> An<'t, 'a> {
         if let Some(&n) = self.intern.get(&key) {
             return n;
         }
-        let n = self.push(Kind::Load(input, c), Class::Interp, None, Vec::new());
+        let n = self.push(Kind::Load(input, c), Class::Interp, Vec::new());
         // projectM's warp shader copies `_uv.xy` to a second render target
         // (`_mv_tex_coords.xy = _uv.xy`), a use no movable instruction post-dominates
         if self.kind == PassKind::Warp && input == Input::Uv && c < 2 {
@@ -155,22 +162,14 @@ impl<'t, 'a> An<'t, 'a> {
         self.nodes[n].class
     }
 
-    fn ast(&self, n: N) -> Expr {
-        self.nodes[n]
-            .ast
-            .clone()
-            .expect("a convergent node has an expression")
-    }
-
-    fn is_literal(&self, n: N) -> bool {
-        fn lit(e: &Expr) -> bool {
-            match e {
-                Expr::Float(_) | Expr::Int(_) => true,
-                Expr::Unary(UnOp::Neg | UnOp::Plus, a) => lit(a),
-                _ => false,
-            }
+    fn is_literal(&self, mut n: N) -> bool {
+        while let Kind::ConvNeg(a) = self.nodes[n].kind {
+            n = a;
         }
-        self.nodes[n].ast.as_ref().is_some_and(lit)
+        matches!(
+            self.nodes[n].kind,
+            Kind::Leaf(Expr::Float(_) | Expr::Int(_))
+        )
     }
 
     /// A movable ALU node over interpolated values (value numbering: identical instructions are one).
@@ -186,7 +185,7 @@ impl<'t, 'a> An<'t, 'a> {
         let n = match self.intern.get(&key) {
             Some(&n) => n,
             None => {
-                let n = self.push(kind, Class::Interp, None, srcs);
+                let n = self.push(kind, Class::Interp, srcs);
                 self.intern.insert(key, n);
                 n
             }
@@ -205,8 +204,7 @@ impl<'t, 'a> An<'t, 'a> {
             return self.other(vec![a, b]);
         }
         if ca == Class::Conv && cb == Class::Conv {
-            let (x, y) = (self.ast(a), self.ast(b));
-            return self.conv(Expr::Binary(op, Box::new(x), Box::new(y)));
+            return self.conv(Kind::ConvBin(op, a, b));
         }
         let kind = if op == BinOp::Add {
             Kind::Add(a, b)
@@ -219,8 +217,7 @@ impl<'t, 'a> An<'t, 'a> {
     /// `mult(a, b)`: movable only when both are convergent.
     fn mult(&mut self, a: N, b: N) -> N {
         if self.class(a) == Class::Conv && self.class(b) == Class::Conv {
-            let (x, y) = (self.ast(a), self.ast(b));
-            return self.conv(Expr::Binary(BinOp::Mul, Box::new(x), Box::new(y)));
+            return self.conv(Kind::ConvBin(BinOp::Mul, a, b));
         }
         self.other(vec![a, b])
     }
@@ -240,8 +237,7 @@ impl<'t, 'a> An<'t, 'a> {
     fn div(&mut self, a: N, b: N, site: Option<(usize, usize)>) -> N {
         let (ca, cb) = (self.class(a), self.class(b));
         if ca == Class::Conv && cb == Class::Conv {
-            let (x, y) = (self.ast(a), self.ast(b));
-            return self.conv(Expr::Binary(BinOp::Div, Box::new(x), Box::new(y)));
+            return self.conv(Kind::ConvBin(BinOp::Div, a, b));
         }
         // `x / constant` is `x * constant'` in GLSL, a product that is only movable fused into an `ffma`; modelled as unmovable
         if ca == Class::Interp && cb == Class::Conv && !self.is_literal(b) {
@@ -256,8 +252,7 @@ impl<'t, 'a> An<'t, 'a> {
             return self.other(vec![a, b, t]);
         }
         if cls.iter().all(|c| *c == Class::Conv) {
-            let asts = vec![self.ast(a), self.ast(b), self.ast(t)];
-            return self.conv(Expr::Call("lerp".into(), asts));
+            return self.conv(Kind::ConvCall("lerp".into(), vec![a, b, t]));
         }
         if cls[2] == Class::Conv || (cls[0] == Class::Conv && cls[1] == Class::Conv) {
             return self.alu(Kind::Lerp(a, b, t), vec![a, b, t], site);
@@ -267,16 +262,13 @@ impl<'t, 'a> An<'t, 'a> {
 
     fn neg(&mut self, a: N) -> N {
         match self.class(a) {
-            Class::Conv => {
-                let x = self.ast(a);
-                self.conv(Expr::Unary(UnOp::Neg, Box::new(x)))
-            }
+            Class::Conv => self.conv(Kind::ConvNeg(a)),
             _ => {
                 // `-(-x)` is `x`: NIR folds the double negation; a lone `fneg` of an interpolated value is not moved
                 if let Kind::Neg(x) = self.nodes[a].kind {
                     return x;
                 }
-                self.push(Kind::Neg(a), Class::Unmov, None, vec![a])
+                self.push(Kind::Neg(a), Class::Unmov, vec![a])
             }
         }
     }
@@ -353,14 +345,14 @@ impl<'t, 'a> An<'t, 'a> {
             GKind::Mapped(_) | GKind::PassTexsize if numeric && g.shadow.is_none() => {
                 let d = g.decl.ty.dim() as usize;
                 if d == 1 {
-                    Val::V(vec![self.conv(Expr::Ident(name.to_string()))])
+                    Val::V(vec![self.conv(Kind::Leaf(Expr::Ident(name.to_string())))])
                 } else {
                     let c = (0..d)
                         .map(|i| {
-                            self.conv(Expr::Member(
+                            self.conv(Kind::Leaf(Expr::Member(
                                 Box::new(Expr::Ident(name.to_string())),
                                 "xyzw"[i..i + 1].to_string(),
-                            ))
+                            )))
                         })
                         .collect();
                     Val::V(c)
@@ -381,9 +373,9 @@ impl<'t, 'a> An<'t, 'a> {
                 } else {
                     *v
                 };
-                Val::V(vec![self.conv(Expr::Float(v))])
+                Val::V(vec![self.conv(Kind::Leaf(Expr::Float(v)))])
             }
-            Expr::Int(v) => Val::V(vec![self.conv(Expr::Int(*v))]),
+            Expr::Int(v) => Val::V(vec![self.conv(Kind::Leaf(Expr::Int(*v)))]),
             Expr::Bool(_) => self.agg(Vec::new()),
             Expr::Ident(n) => {
                 if let Some(v) = self.lookup(n) {
@@ -422,7 +414,7 @@ impl<'t, 'a> An<'t, 'a> {
             }
             Expr::IncDec { inc, e, .. } => {
                 let cur = self.ev(e);
-                let one = Val::V(vec![self.conv(Expr::Int(1))]);
+                let one = Val::V(vec![self.conv(Kind::Leaf(Expr::Int(1)))]);
                 let op = if *inc { BinOp::Add } else { BinOp::Sub };
                 let val = self.binary(op, cur, one, site, true);
                 self.assign(e, val)
@@ -582,17 +574,17 @@ impl<'t, 'a> An<'t, 'a> {
             {
                 let out = (0..n)
                     .map(|i| {
-                        let asts: Vec<Expr> = cols
+                        let args = cols
                             .iter()
                             .map(|c| {
-                                self.ast(if c.len() == 1 {
+                                if c.len() == 1 {
                                     c[0]
                                 } else {
                                     c[i.min(c.len() - 1)]
-                                })
+                                }
                             })
                             .collect();
-                        self.conv(Expr::Call(name.to_string(), asts))
+                        self.conv(Kind::ConvCall(name.to_string(), args))
                     })
                     .collect();
                 return Val::V(out);
@@ -889,7 +881,8 @@ impl<'t, 'a> An<'t, 'a> {
         }
     }
 
-    /// Mesa's loop: returns the movable post-dominators, in the order they are moved.
+    /// Mesa's loop: returns the movable post-dominators, in the order they are moved; stops once there are more than
+    /// [`MAX_FOLDS`].
     fn motion(&mut self) -> Vec<Moved> {
         let mut roots: Vec<Moved> = Vec::new();
         loop {
@@ -954,6 +947,9 @@ impl<'t, 'a> An<'t, 'a> {
             self.nodes[p].srcs.clear();
             let kind = std::mem::replace(&mut self.nodes[p].kind, Kind::Folded);
             roots.push(Moved { node: p, kind });
+            if roots.len() > MAX_FOLDS {
+                break;
+            }
             // loads that lost every live use are dead now
             for n in self.nodes.iter_mut() {
                 n.live = false;
@@ -1037,34 +1033,62 @@ fn lvalue_root_expr(e: &Expr) -> Option<&str> {
     }
 }
 
-/// The vertex-stage text of node `n`; below a fold root everything is a plain expression, an earlier fold is a call.
+/// Counts a node of the text about to be written; `None` past [`MAX_FOLD_TEXT`] or [`MAX_FOLD_DEPTH`].
+fn spend(left: &mut usize, depth: usize) -> Option<()> {
+    *left = left.checked_sub(1)?;
+    (depth <= MAX_FOLD_DEPTH).then_some(())
+}
+
+/// The expression of the convergent node `n`.
+fn conv_ast(nodes: &[Node], n: N, depth: usize, left: &mut usize) -> Option<Expr> {
+    spend(left, depth)?;
+    let mut sub = |n: N| conv_ast(nodes, n, depth + 1, left);
+    Some(match &nodes[n].kind {
+        Kind::Leaf(e) => e.clone(),
+        Kind::ConvNeg(a) => Expr::Unary(UnOp::Neg, Box::new(sub(*a)?)),
+        Kind::ConvBin(op, a, b) => Expr::Binary(*op, Box::new(sub(*a)?), Box::new(sub(*b)?)),
+        Kind::ConvCall(f, args) => {
+            let args = args.iter().map(|&a| sub(a)).collect::<Option<_>>()?;
+            Expr::Call(f.clone(), args)
+        }
+        _ => return None,
+    })
+}
+
+/// The vertex-stage text of node `n`, `depth` levels below a fold root (0); below a root everything is a plain
+/// expression, an earlier fold is a call. `left` is what remains of [`MAX_FOLD_TEXT`].
 fn render(
     nodes: &[Node],
     moved: &[Moved],
     tr: &mut Tr,
     n: N,
-    top: bool,
+    depth: usize,
+    left: &mut usize,
     lines: &mut Vec<String>,
 ) -> Option<String> {
     let folded = moved.iter().position(|m| m.node == n);
-    if !top && let Some(k) = folded {
+    if depth > 0
+        && let Some(k) = folded
+    {
         return Some(format!("fold_{k}(vs_uv, vs_rad_ang, vs_diffuse)"));
     }
+    spend(left, depth)?;
     let kind = match folded {
         Some(k) => &moved[k].kind,
         None => &nodes[n].kind,
     };
-    let bin = |tr: &mut Tr, op: &str, a: N, b: N, lines: &mut Vec<String>| {
-        let x = render(nodes, moved, tr, a, false, lines)?;
-        let y = render(nodes, moved, tr, b, false, lines)?;
+    let mut sub = |tr: &mut Tr, n: N| render(nodes, moved, tr, n, depth + 1, left, lines);
+    let mut bin = |tr: &mut Tr, op: &str, a: N, b: N| {
+        let x = sub(tr, a)?;
+        let y = sub(tr, b)?;
         Some(format!("({x} {op} {y})"))
     };
     Some(match kind {
-        Kind::Conv => {
-            let ast = nodes[n].ast.as_ref()?;
+        Kind::Leaf(_) | Kind::ConvNeg(_) | Kind::ConvBin(..) | Kind::ConvCall(..) => {
+            let ast = conv_ast(nodes, n, depth, left)?;
             let saved = std::mem::take(&mut tr.cx);
             tr.cx.scopes.push(HashMap::new());
-            let r = tr.expr(ast);
+            let r = tr.expr(&ast);
             let got = std::mem::take(&mut tr.cx.lines);
             tr.cx = saved;
             let v = r.ok()?;
@@ -1079,14 +1103,14 @@ fn render(
                 Input::Diffuse => format!("vs_diffuse.{sw}"),
             }
         }
-        Kind::Add(a, b) => bin(tr, "+", *a, *b, lines)?,
-        Kind::Sub(a, b) => bin(tr, "-", *a, *b, lines)?,
-        Kind::Mul(a, b) => bin(tr, "*", *a, *b, lines)?,
-        Kind::Div(a, b) => bin(tr, "/", *a, *b, lines)?,
+        Kind::Add(a, b) => bin(tr, "+", *a, *b)?,
+        Kind::Sub(a, b) => bin(tr, "-", *a, *b)?,
+        Kind::Mul(a, b) => bin(tr, "*", *a, *b)?,
+        Kind::Div(a, b) => bin(tr, "/", *a, *b)?,
         Kind::Lerp(a, b, t) => {
-            let x = render(nodes, moved, tr, *a, false, lines)?;
-            let y = render(nodes, moved, tr, *b, false, lines)?;
-            let w = render(nodes, moved, tr, *t, false, lines)?;
+            let x = sub(tr, *a)?;
+            let y = sub(tr, *b)?;
+            let w = sub(tr, *t)?;
             format!("mix({x}, {y}, {w})")
         }
         Kind::Neg(_) | Kind::Folded | Kind::Other => return None,
@@ -1123,9 +1147,10 @@ impl<'a> Tr<'a> {
             return;
         }
         let mut folds = Vec::new();
+        let mut left = MAX_FOLD_TEXT;
         for (k, m) in moved.iter().enumerate() {
             let mut lines = Vec::new();
-            let Some(expr) = render(&nodes, &moved, self, m.node, true, &mut lines) else {
+            let Some(expr) = render(&nodes, &moved, self, m.node, 0, &mut left, &mut lines) else {
                 return;
             };
             let mut f = format!(

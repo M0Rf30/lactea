@@ -2,7 +2,7 @@
 //! passing quirks) in safe Rust.
 
 use crate::context::Context;
-use crate::memory::{BLOCK_MASK, BLOCKS};
+use crate::memory::{BLOCK_MASK, BLOCKS, LocalMem};
 use crate::ns;
 use crate::tree::{AssignOp, BinOp, Loc, Node, Step, UnOp};
 use std::sync::atomic::Ordering::Relaxed;
@@ -14,6 +14,8 @@ pub(crate) const MAX_LOOP: i64 = 1_048_576;
 /// Iterations all `loop` / `while` bodies of one `Context::run` may execute together, however
 /// they nest.  `MAX_LOOP` alone bounds each loop, so nesting would multiply it.
 pub(crate) const LOOP_BUDGET: i64 = 4 * MAX_LOOP;
+/// `memcpy` / `memset` cells charged to the loop budgets as one iteration: they take about as long as a small body.
+const CELLS_PER_ITERATION: usize = 64;
 
 /// C `(int32_t)double` as compiled for x86-64 (`cvttsd2si`): out of range / NaN -> `i32::MIN`.
 #[inline]
@@ -200,6 +202,15 @@ impl Context {
         } else {
             false
         }
+    }
+
+    /// Charges a `memcpy` / `memset` of `n` cells to the loop budgets; false if they cannot cover it, and the call then
+    /// does nothing.
+    fn spend_cells(&mut self, n: usize) -> bool {
+        let cost = (n / CELLS_PER_ITERATION) as i64;
+        let ok = self.global.take_loop_iterations(cost as u64) && self.loop_budget >= cost;
+        self.loop_budget = (self.loop_budget - cost).max(0);
+        ok
     }
 
     #[inline]
@@ -544,7 +555,11 @@ impl Context {
         let dest = range_arg(self.read(dp), ns);
         let src = range_arg(self.read(sp), ns);
         let count = range_arg(self.read(cp), ns);
-        self.mem.copy(dest, src, count, &self.global);
+        if let Some((dest, src, n)) = LocalMem::copy_range(dest, src, count)
+            && self.spend_cells(n)
+        {
+            self.mem.copy(dest, src, n, &self.global);
+        }
         dp
     }
 
@@ -556,7 +571,11 @@ impl Context {
         let dest = range_arg(self.read(dp), ns);
         let count = range_arg(self.read(cp), ns);
         let v = self.read(vp);
-        self.mem.fill(dest, count, v, &self.global);
+        if let Some((dest, n)) = LocalMem::fill_range(dest, count)
+            && self.spend_cells(n)
+        {
+            self.mem.fill(dest, n, v, &self.global);
+        }
         dp
     }
 }

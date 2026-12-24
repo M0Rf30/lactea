@@ -51,6 +51,9 @@ const PUNCTS: &[&str] = &[
     "|", "^", "~", "?", ":", ";", ",", ".", "(", ")", "[", "]", "{", "}", "#",
 ];
 
+/// Longest identifier accepted; `##` pastes are lexed again, so it bounds them too (`a##a` doubles a name).
+const MAX_IDENT_LEN: usize = 1024;
+
 pub fn tokens_to_string(toks: &[Tok]) -> String {
     let mut s = String::new();
     for t in toks {
@@ -110,6 +113,9 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, TranslateError> {
             let s = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '_') {
                 i += 1;
+            }
+            if i - s > MAX_IDENT_LEN {
+                return Err(TranslateError::Lex("identifier too long".into()));
             }
             t = T::Ident(b[s..i].iter().collect());
         } else if c.is_ascii_digit() || (c == '.' && i + 1 < b.len() && b[i + 1].is_ascii_digit()) {

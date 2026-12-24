@@ -85,3 +85,30 @@ fn bounded_loops_over_the_limit_are_guarded() {
     ));
     assert!(!guarded_with(None, "", "while (1) { acc += 0.1; }"));
 }
+
+#[test]
+fn loops_run_by_global_initializers_are_guarded() {
+    let endless = "float f() { float a = 0; while (1) a += 1; return a; }\nstatic float g = f();";
+    assert!(guarded(endless, "acc = g;"));
+    // each side is below the limit, their sum is not
+    let f = "float f() { float a = 0; for (int i = 0; i < 20000; i++) a += 1; return a; }";
+    let inits = format!("{f}\nstatic float g = f();");
+    assert!(!guarded(&inits, "acc = g;"));
+    assert!(guarded(&inits, "acc = g + f();"));
+}
+
+/// The shader computes a limit in `f32`, with 6-digit literals in the projectM flavour.
+#[test]
+fn limits_are_bounded_as_the_shader_computes_them() {
+    for (projectm, limit) in [
+        (false, "1152921573326323200 - 1152921573326322688"),
+        (true, "1000005000000001.0 - 1000004999999999.0"),
+        (false, "16777216.0 * 16777216.0 - 281474976710000.0"),
+    ] {
+        let mut opts = Options::default();
+        opts.projectm_flavor = projectm;
+        let src = format!("shader_body {{ for (float n = 0; n < {limit}; n++) ret += 0.1; }}");
+        let t = translate(PassKind::Comp, &src, &opts).unwrap();
+        assert!(t.wgsl.contains("g_loop_budget"), "{limit}");
+    }
+}

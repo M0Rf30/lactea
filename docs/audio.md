@@ -64,6 +64,9 @@ wave: [[f32;576];2], wave_len (=480), spectrum: [[f32;512];2] }`
 
 ## Deviations (what projectM does vs MD2 as in `third_party/md2`) and what we follow
 
+`BeatDrop` below is the `AnalysisMode` of a standalone `Analyzer`. The engine uses `Md3` under `Compat::MilkDrop3` and
+`ProjectM` otherwise, `Compat::MilkDrop2` included.
+
 | # | Topic | MD2 (BeatDrop `plugin.cpp`) | projectM | lactea |
 |---|---|---|---|---|
 | 1 | band split | Hz: bass 0-250, mid 250-4000, treb 4000-20000 Hz (`bin = hz/(sr/2/512)`, **inclusive** end bin), `.ini`-configurable | fixed thirds of the lower half: bins 0-84 / 85-169 / 170-255 (= 0-3.7 / 3.7-7.3 / 7.3-11 kHz @44.1k) | `ProjectM` default; `BeatDrop` reproduces Hz bands using the sample rate given to `Analyzer::new` |

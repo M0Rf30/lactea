@@ -1,8 +1,8 @@
 # projectM vs MilkDrop 2 divergences
 
 lactea defaults to projectM behaviour (the measurement oracle) and implements the MilkDrop 2
-behaviour behind `Compat::MilkDrop2` (render) / `AnalysisMode::BeatDrop` (audio). MD2
-references are to `third_party/md2/`. `Compat::MilkDrop3` is MilkDrop 2 plus the MilkDrop 3 deltas:
+behaviour behind `Compat::MilkDrop2`, except for the band analysis: under `Compat::MilkDrop2` the engine keeps
+projectM's (see "Audio"). MD2 references are to `third_party/md2/`. `Compat::MilkDrop3` is MilkDrop 2 plus the MilkDrop 3 deltas:
 every column below headed "MilkDrop 2" applies to it too, and its own differences are listed in
 [`md3.md`](md3.md).
 
@@ -82,6 +82,9 @@ Deliberately not copied: MD2's one-frame lag of comp-shader blur usage (`m_nHigh
 | Silence | all `*_rel` = 1.0 | 0 |
 | Shader FFT texture (`sampler_fft` / `sampler_wave`; rule `md2_shader_inputs`, MD2 only) | none: the samplers stay unresolved user textures | `BeatDropShaderFft` (`plugin.cpp:11621-11729`): last 2048 frames per channel, raised-cosine window, RMS normalisation (time constants 2 s / 5 s), scaling .175, noise floor .03, bass ramp, FPS-independent attack / decay, peak hold; two `R32Float` textures: `sampler_fft` 1024×2 (spectrum, peak), `sampler_wave` 480×2 (wave L, wave R = `fWaveform[ch][i] / 128`) |
 
+`Compat::MilkDrop2` takes only the shader FFT texture from the BeatDrop column. Its `bass` .. `treb_att`, waveform and
+spectrum come from `AnalysisMode::ProjectM`; `AnalysisMode::BeatDrop` is reachable through `lactea_audio::Analyzer` only.
+
 Input scaling: float PCM ×128; ring of 576 frames; mono duplicated; >2 channels ignored. See
 `docs/audio.md` for the full table.
 
@@ -120,7 +123,7 @@ Details and verification in [`md3.md`](md3.md).
 
 | Item | MilkDrop 2 / BeatDrop | MilkDrop 3 |
 |---|---|---|
-| Audio analysis (`md3_audio_analysis`, `AnalysisMode::Md3`) | BeatDrop: mono `(L+R)/2`, Hz bands, silence 0 | left channel only, 576-sample Hann FFT zero-padded to 1024 on the aligned 8-bit-quantised waveform times `VolumeSensitivity`, bins `[0,85)`, `[85,170)`, `[170,256)` summed, silence 1.0 |
+| Audio analysis (`md3_audio_analysis`, `AnalysisMode::Md3`) | BeatDrop: mono `(L+R)/2`, Hz bands, silence 0; `Compat::MilkDrop2` keeps projectM's analysis | left channel only, 576-sample Hann FFT zero-padded to 1024 on the aligned 8-bit-quantised waveform times `VolumeSensitivity`, bins `[0,85)`, `[85,170)`, `[170,256)` summed, silence 1.0 |
 | `get_fft` / `sampler_fft` data (`md3_shader_fft`) | BeatDrop (`md2_shader_inputs`, `BeatDropShaderFft`): mono 1024-bin RMS-normalised FFT of a 2048-sample window, FPS-independent attack / decay, `sqrt`, peak-hold row | left equalised spectrum, per-frame max-normalised, 0.2 gate, squared, 3-bin smear, attack `0.5a+0.5` / decay `0.1d+0.9` once per rendered frame; the state survives preset changes |
 | `FFTAttack` / `FFTDecay` (`md3_shader_fft`) | per state, blended in soft cuts | process-global, replaced by every preset import (file value or 0.5 / 0.7), never blended; a `.milk2` imports PRESET1 then PRESET2, so PRESET2's keys (or 0.5 / 0.7) win |
 | Shader prelude (`md3_shader_prelude`) | BeatDrop (`md2_shader_inputs`; `include.fx` of BeatDrop-Music-Visualizer, OfficialIncubo, master): functions `get_fft` = `sqrt(tex2D(sampler_fft, (saturate(pos), .25)).x)`, `get_fft_hz` `/22050`, `get_fft_peak[_hz]` (v = .75), `get_wave` (mono average of the rows .25 / .75), `get_wave_left` / `get_wave_right`, `HAS_FFT_PEAK`, `sampler_wave`, `_c14` mouse, `_c15` time, `_c16` date the `mouse*` / `sysTime*` / `sysDate*` macros, `aspect_sd` (`_c1`), the `SAMPLER*D` / `texture*D` / `tex1d` / `texcube` aliases and the `trunc` macro (`include.fx:18-20, 104, 119-135, 142-155, 187-231`) | `get_fft` without `sqrt` at v = 0.5, `get_fft_hz` `/24000`, none of the other helpers; `_c14` mouse, `mouse*` macros, `q33..q64` (`_qi.._qp`) |

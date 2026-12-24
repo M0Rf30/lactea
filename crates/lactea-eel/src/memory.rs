@@ -198,7 +198,8 @@ impl GlobalMemory {
     /// Bound the `loop()` / `while()` iterations of every context on this memory: at most `iterations` from now until
     /// the next [`refill_loop_budget`](Self::refill_loop_budget), shared by all of them. `None` (the default)
     /// leaves only the fixed cap of 4,194,304 per run. A loop that finds the budget spent ends as if its count were
-    /// reached, so a program always terminates and the outcome stays deterministic.
+    /// reached, so a program always terminates and the outcome stays deterministic. `memcpy` and `memset` count as one
+    /// iteration per 64 cells and do nothing once the budget cannot cover them.
     pub fn set_loop_budget(&self, iterations: Option<u64>) {
         let n = iterations.unwrap_or(u64::MAX);
         self.budget.loops.store(n, Relaxed);
@@ -251,6 +252,21 @@ impl GlobalMemory {
     /// Whether the memory budget refused an allocation.
     pub fn memory_budget_exhausted(&self) -> bool {
         self.budget.blocks_cut.load(Relaxed)
+    }
+
+    /// `n` loop iterations at once, all or nothing: a budget that cannot cover them is spent by the attempt.
+    pub(crate) fn take_loop_iterations(&self, n: u64) -> bool {
+        let left = self.budget.loops_left.load(Relaxed);
+        if left == u64::MAX {
+            return true;
+        }
+        if left < n {
+            self.budget.loops_cut.store(true, Relaxed);
+        }
+        self.budget
+            .loops_left
+            .store(left.saturating_sub(n), Relaxed);
+        left >= n
     }
 
     /// One loop iteration from the budget; `false` = spent, stop the loop.
@@ -355,39 +371,34 @@ impl LocalMem {
         }
     }
 
-    /// `prjm_eval_memory_copy`; offsets already converted with `(int32_t)(x + 0.0001)`.
+    /// The `(dest, src, count)` that `memcpy` moves, clipped to the buffer as `prjm_eval_memory_copy` does; `None` if
+    /// nothing is left. The arguments are already converted with `(int32_t)(x + 0.0001)`.
+    pub(crate) fn copy_range(dest: i32, src: i32, count: i32) -> Option<(usize, usize, usize)> {
+        // `i64`: the C code overflows `int32_t` here for offsets near its limits
+        let (dest, src) = (i64::from(dest), i64::from(src));
+        let skip = (-dest).max(-src).max(0);
+        let (dest, src) = (dest + skip, src + skip);
+        let count = (i64::from(count) - skip).min(MEM_ITEMS as i64 - dest.max(src));
+        (count > 0).then_some((dest as usize, src as usize, count as usize))
+    }
+
+    /// The `(dest, count)` that `memset` fills, clipped like [`copy_range`](Self::copy_range).
+    pub(crate) fn fill_range(dest: i32, count: i32) -> Option<(usize, usize)> {
+        Self::copy_range(dest, dest, count).map(|(dest, _, count)| (dest, count))
+    }
+
+    /// `prjm_eval_memory_copy`; the range comes from [`copy_range`](Self::copy_range).
     pub(crate) fn copy(
         &mut self,
-        mut dest: i32,
-        mut src: i32,
-        mut count: i32,
+        mut dest: usize,
+        mut src: usize,
+        mut count: usize,
         global: &GlobalMemory,
     ) {
-        if src < 0 {
-            count = count.wrapping_add(src);
-            dest = dest.wrapping_sub(src);
-            src = 0;
-        }
-        if dest < 0 {
-            count = count.wrapping_add(dest);
-            src = src.wrapping_sub(dest);
-            dest = 0;
-        }
-        let total = MEM_ITEMS as i32;
         while count > 0 {
-            let mut copy_len = count;
-            let max_dst = BLOCK_LEN as i32 - (dest & BLOCK_MASK as i32);
-            let max_src = BLOCK_LEN as i32 - (src & BLOCK_MASK as i32);
-            if dest >= total || src >= total {
-                break;
-            }
-            copy_len = copy_len.min(max_dst).min(max_src);
-            if copy_len < 1 {
-                break;
-            }
-            let (sb, so) = ((src as usize) >> 16, src as usize & BLOCK_MASK);
-            let (db, d_o) = ((dest as usize) >> 16, dest as usize & BLOCK_MASK);
-            let n = copy_len as usize;
+            let (sb, so) = (src >> 16, src & BLOCK_MASK);
+            let (db, d_o) = (dest >> 16, dest & BLOCK_MASK);
+            let n = count.min(BLOCK_LEN - so).min(BLOCK_LEN - d_o);
             // An unallocated source reads as zeros: zero the destination if it exists, but
             // never allocate a block only to hold zeros.
             if sb == db {
@@ -415,45 +426,34 @@ impl LocalMem {
                     }
                 }
             }
-            src += copy_len;
-            dest += copy_len;
-            count -= copy_len;
+            src += n;
+            dest += n;
+            count -= n;
         }
     }
 
-    /// `prjm_eval_memory_set`.
-    pub(crate) fn fill(&mut self, mut dest: i32, mut count: i32, val: f64, global: &GlobalMemory) {
-        if dest < 0 {
-            count = count.wrapping_add(dest);
-            dest = 0;
-        }
-        let total = MEM_ITEMS as i64;
-        if dest as i64 >= total {
-            return;
-        }
-        if dest as i64 + count as i64 > total {
-            count = (total - dest as i64) as i32;
-        }
-        if count < 1 {
-            return;
-        }
+    /// `prjm_eval_memory_set`; the range comes from [`fill_range`](Self::fill_range).
+    pub(crate) fn fill(
+        &mut self,
+        mut dest: usize,
+        mut count: usize,
+        val: f64,
+        global: &GlobalMemory,
+    ) {
         // Zero fill of an unallocated block changes nothing: skip the 512 KiB allocation.
         let zero = val.to_bits() == 0;
         while count > 0 {
-            let blk = (dest as usize) >> 16;
-            let off = dest as usize & BLOCK_MASK;
-            let mut n = BLOCK_LEN - off;
-            if n as i32 > count {
-                n = count as usize;
-            }
+            let blk = dest >> 16;
+            let off = dest & BLOCK_MASK;
+            let n = count.min(BLOCK_LEN - off);
             let slot = &mut self.blocks[blk];
             if (!zero || slot.is_some())
                 && let Some(b) = alloc_local(slot, global)
             {
                 b[off..off + n].fill(val);
             }
-            count -= n as i32;
-            dest += n as i32;
+            count -= n;
+            dest += n;
         }
     }
 }

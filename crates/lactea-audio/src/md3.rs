@@ -87,7 +87,8 @@ impl ShaderFft {
     /// * `S[i] = if t > s { s + (t - s) * ga } else { gd * s }` with `s = S[i]`; `t == s` takes
     ///   the decay branch, so a bin that has reached its target decays.
     ///
-    /// `attack` / `decay` are used as given (no clamping, as in MD3).
+    /// `attack` / `decay` are used as given (no clamping, as in MD3); a bin they
+    /// drive out of `f32`'s range starts over at 0.
     pub fn step(
         &mut self,
         spec: &[f32; SPECTRUM_BINS],
@@ -121,11 +122,13 @@ impl ShaderFft {
                 }
             }
             let cur = s[i];
-            s[i] = if t > cur {
+            let next = if t > cur {
                 cur + (t - cur) * ga
             } else {
                 gd * cur
             };
+            // a huge attack or decay overflows; the state would stay inf / NaN for good
+            s[i] = if next.is_finite() { next } else { 0.0 };
         }
         &self.s
     }

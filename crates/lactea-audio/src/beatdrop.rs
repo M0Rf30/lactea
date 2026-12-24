@@ -181,7 +181,8 @@ impl BeatDropShaderFft {
             } else {
                 *s += (mono - *s) * decay_per_frame;
             }
-            if *s < VISIBLE_FLOOR {
+            // an attack or decay above 1 can put a NaN here, which would never leave the state
+            if *s < VISIBLE_FLOOR || !s.is_finite() {
                 *s = 0.0;
             }
         }

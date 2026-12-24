@@ -326,6 +326,21 @@ fn shader_fft_ignores_nan_bins() {
 }
 
 #[test]
+fn shader_fft_recovers_from_a_huge_attack_and_decay() {
+    let spec = tone_spectrum();
+    let mut f = ShaderFft::new();
+    for _ in 0..50 {
+        let s = f.step(&spec, f32::MAX, f32::MAX);
+        assert!(s.iter().all(|x| x.is_finite()));
+    }
+    for _ in 0..4000 {
+        f.step(&spec, 0.5, 0.0);
+    }
+    let peak = f.state().iter().fold(0.0f32, |a, &b| a.max(b));
+    assert!((0.5..=1.5).contains(&peak), "{peak}");
+}
+
+#[test]
 fn shader_fft_sampling() {
     // an asymmetric ramp-like spectrum so that neighbouring texels differ
     let mut spec = [0.0f32; SPECTRUM_BINS];

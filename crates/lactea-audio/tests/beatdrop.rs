@@ -118,3 +118,21 @@ fn huge_samples_do_not_poison_the_state() {
     assert!((bin as i32 - 512).abs() <= 1, "bin {bin}");
     assert!(f.smoothed()[bin] > 0.05, "{}", f.smoothed()[bin]);
 }
+
+/// `(1 - attack).powf(..)` has no value for an attack above 1: the bins it hits must not stay NaN.
+#[test]
+fn an_attack_or_decay_above_one_does_not_poison_the_state() {
+    for (attack, decay) in [(4.0, 0.7), (0.5, 4.0), (f32::MAX, f32::MAX)] {
+        let mut f = BeatDropShaderFft::new();
+        f.push_pcm_f32(&tone(2048), 2);
+        for _ in 0..200 {
+            f.update(144.0, attack, decay);
+            assert!(f.smoothed().iter().chain(f.peak()).all(|x| x.is_finite()));
+        }
+        // the next preset asks for the usual values
+        for _ in 0..200 {
+            f.update(144.0, 0.5, 0.7);
+        }
+        assert!(f.smoothed()[SHADER_FFT_BINS / 2] > 0.05);
+    }
+}

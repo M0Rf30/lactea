@@ -84,6 +84,17 @@ class Bundle(unittest.TestCase):
         b = (self.build(self.root / "b") / "lactea-presets-3.zip").read_bytes()
         self.assertEqual(a, b)
 
+    def test_incomplete_reports_are_rejected(self):
+        report = self.root / "check.tsv"
+        full = report.read_text()
+        first = full.splitlines(keepends=True)[0]
+        for text in [full.replace(first, ""), full + first, full + row("Fractal/gone.milk") + "\n"]:
+            report.write_text(text)
+            with self.assertRaises(SystemExit) as e:
+                self.build(self.root / "out")
+            self.assertIn("do not match", str(e.exception))
+        self.assertFalse((self.root / "out").exists())
+
     def test_unsafe_paths_are_rejected(self):
         for p in ["../x.milk", "/abs.milk", "a//b.milk", "a/./b.milk", "C:/x.milk", "a\x01.milk", ""]:
             with self.assertRaises(ValueError, msg=p):

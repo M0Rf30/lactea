@@ -66,11 +66,14 @@ jobs:
       - run: cargo build --locked --release -p lactea-preset-check
       - name: render every preset
         run: |
+          pids=()
           for s in 0 1 2 3; do
             target/release/lactea-preset-check "$RUNNER_TEMP/cream" --textures "$TEXTURES" \
               --out "$RUNNER_TEMP/check-$s.tsv" --shard "$s" --shards 4 &
+            pids+=("$!")
           done
-          wait
+          # one by one: a bare `wait` succeeds whatever the runs return
+          for pid in "${pids[@]}"; do wait "$pid"; done
       - name: bundle
         run: >
           python3 scripts/preset_bundle.py build "$RUNNER_TEMP"/check-*.tsv

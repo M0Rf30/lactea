@@ -40,14 +40,21 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # lactea-app (alsa/pipewire/winit system libs) and lactea-eel-oracle (clones and builds
-      # projectm-eval) are not linted here. `approx_constant` is allowed: the MD2/projectM ports
+      # lactea-eel-oracle (clones and builds projectm-eval) is not linted here; lactea-app has its own step. `approx_constant` is allowed: the MD2/projectM ports
       # deliberately use its literals.
       - name: clippy (workspace minus app/eel-oracle)
         run: >
           cargo clippy --workspace --all-targets
           --exclude lactea-app --exclude lactea-eel-oracle
           -- -D warnings -A clippy::approx_constant
+      # The app as release.yml builds it for Linux, PipeWire included. In this job because the branch ruleset requires
+      # it: an update that breaks the build must not reach main, where the next release would be the first to notice.
+      - name: system libraries (lactea-app)
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          libasound2-dev libpipewire-0.3-dev libspa-0.2-dev clang pkg-config
+      - name: clippy (app, default features)
+        run: cargo clippy --locked -p lactea-app --all-targets -- -D warnings -A clippy::approx_constant
 
   test:
     name: test (no GPU, no oracle, no corpus)

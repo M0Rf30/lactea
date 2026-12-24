@@ -348,7 +348,8 @@ fn push_pcm<T>(
 ///
 /// No reference into the engine lives across a callback (each queue access is a short borrow of the
 /// raw pointer), so callbacks may call back into the handle. Nested calls only queue: the loop here
-/// delivers their events too, so delivery never recurses. `lactea_destroy` from a callback only
+/// delivers their events too, so delivery never recurses. Inside a `play_*` of the connected playlist the events wait
+/// for that call, which has the playlist borrowed and delivers them when it is done. `lactea_destroy` from a callback only
 /// sets `destroy_pending`; the engine is freed here once the loop is done. The thread-local last
 /// error is put back afterwards so it still belongs to the call that raised the events.
 ///
@@ -359,6 +360,7 @@ unsafe fn deliver_events(engine: *mut LacteaEngine) {
         match unsafe { engine.as_mut() } {
             Some(e)
                 if !e.outbox.delivering
+                    && !e.playlist_link.is_driving()
                     && (!e.outbox.queue.is_empty() || e.outbox.retry_playlist) =>
             {
                 e.outbox.delivering = true;
@@ -1025,6 +1027,8 @@ impl Drop for LacteaEngine {
 /// [`deliver_events`].
 fn notify_switch(e: &mut LacteaEngine, request: Option<SwitchRequest>) {
     if let Some(r) = request
+        // a frame drawn by the load callback: the playlist is switching already
+        && !e.playlist_link.is_driving()
         && (e.events.requested.is_some() || e.playlist_link.is_connected())
     {
         e.outbox.queue.push_back(Event::SwitchRequested {

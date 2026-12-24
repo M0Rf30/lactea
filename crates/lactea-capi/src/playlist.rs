@@ -14,7 +14,9 @@
 //! engine.
 //!
 //! The load callback must not call functions on the same playlist handle: it runs inside the playlist call, which
-//! has the handle borrowed. It may use the engine, and may destroy it (the playlist then loads nothing more). The
+//! has the handle borrowed; such a call does nothing and sets `lactea_last_error`. It may use the engine, and may
+//! destroy it (the playlist then loads nothing more). What it raises on the connected engine is reported when the
+//! playlist call has finished its work, and a frame it renders requests no switch: one is under way. The
 //! switched/failed callbacks and the engine's own callbacks run after the playlist call has finished its work and
 //! released the handle, so they may call anything, including `lactea_render*` (whose switch request the playlist
 //! answers by playing the next preset); only `lactea_playlist_destroy` is not allowed from a playlist callback.
@@ -60,7 +62,8 @@ pub type LacteaPlaylistSwitchFailedFn = Option<
 
 /// Loads the preset at `index` yourself (`projectm_playlist_preset_load_event`): return `true` when
 /// handled (the playlist then does nothing else and raises no switched event), `false` to let it
-/// load the file.
+/// load the file. It must not use the playlist (such a call does nothing and sets `lactea_last_error`); it may use
+/// the engine, whose callbacks then run once the playlist call has finished its work.
 pub type LacteaPlaylistLoadFn = Option<
     unsafe extern "C" fn(
         index: u32,
@@ -88,6 +91,12 @@ impl Link {
     pub(crate) fn is_connected(&self) -> bool {
         !self.0.is_null()
     }
+
+    /// The playlist is inside a `play_*`: nothing that may reach its handle can run now.
+    pub(crate) fn is_driving(&self) -> bool {
+        // only the field, see `Drop`
+        self.is_connected() && unsafe { (*self.0).driving.get() }
+    }
 }
 
 impl Drop for Link {
@@ -105,6 +114,8 @@ pub struct LacteaPlaylist {
     /// The connected engine, NULL when none. A cell because a host callback inside a `play_*` may destroy the engine,
     /// which clears this through [`Link`]: the loader reads it again for every load.
     engine: Cell<*mut LacteaEngine>,
+    /// A `play_*` is running and has `pl` borrowed, possibly with the host's load callback on the stack.
+    driving: Cell<bool>,
     switched: LacteaPlaylistSwitchedFn,
     switched_user: *mut c_void,
     failed: LacteaPlaylistSwitchFailedFn,
@@ -162,16 +173,30 @@ unsafe fn read_str(p: *const c_char) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Run `f` on a valid handle; NULL sets the error and gives `default` (also the result of a panic).
+/// Whether a call may use `h`: sets the error for NULL, and for a call from inside the load callback of `h`.
+fn usable(h: *mut LacteaPlaylist) -> bool {
+    if h.is_null() {
+        set_error("playlist is NULL");
+        return false;
+    }
+    // only the field: a running `play_*` holds the rest of the handle
+    if unsafe { (*h).driving.get() } {
+        set_error("the playlist cannot be used from its own load callback");
+        return false;
+    }
+    true
+}
+
+/// Run `f` on a [`usable`] handle; otherwise the result is `default` (also that of a panic).
 fn with_pl<T: Copy>(
     h: *mut LacteaPlaylist,
     default: T,
     f: impl FnOnce(&mut LacteaPlaylist) -> T,
 ) -> T {
-    guard_value(default, || match unsafe { h.as_mut() } {
-        Some(p) => f(p),
-        None => {
-            set_error("playlist is NULL");
+    guard_value(default, || {
+        if usable(h) {
+            f(unsafe { &mut *h })
+        } else {
             default
         }
     })
@@ -215,6 +240,7 @@ pub unsafe extern "C" fn lactea_playlist_create(engine: *mut LacteaEngine) -> *m
         let h = Box::into_raw(Box::new(LacteaPlaylist {
             pl,
             engine: Cell::new(std::ptr::null_mut()),
+            driving: Cell::new(false),
             switched: None,
             switched_user: std::ptr::null_mut(),
             failed: None,
@@ -235,7 +261,7 @@ pub unsafe extern "C" fn lactea_playlist_create(engine: *mut LacteaEngine) -> *m
 /// `playlist` NULL or a handle from `lactea_playlist_create`, not used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lactea_playlist_destroy(playlist: *mut LacteaPlaylist) {
-    if playlist.is_null() {
+    if playlist.is_null() || !usable(playlist) {
         return;
     }
     guard_value((), || {
@@ -604,6 +630,24 @@ pub unsafe extern "C" fn lactea_playlist_get_position(playlist: *mut LacteaPlayl
     with_pl(playlist, 0, |p| p.pl.position())
 }
 
+/// Marks the playlist as inside a `play_*` while it lives.
+struct Driving(*const Cell<bool>);
+
+impl Driving {
+    /// # Safety
+    /// `flag` valid until the result is dropped.
+    unsafe fn new(flag: *const Cell<bool>) -> Self {
+        unsafe { (*flag).set(true) };
+        Self(flag)
+    }
+}
+
+impl Drop for Driving {
+    fn drop(&mut self) {
+        unsafe { (*self.0).set(false) };
+    }
+}
+
 type Loader<'a> = &'a mut dyn FnMut(LoadRequest<'_>) -> Result<(), String>;
 
 /// Load attempts one engine-driven switch makes per engine call. A list full of broken presets would otherwise load
@@ -620,18 +664,20 @@ fn drive(
     run: impl FnOnce(&mut Playlist, Loader<'_>) -> u32,
 ) -> u32 {
     guard_value(0, || {
-        if h.is_null() {
-            set_error("playlist is NULL");
+        if !usable(h) {
             return 0;
         }
         // The only borrow of the handle: it ends before any engine callback runs. Delivering the engine's events
         // can reach this handle again (a failed-load callback that renders, and that render's switch request is
-        // answered by `handle_switch_request`), so nothing may be borrowed across it. Only the load callback, which
-        // runs inside `run`, has the handle borrowed.
+        // answered by `handle_switch_request`), so nothing may be borrowed across it. The load callback, which runs
+        // inside `run`, has `pl` borrowed: `driving` keeps every other call off the handle meanwhile, and makes
+        // `deliver_events` leave the engine's events for the call below.
         let (position, queued, handled, engine, hooks) = {
-            let p = unsafe { &mut *h };
-            let (load, load_user) = (p.load, p.load_user);
-            let engine = &p.engine;
+            let _driving = unsafe { Driving::new(&raw const (*h).driving) };
+            // `pl` alone is borrowed exclusively: `engine` and `driving` are read and written from the callback
+            let pl = unsafe { &mut (*h).pl };
+            let (load, load_user) = unsafe { ((*h).load, (*h).load_user) };
+            let engine = unsafe { &(*h).engine };
             let handled = Cell::new(false);
             let mut loader = |req: LoadRequest<'_>| -> Result<(), String> {
                 if let Some(cb) = load {
@@ -644,15 +690,16 @@ fn drive(
                 // the callback may have destroyed the engine: the pointer is read after it
                 load_file(engine.get(), req.filename, req.hard_cut)
             };
-            p.pl.set_attempt_limit(limit);
-            let position = run(&mut p.pl, &mut loader);
+            pl.set_attempt_limit(limit);
+            let position = run(pl, &mut loader);
             if limit.is_some()
-                && p.pl.has_pending_retry()
-                && let Some(e) = unsafe { p.engine.get().as_mut() }
+                && pl.has_pending_retry()
+                && let Some(e) = unsafe { engine.get().as_mut() }
             {
                 e.outbox.retry_playlist = true;
             }
             // taken now: a nested drive on this handle must not deliver (or mis-flag) this call's events
+            let p = unsafe { &*h };
             let queued = std::mem::take(&mut *p.events.borrow_mut());
             let hooks = (p.switched, p.switched_user, p.failed, p.failed_user);
             (position, queued, handled.get(), p.engine.get(), hooks)
@@ -1307,6 +1354,111 @@ mod tests {
             assert_eq!(lactea_playlist_size(h), 2);
             // the nested switch is reported first, then the outer one
             assert_eq!(seen.switched, [(false, 1), (true, 0)]);
+            lactea_playlist_destroy(h);
+            lactea_destroy(e);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a load callback that uses the engine and the playlist from inside a `play_*` saw.
+    struct Nested {
+        engine: *mut LacteaEngine,
+        playlist: *mut LacteaPlaylist,
+        loads: Vec<u32>,
+        /// The playlist's size as read by the load callback, and the error that call set.
+        inside: Option<(u32, String)>,
+        failures: u32,
+        /// `loads` when the failed-load callback ran.
+        loads_at_failure: usize,
+    }
+
+    /// Fails a load on the engine and renders past the display time, then declines.
+    unsafe extern "C" fn nested_load(
+        index: u32,
+        _f: *const c_char,
+        _hard: bool,
+        user: *mut c_void,
+    ) -> bool {
+        let user = user.cast::<Nested>();
+        unsafe {
+            (*user).loads.push(index);
+            if (*user).loads.len() == 1 {
+                let (e, h) = ((*user).engine, (*user).playlist);
+                // an empty preset is an error: raises the engine's failed-load callback
+                assert_ne!(
+                    lactea_load_preset(e, null_mut(), 0, null_mut()),
+                    LacteaStatus::Ok
+                );
+                assert_eq!(lactea_render(e, 100.0, 1), LacteaStatus::Ok);
+                let size = lactea_playlist_size(h);
+                let error = CStr::from_ptr(lactea_last_error()).to_string_lossy().into();
+                assert_eq!(lactea_playlist_play_next(h, true), 0);
+                lactea_playlist_destroy(h);
+                (*user).inside = Some((size, error));
+            }
+        }
+        false
+    }
+
+    unsafe extern "C" fn play_next_on_failure(
+        _preset: *const c_char,
+        _message: *const c_char,
+        user: *mut c_void,
+    ) {
+        let user = user.cast::<Nested>();
+        unsafe {
+            (*user).failures += 1;
+            (*user).loads_at_failure = (*user).loads.len();
+            lactea_playlist_play_next((*user).playlist, true);
+        }
+    }
+
+    /// Everything the load callback raises on the engine waits until the playlist is no longer borrowed.
+    #[test]
+    fn a_load_callback_may_fail_loads_and_render_on_the_engine() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("lactea-capi-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe {
+            let h = lactea_playlist_create(e);
+            for f in ["a.milk", "b.milk", "c.milk"] {
+                let path = dir.join(f);
+                std::fs::write(&path, lactea::IDLE_PRESET).unwrap();
+                let path = CString::new(path.to_str().unwrap()).unwrap();
+                assert!(lactea_playlist_add_preset(h, path.as_ptr(), false));
+            }
+            let mut s = std::mem::MaybeUninit::<LacteaSwitchSettings>::uninit();
+            lactea_get_switch_settings(e, s.as_mut_ptr());
+            let mut s = s.assume_init();
+            (s.preset_duration, s.easter_egg, s.soft_cut_duration) = (1.0, 0.0, 0.0);
+            assert_eq!(lactea_set_switch_settings(e, &s), LacteaStatus::Ok);
+            assert_eq!(lactea_playlist_set_position(h, 0, true), 0);
+
+            let mut state = Nested {
+                engine: e,
+                playlist: h,
+                loads: Vec::new(),
+                inside: None,
+                failures: 0,
+                loads_at_failure: 0,
+            };
+            let user = (&raw mut state).cast();
+            lactea_playlist_set_preset_load_event_callback(h, Some(nested_load), user);
+            lactea_set_switch_failed_callback(e, Some(play_next_on_failure), user);
+            // plays b; the failure is reported afterwards and its callback plays c. The frame asked for no switch.
+            assert_eq!(lactea_playlist_play_next(h, true), 1);
+            assert_eq!(state.loads, [1, 2]);
+            assert_eq!((state.failures, state.loads_at_failure), (1, 1));
+            assert_eq!(lactea_playlist_get_position(h), 2);
+            // the handle refused the calls made inside the load callback, its destruction included
+            let (size, error) = state.inside.take().unwrap();
+            assert_eq!(size, 0);
+            assert!(error.contains("load callback"), "{error}");
+            assert_eq!(lactea_playlist_size(h), 3);
             lactea_playlist_destroy(h);
             lactea_destroy(e);
         }

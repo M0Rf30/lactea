@@ -20,6 +20,7 @@ cargo clippy --workspace --all-targets --exclude lactea-app --exclude lactea-eel
 python3 fixtures/audio/gen_audio.py              # test audio, stdlib only
 cargo test --workspace --exclude lactea-app
 cargo check -p lactea-app --no-default-features --features engine
+cargo clippy -p lactea-app --all-targets -- -D warnings -A clippy::approx_constant   # needs PipeWire headers and clang
 ```
 
 Tests that need a GPU, the projectM preset collection or the reference build skip themselves with a

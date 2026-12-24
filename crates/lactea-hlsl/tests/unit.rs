@@ -302,30 +302,52 @@ fn derivative_uniformity_directive_is_optional() {
 /// Mutated corpus shaders (truncated / with deleted characters) must produce errors, never panics.
 #[test]
 fn malformed_input_never_panics() {
-    let cases = corpus_cases();
-    if cases.is_empty() {
-        return;
+    // the corpus is not installed everywhere (CI): shaders that cover the grammar are always mutated
+    const SEEDS: [&str; 3] = [
+        "#define K 3\n#define SQ(x) ((x)*(x))\nsampler sampler_cells;\nuniform float4 texsize_cells;\n\
+         static const float2 dz[2] = { float2(1, 0), float2(0, 1) };\n\
+         float3 pick(float2 p, inout float w) { w += SQ(p.x); return tex2D(sampler_cells, p).xyz; }\n\
+         shader_body {\n  float w = 0;\n  for (int i = 0; i < K; i++) ret += pick(uv + dz[i % 2] * texsize.zw, w);\n\
+           ret = lerp(ret, GetBlur1(uv), saturate(w)) - 0.004;\n}",
+        "#if 0\n junk\n#elif defined(GetMain)\n#undef GetMain\n#endif\nfloat2x2 rot2;\n\
+         shader_body {\n  float2x2 m = float2x2(cos(time), -sin(time), sin(time), cos(time));\n\
+           float2 p = mul(m, uv - 0.5) * aspect.xy;\n  int n = 0;\n  while (n < 4) { p = abs(p) / dot(p, p) - 0.7; n++; if (p.x > 9) break; }\n\
+           ret = p.xyx * float3(1, 0.5, .25);\n  ret.yz *= (rad > 0.5) ? ang : -bass_att;\n}",
+        "float3 g = 1.5e-1;\nmatrix<float, 3, 3> m3;\nstatic float3 sb = 0;\n\
+         shader_body {\n  float sa = q1; sb = tex3D(sampler_noisevol_lq, float3(uv, time)).xyz;\n\
+           do { sa -= 1; } while (sa > 0);\n  float v[3]; v[0] = v[1] = sa; v[2] = fmod(roam_cos.x, 2);\n\
+           ret = pow(sb, g) * (float3)v[2] + (_qa.x == 0 && !(v[1] >= 1) || rand_preset.x < 1);\n}",
+    ];
+    let mut cases: Vec<(PassKind, String, usize)> = Vec::new();
+    for seed in SEEDS {
+        for kind in [PassKind::Warp, PassKind::Comp] {
+            translate(kind, seed, &Options::default()).unwrap_or_else(|e| panic!("{e}\n{seed}"));
+            cases.push((kind, seed.to_string(), 200));
+        }
+    }
+    for c in corpus_cases().into_iter().step_by(7) {
+        cases.push((c.kind, c.text, 3));
     }
     let mut rng = common::gpu::Rng(0xfeed);
     let mut inputs: Vec<(PassKind, String)> = Vec::new();
-    for c in cases.iter().step_by(7) {
-        let chars: Vec<char> = c.text.chars().collect();
+    for (kind, text, rounds) in cases {
+        let chars: Vec<char> = text.chars().collect();
         if chars.len() < 4 {
             continue;
         }
-        for _ in 0..3 {
+        for _ in 0..rounds {
             let cut = (rng.next() as usize) % chars.len();
-            inputs.push((c.kind, chars[..cut].iter().collect()));
+            inputs.push((kind, chars[..cut].iter().collect()));
             let mut m = chars.clone();
             for _ in 0..3 {
                 let k = (rng.next() as usize) % m.len();
                 m.remove(k);
             }
-            inputs.push((c.kind, m.iter().collect()));
+            inputs.push((kind, m.iter().collect()));
             let mut m = chars.clone();
             let k = (rng.next() as usize) % m.len();
             m[k] = ['(', ')', '{', '}', ';', '.', ',', '[', '*', '#'][(rng.next() % 10) as usize];
-            inputs.push((c.kind, m.iter().collect()));
+            inputs.push((kind, m.iter().collect()));
         }
     }
     let panics = par_map(&inputs, |(k, s)| {
@@ -746,6 +768,17 @@ fn vector_and_matrix_dimensions_are_checked() {
             Options::default()
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn one_row_and_one_column_matrices_are_vectors() {
+    // `trg` validates the WGSL
+    trg(
+        PassKind::Warp,
+        "",
+        "matrix<float, 1, 4> r = 0; matrix<float, 3, 1> c = 1; matrix<float, 1, 1> s = 2;\n\
+         r.x = uv.x; ret = c * s + r.xyz;",
     );
 }
 

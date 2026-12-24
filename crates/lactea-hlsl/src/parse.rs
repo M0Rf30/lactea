@@ -210,15 +210,20 @@ impl Parser {
         if name == "matrix" && self.is_p_at(1, "<") {
             self.i += 2;
             let sc = self.ident()?;
-            if !matches!(builtin_type(&sc, false), Some(Ty::Sc(_))) {
-                return perr(format!("unknown matrix element type `{sc}`"));
-            }
+            let sc = match builtin_type(&sc, false) {
+                Some(Ty::Sc(s)) => s,
+                _ => return perr(format!("unknown matrix element type `{sc}`")),
+            };
             self.expect(",")?;
             let r = self.dim_lit()?;
             self.expect(",")?;
             let c = self.dim_lit()?;
             self.expect(">")?;
-            return Ok(Some(Ty::Mat(r, c)));
+            // WGSL has no one-row or one-column matrix: a vector, like `float1x4` in `builtin_type`
+            return Ok(Some(match (r, c) {
+                (1, n) | (n, 1) => Ty::vec(sc, n),
+                _ => Ty::Mat(r, c),
+            }));
         }
         if let Some(t) = self.type_of_name(&name) {
             self.i += 1;

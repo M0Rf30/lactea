@@ -401,6 +401,43 @@ fn emit_call(n: usize, sy: &Sym, buf: &mut Vec<u8>, l_text: Option<Vec<u8>>, mut
     }
 }
 
+/// Whether a scan back over `s` ends at its start at the level it began, never below: the parentheses pair up.
+fn is_balanced(s: &[u8]) -> bool {
+    let mut open = 0usize;
+    for &c in s.iter().rev() {
+        match c {
+            b')' => open += 1,
+            b'(' if open == 0 => return false,
+            b'(' => open -= 1,
+            _ => {}
+        }
+    }
+    open == 0
+}
+
+/// A `&&` / `||` chain at the end of the output, `_and(_or(a,b),c)`. Its left operand is always the whole chain so far;
+/// scanning and moving that for every term would be quadratic, so the calls' heads are kept here until the chain ends.
+struct Chain {
+    /// Where the chain starts in the output, without its heads.
+    start: usize,
+    /// Its end: a term that follows directly extends it.
+    end: usize,
+    /// The functions, innermost first.
+    funcs: Vec<&'static str>,
+}
+
+impl Chain {
+    /// Insert the missing heads.
+    fn close(self, buf: &mut Vec<u8>) {
+        let tail = buf.split_off(self.start);
+        for f in self.funcs.iter().rev() {
+            buf.extend_from_slice(f.as_bytes());
+            buf.push(b'(');
+        }
+        buf.extend_from_slice(&tail);
+    }
+}
+
 // `rewrite` is the recursive function (the right operand of an operator is rewritten by a nested
 // call), so every scan that does not recurse lives in a helper of its own: they keep the frame of
 // a nesting level small, which matters for the stack budget of `Context::set_max_depth`.
@@ -412,6 +449,7 @@ fn rewrite(src: &[u8], depth: u32, max_depth: u32) -> Result<Vec<u8>, ()> {
     let mut buf: Vec<u8> = Vec::with_capacity(src.len() + 64);
     let mut p = 0usize;
     let mut semicnt = 0i32;
+    let mut chain: Option<Chain> = None;
 
     while at(p) != 0 {
         if at(p) == b'/' {
@@ -458,7 +496,15 @@ fn rewrite(src: &[u8], depth: u32, max_depth: u32) -> Result<Vec<u8>, ()> {
                 .position(|s| c == s.op[0] && (s.op[1] == 0 || at(p) == s.op[1]));
             if let Some(n) = found {
                 let sy = &SYMBOLS[n];
-                let l_text = split_left(&mut buf, sy, max_depth)?;
+                let extends = sy.bool_chain() && chain.as_ref().is_some_and(|c| c.end == buf.len());
+                let l_text = if extends {
+                    None
+                } else {
+                    if let Some(c) = chain.take() {
+                        c.close(&mut buf);
+                    }
+                    split_left(&mut buf, sy, max_depth)?
+                };
                 if sy.op[1] != 0 {
                     p += 1;
                 }
@@ -466,6 +512,25 @@ fn rewrite(src: &[u8], depth: u32, max_depth: u32) -> Result<Vec<u8>, ()> {
                 let rp = right_end(src, p, sy.rscan);
                 let r_text = rewrite(&src[r_begin..rp.min(src.len())], depth + 1, max_depth)?;
                 p = rp;
+                if sy.bool_chain() {
+                    let balanced = is_balanced(&r_text);
+                    let c = chain.get_or_insert_with(|| Chain {
+                        start: buf.len(),
+                        end: 0,
+                        funcs: Vec::new(),
+                    });
+                    c.funcs.push(sy.func);
+                    buf.extend_from_slice(&l_text.unwrap_or_default());
+                    buf.push(b',');
+                    buf.extend_from_slice(&r_text);
+                    buf.push(b')');
+                    c.end = buf.len();
+                    // the next scan would not stop where this operand's did
+                    if !balanced && let Some(c) = chain.take() {
+                        c.close(&mut buf);
+                    }
+                    continue;
+                }
                 emit_call(n, sy, &mut buf, l_text, r_text);
                 if n == SYM_BRACKET && at(p) == b']' {
                     p += 1;
@@ -474,6 +539,9 @@ fn rewrite(src: &[u8], depth: u32, max_depth: u32) -> Result<Vec<u8>, ()> {
             }
         }
         buf.push(c);
+    }
+    if let Some(c) = chain {
+        c.close(&mut buf);
     }
     Ok(buf)
 }
@@ -491,6 +559,16 @@ mod tests {
         String::from_utf8(preprocess(s.as_bytes(), 1000).unwrap()).unwrap()
     }
 
+    /// In quadratic time this takes over a minute.
+    #[test]
+    fn long_bool_chains_are_rewritten_in_linear_time() {
+        let n = 200_000;
+        let start = std::time::Instant::now();
+        let out = pp(&format!("a=1{};", "&&b".repeat(n)));
+        assert_eq!(out.len(), "_set(a,1);".len() + n * "_and(,b)".len());
+        assert!(start.elapsed().as_secs() < 10);
+    }
+
     #[test]
     fn rewrites_like_the_c_pass() {
         assert_eq!(pp("a=b;"), "_set(a,b);");
@@ -499,6 +577,12 @@ mod tests {
         assert_eq!(pp("a=2^3^2"), "_set(a,pow(pow(2,3),2))");
         assert_eq!(pp("-7%3"), "-_mod(7,3)");
         assert_eq!(pp("a||b&&c"), "_and(_or(a,b),c)");
+        assert_eq!(pp("a||b&&c;d&&e"), "_and(_or(a,b),c);_and(d,e)");
+        assert_eq!(
+            pp("x=(a&&b||c)+1?d&&e:f"),
+            "_set(x,_if((_or(_and(a,b),c))+1,_and(d,e),f))"
+        );
+        assert_eq!(pp("a&&b==1||c"), "_or(_and(a,_equal(b,1)),c)");
         assert_eq!(pp("x[1]"), "_mem((x)+(1))");
         assert_eq!(pp("gmem[i]"), "_gmem(i)");
         assert_eq!(pp("if(a;b,c)"), "if(a%b,c)");

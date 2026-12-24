@@ -5,7 +5,7 @@
 //!   render into the image (`lactea_create_vulkan`, `lactea_render_to_vk_image`) and reads it back.
 //!
 //! Skipped (with a note) without a GPU adapter, a C compiler, or (Vulkan example) the Vulkan
-//! headers / loader. Headers outside the default include path: `VULKAN_INCLUDE_DIR=/path/include`.
+//! headers / loader; with `LACTEA_REQUIRE_GPU` set each of those is a failure. Headers outside the default include path: `VULKAN_INCLUDE_DIR=/path/include`.
 
 #![cfg(unix)]
 
@@ -21,6 +21,15 @@ fn profile_dir() -> PathBuf {
         .and_then(Path::parent)
         .expect("test binary outside target/<profile>/{deps,build}")
         .to_path_buf()
+}
+
+/// Notes why a test does nothing, or fails it if `LACTEA_REQUIRE_GPU` is set.
+fn skip(why: impl std::fmt::Display) {
+    assert!(
+        std::env::var_os("LACTEA_REQUIRE_GPU").is_none(),
+        "{why} (LACTEA_REQUIRE_GPU is set)"
+    );
+    eprintln!("skipping: {why}");
 }
 
 fn have_gpu() -> bool {
@@ -80,7 +89,7 @@ fn compile(
     match build {
         Ok(b) => Ok(Some((out, b))),
         Err(e) => {
-            eprintln!("skipping: cannot run C compiler `{cc}`: {e}");
+            skip(format_args!("cannot run C compiler `{cc}`: {e}"));
             Ok(None)
         }
     }
@@ -102,7 +111,7 @@ fn run_ok(exe: &Path, args: &[&str]) {
 #[test]
 fn c_example_renders_non_black_frames() {
     if !have_gpu() {
-        eprintln!("skipping: no wgpu adapter");
+        skip("no wgpu adapter");
         return;
     }
     let libdir = library_dir();
@@ -120,7 +129,7 @@ fn c_example_renders_non_black_frames() {
 #[test]
 fn vulkan_host_renders_into_its_own_image() {
     if !have_gpu() {
-        eprintln!("skipping: no wgpu adapter");
+        skip("no wgpu adapter");
         return;
     }
     let libdir = library_dir();
@@ -137,9 +146,9 @@ fn vulkan_host_renders_into_its_own_image() {
     let stderr = String::from_utf8_lossy(&build.stderr);
     if !build.status.success() {
         if stderr.contains("vulkan/vulkan.h") || stderr.contains("-lvulkan") {
-            eprintln!(
-                "skipping: Vulkan headers or loader not installed (VULKAN_INCLUDE_DIR?):\n{stderr}"
-            );
+            skip(format_args!(
+                "Vulkan headers or loader not installed (VULKAN_INCLUDE_DIR?):\n{stderr}"
+            ));
             return;
         }
         panic!("C compile failed:\n{stderr}");
@@ -147,7 +156,7 @@ fn vulkan_host_renders_into_its_own_image() {
     // The host picks the first Vulkan device the loader offers; exit status 2 = none.
     let run = Command::new(&exe).output().expect("run vulkan example");
     if run.status.code() == Some(2) {
-        eprintln!("skipping: {}", String::from_utf8_lossy(&run.stderr));
+        skip(String::from_utf8_lossy(&run.stderr));
         return;
     }
     run_ok(&exe, &[]);

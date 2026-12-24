@@ -40,14 +40,25 @@ const audioCtx = new AudioContext();
 const pcm = [];
 let tap = null;
 let micStream = null;
+let micPending = false;
+// bumped by every start and stop, so a permission prompt answered after that cannot open the microphone
+let micSeq = 0;
 let mediaSource = null;
 
-async function ensureTap() {
-  if (tap) return tap;
+// One worklet, also when several callers ask while its module is still loading.
+function ensureTap() {
+  tap ??= createTap().catch((e) => {
+    tap = null;
+    throw e;
+  });
+  return tap;
+}
+
+async function createTap() {
   const url = URL.createObjectURL(new Blob([TAP_SRC], { type: "text/javascript" }));
   await audioCtx.audioWorklet.addModule(url);
-  tap = new AudioWorkletNode(audioCtx, "lactea-tap", { channelCount: 2, channelCountMode: "explicit" });
-  tap.port.onmessage = (e) => {
+  const node = new AudioWorkletNode(audioCtx, "lactea-tap", { channelCount: 2, channelCountMode: "explicit" });
+  node.port.onmessage = (e) => {
     pcm.push(e.data);
     // the frame loop drains this; while the tab is hidden keep only the last ~0.5 s
     if (pcm.length > 16) pcm.splice(0, pcm.length - 16);
@@ -55,8 +66,8 @@ async function ensureTap() {
   // a muted sink keeps the worklet pulled by the graph
   const mute = audioCtx.createGain();
   mute.gain.value = 0;
-  tap.connect(mute).connect(audioCtx.destination);
-  return tap;
+  node.connect(mute).connect(audioCtx.destination);
+  return node;
 }
 
 async function playFile(file) {
@@ -75,6 +86,8 @@ async function playFile(file) {
 }
 
 function stopMic() {
+  micSeq++;
+  micPending = false;
   if (!micStream) return;
   micStream.getTracks().forEach((t) => t.stop());
   micStream = null;
@@ -82,15 +95,27 @@ function stopMic() {
 }
 
 async function toggleMic() {
-  if (micStream) return stopMic();
+  if (micStream || micPending) return stopMic();
+  const seq = ++micSeq;
+  micPending = true;
   $("player").pause();
-  const node = await ensureTap();
-  micStream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-  });
-  audioCtx.createMediaStreamSource(micStream).connect(node);
-  await audioCtx.resume();
+  try {
+    const node = await ensureTap();
+    if (seq !== micSeq) return;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+    if (seq !== micSeq) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    micStream = stream;
+    audioCtx.createMediaStreamSource(stream).connect(node);
+  } finally {
+    if (seq === micSeq) micPending = false;
+  }
   $("mic").textContent = "🎤 Stop";
+  await audioCtx.resume();
 }
 
 // ---- presets ---------------------------------------------------------------------------------
@@ -189,6 +214,7 @@ per_frame_2=wave_g = 0.5 + 0.5*sin(time*2); zoom = 1.01 + 0.02*bass;
 /** Presets deployed next to the page (`PRESETS=dir build.sh`), else the built-in ones. */
 async function loadBundled() {
   const builtin = () => {
+    if (playlist.length) return; // files dropped while the page was still loading
     const enc = new TextEncoder();
     playlist = BUILTIN.map((p) => ({ name: p.name, bytes: async () => enc.encode(p.milk) }));
     return show(0, 0);
@@ -211,6 +237,7 @@ async function loadBundled() {
       }
     }),
   );
+  if (playlist.length) return;
   playlist = (index.presets ?? []).map((n) => ({
     name: n.replace(PRESET_RE, ""),
     bytes: async () => {

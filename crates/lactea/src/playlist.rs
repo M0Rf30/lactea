@@ -304,6 +304,7 @@ impl Playlist {
     pub fn clear(&mut self) {
         self.history.clear();
         self.items.clear();
+        self.position = 0;
         self.retry = None;
     }
 
@@ -463,12 +464,27 @@ impl Playlist {
     }
 
     /// Removes the items the current filter rejects (items filtered out earlier do not come back).
-    /// Clears the history if anything was removed. Returns the number removed.
+    /// Clears the history if anything was removed; the position and a parked retry move like in
+    /// [`Playlist::remove_preset`]. Returns the number removed.
     pub fn apply_filter(&mut self) -> u32 {
-        let before = self.items.len();
+        let (position, retry) = (self.position, self.retry.map_or(0, |r| r.index));
+        let (mut index, mut removed) = (0u32, 0u32);
+        let (mut before_position, mut before_retry) = (0u32, 0u32);
         let f = &self.filter;
-        self.items.retain(|i| f.passes(i));
-        let removed = (before - self.items.len()) as u32;
+        self.items.retain(|i| {
+            let keep = f.passes(i);
+            if !keep {
+                removed += 1;
+                before_position += u32::from(index < position);
+                before_retry += u32::from(index < retry);
+            }
+            index += 1;
+            keep
+        });
+        self.position -= before_position;
+        if let Some(r) = &mut self.retry {
+            r.index -= before_retry;
+        }
         if removed != 0 {
             self.history.clear();
         }
@@ -519,7 +535,12 @@ impl Playlist {
     where
         L: FnMut(LoadRequest<'_>) -> Result<(), String>,
     {
-        if let Some(r) = self.retry.take() {
+        if let Some(mut r) = self.retry.take() {
+            // removals since then may have left it past the end
+            if r.index as usize >= self.items.len() {
+                r.index = 0;
+            }
+            self.position = r.index;
             self.run_attempts(r.index, r.hard_cut, r.failed, &mut load);
         }
         self.position()
@@ -538,13 +559,10 @@ impl Playlist {
 
     // ---- navigation -----------------------------------------------------------------------
 
-    /// Current position (0 for an empty list).
+    /// Current position (0 for an empty list), always that of an item: the last one when the item played was the
+    /// last and is gone.
     pub fn position(&self) -> u32 {
-        if self.items.is_empty() {
-            0
-        } else {
-            self.position
-        }
+        self.position.min(self.len().saturating_sub(1))
     }
 
     /// Played positions, oldest first (at most [`MAX_HISTORY`]).
@@ -553,7 +571,9 @@ impl Playlist {
     }
 
     fn push_history(&mut self) {
-        if self.history.back() == Some(&self.position) {
+        // past the end when the item played was the last and has been removed: nothing to come back to
+        if self.position as usize >= self.items.len() || self.history.back() == Some(&self.position)
+        {
             return;
         }
         self.history.push_back(self.position);
@@ -620,9 +640,6 @@ impl Playlist {
             return None;
         }
         self.push_history();
-        if index == self.position {
-            return Some(self.position);
-        }
         self.position = if index as usize >= self.items.len() {
             0
         } else {
@@ -896,6 +913,76 @@ mod tests {
         q.set_index(2);
         q.remove_preset(2);
         assert_eq!(q.play_last(false, ok), 0); // history [0] -> back to a
+    }
+
+    #[test]
+    fn a_failed_last_item_leaves_no_position_or_history_past_the_end() {
+        let mut p = list(&["a", "b", "bad"]);
+        p.set_position(1, true, ok);
+        let load = |r: LoadRequest<'_>| {
+            if r.filename == "bad" {
+                Err("broken".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        // `bad` is dropped and the walk wraps to `a`
+        assert_eq!(p.play_next(true, load), 0);
+        assert!(
+            p.history().iter().all(|&h| h < p.len()),
+            "{:?}",
+            p.history()
+        );
+        let mut loaded = Vec::new();
+        p.play_last(true, |r| {
+            loaded.push(r.filename.to_string());
+            Ok(())
+        });
+        assert_eq!(loaded, ["a"]);
+        // the item played is removed: jumping to the slot it had wraps instead of loading nothing
+        p.set_position(1, true, ok);
+        assert!(p.remove_preset(1));
+        assert_eq!(p.position(), 0);
+        assert_eq!(p.set_index(1), Some(0));
+    }
+
+    #[test]
+    fn clear_and_filter_keep_the_position_on_an_item() {
+        let mut p = list(&["a", "b", "c", "d"]);
+        p.set_index(3);
+        p.clear();
+        p.add_presets(&["x", "y"], false);
+        assert_eq!(p.position(), 0);
+        assert_eq!(p.play_next(true, ok), 1);
+
+        let mut p = list(&["a", "b", "c", "d"]);
+        p.set_index(2);
+        p.set_filter(vec!["-a".into(), "-d".into()]);
+        assert_eq!(p.apply_filter(), 2);
+        assert_eq!(p.item(p.position()), Some("c"));
+        p.set_filter(vec!["-c".into()]);
+        assert_eq!(p.apply_filter(), 1);
+        assert_eq!(p.item(p.position()), Some("b"));
+    }
+
+    #[test]
+    fn a_parked_retry_follows_its_item_through_a_filter() {
+        let mut p = list(&["a", "b1", "b2", "c", "d"]);
+        p.set_attempt_limit(Some(1));
+        // `b1` fails and is dropped; the loop is parked on the item it would try next
+        p.play_next(true, |_| Err("broken".into()));
+        assert!(p.has_pending_retry());
+        let next = p.item(p.position()).unwrap().to_string();
+        assert_eq!(next, "c");
+        p.set_filter(vec!["-a".into(), "-b2".into()]);
+        assert_eq!(p.apply_filter(), 2);
+        let mut loaded = Vec::new();
+        p.resume(|r| {
+            loaded.push(r.filename.to_string());
+            Ok(())
+        });
+        assert_eq!(loaded, ["c"]);
+        assert_eq!(p.item(p.position()), Some("c"));
     }
 
     #[test]

@@ -657,7 +657,7 @@ pub unsafe extern "C" fn lactea_load_preset_ex(
         });
         match e.engine.load_preset(data, &name, transition) {
             Ok(_) => {
-                preset_started(e, soft);
+                host_preset_started(e, soft);
                 LacteaStatus::Ok
             }
             Err(err) => load_failed(e, &name, err),
@@ -797,7 +797,7 @@ pub unsafe extern "C" fn lactea_load_prepared(
         });
         match e.engine.load_prepared(prepared.0, transition) {
             Ok(_) => {
-                preset_started(e, soft);
+                host_preset_started(e, soft);
                 LacteaStatus::Ok
             }
             Err(err) => load_failed(e, &name, err),
@@ -843,6 +843,12 @@ fn preset_started(e: &mut LacteaEngine, soft: Option<f64>) {
     e.engine
         .set_loaded_preset_duration(e.control.preset_duration_sampled());
     e.pending_switch = None;
+}
+
+/// [`preset_started`] for a preset the host loaded itself: it replaces what a parked playlist retry was looking for.
+fn host_preset_started(e: &mut LacteaEngine, soft: Option<f64>) {
+    e.outbox.retry_playlist = false;
+    preset_started(e, soft);
 }
 
 /// Loading `name` failed: record the message for `lactea_last_error` and tell the host.
@@ -1322,7 +1328,7 @@ pub unsafe extern "C" fn lactea_last_frame_time(engine: *const LacteaEngine) -> 
 pub unsafe extern "C" fn lactea_load_idle_preset(engine: *mut LacteaEngine) -> LacteaStatus {
     with_engine_delivering(engine, |e| match e.engine.load_idle_preset() {
         Ok(_) => {
-            preset_started(e, None);
+            host_preset_started(e, None);
             LacteaStatus::Ok
         }
         Err(err) => load_failed(e, lactea::IDLE_PRESET_NAME, err),

@@ -48,7 +48,7 @@ struct Common {
     /// Count alpha as a fourth channel in mean/RMSE/PSNR/fractions.
     #[arg(long)]
     alpha: bool,
-    /// Skip SSIM (faster).
+    /// Skip SSIM (faster); an SSIM gate is dropped with it.
     #[arg(long)]
     no_ssim: bool,
     /// Skip variable comparison.
@@ -74,6 +74,16 @@ impl Common {
                     .collect::<Result<Vec<Stage>>>()?,
             ),
         };
+        let mut gate = self
+            .gate
+            .as_deref()
+            .map(Gate::parse)
+            .transpose()?
+            .unwrap_or(default_gate);
+        // a gate nothing is checked against must not show up in the report
+        if self.no_ssim {
+            gate.ssim = None;
+        }
         Ok(DiffOptions {
             stages,
             frames: self
@@ -82,12 +92,7 @@ impl Common {
                 .map(FrameRange::parse)
                 .transpose()?
                 .unwrap_or_default(),
-            gate: self
-                .gate
-                .as_deref()
-                .map(Gate::parse)
-                .transpose()?
-                .unwrap_or(default_gate),
+            gate,
             images: self.images.parse::<ImagesMode>()?,
             worst_n: self.worst.unwrap_or(default_worst),
             mode,

@@ -556,7 +556,8 @@ MD3 keeps the header values in process-global variables: a key that is missing k
 ordinary soft cut left. `Milk2Header` is that state as an explicit input (`Default` = process start: pattern `""`,
 progress 1.0, direction 0, randoms 0.0); the engine owns one and updates it on every `.milk2` load and every ordinary
 MD3 soft cut. `write_milk2(&Milk2, created, LineEnding)` is the saver byte for byte (3.37 layout; `%.2f` progress,
-`%.6f` randoms; CRLF like MD3 on Windows or LF); `Milk2::new` builds the model from two bodies.
+`%.6f` randoms; CRLF like MD3 on Windows or LF); `Milk2::new` builds the model from two bodies and
+warns about a line over 252 bytes, which the loader above would misread.
 
 ### Patterns (`engine/md3_blend.rs`)
 

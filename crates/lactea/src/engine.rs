@@ -830,7 +830,8 @@ impl Engine {
     ///   projectM failed on.
     ///
     /// Candidates are built without touching the engine's presets, soft-cut state or transition streams; only the
-    /// winner is committed, once, with the caller's transition (a mode change is a hard cut). A discarded
+    /// winner is committed, once, with the caller's transition (a mode change is a hard cut; an engine already in
+    /// MilkDrop 2 blends the way that mode does, which builds the winner again). A discarded
     /// candidate's init code has still drawn from the shared `rand()` stream.
     fn load_preset_auto_projectm(
         &mut self,
@@ -838,6 +839,7 @@ impl Engine {
         name: &str,
         transition: Transition,
     ) -> Result<PresetReport, EngineError> {
+        let running = self.cfg.compat;
         // Both modes are tried strictly first (a part that does not compile fails the build): the retry exists to find
         // the mode that compiles everything. When neither does, projectM loads the preset with those parts dropped.
         self.strict_code = true;
@@ -873,6 +875,11 @@ impl Engine {
             .iter()
             .map(|f| f.pass)
             .collect();
+        // before the first preset the engine owns a single renderer, and the projectM build holds it
+        if self.active.is_none() && self.spare.is_none() {
+            let sibling = primary.slot.renderer.sibling_with_compat(Compat::MilkDrop2);
+            self.spare = Some(sibling);
+        }
         match self.build_candidate(bytes, name, Transition::Cut, Compat::MilkDrop2) {
             Ok(mut retry)
                 if retry
@@ -887,10 +894,20 @@ impl Engine {
                     .iter()
                     .map(|f| f.reason.as_str())
                     .collect();
-                retry.report.warnings.push(format!(
+                let warning = format!(
                     "fallback: projectM shader translation failed: {}",
                     errs.join("; ")
-                ));
+                );
+                if running == Compat::MilkDrop2 && matches!(transition, Transition::Soft { .. }) {
+                    // the mode does not change, so the soft cut stands. MilkDrop 2 blends inside the running
+                    // preset's pipeline: back to its state, newest first, and load through that path
+                    self.discard_candidate(retry);
+                    self.discard_candidate(primary);
+                    let mut report = self.load_preset_in_mode(bytes, name, transition)?;
+                    report.warnings.push(warning);
+                    return Ok(report);
+                }
+                retry.report.warnings.push(warning);
                 // the engine is in the retry's mode now: the projectM build is dropped without restoring its mode
                 drop(primary);
                 Ok(self.commit_candidate(retry))

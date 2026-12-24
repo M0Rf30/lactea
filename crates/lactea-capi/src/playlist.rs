@@ -78,6 +78,25 @@ enum PlEvent {
     Failed { filename: String, message: String },
 }
 
+/// The host's playlist callbacks, shared with a [`drive`] that is still delivering when a callback destroys the
+/// playlist (which clears them) or replaces one.
+#[derive(Clone, Copy)]
+struct Hooks {
+    switched: LacteaPlaylistSwitchedFn,
+    switched_user: *mut c_void,
+    failed: LacteaPlaylistSwitchFailedFn,
+    failed_user: *mut c_void,
+}
+
+impl Hooks {
+    const NONE: Hooks = Hooks {
+        switched: None,
+        switched_user: std::ptr::null_mut(),
+        failed: None,
+        failed_user: std::ptr::null_mut(),
+    };
+}
+
 /// The engine's back-reference to its playlist: dropped with the engine, it tells the playlist.
 pub(crate) struct Link(*mut LacteaPlaylist);
 
@@ -116,10 +135,7 @@ pub struct LacteaPlaylist {
     engine: Cell<*mut LacteaEngine>,
     /// A `play_*` is running and has `pl` borrowed, possibly with the host's load callback on the stack.
     driving: Cell<bool>,
-    switched: LacteaPlaylistSwitchedFn,
-    switched_user: *mut c_void,
-    failed: LacteaPlaylistSwitchFailedFn,
-    failed_user: *mut c_void,
+    hooks: Rc<Cell<Hooks>>,
     load: LacteaPlaylistLoadFn,
     load_user: *mut c_void,
     /// Filled by the core's callbacks during a `play_*`, delivered to the host afterwards.
@@ -241,10 +257,7 @@ pub unsafe extern "C" fn lactea_playlist_create(engine: *mut LacteaEngine) -> *m
             pl,
             engine: Cell::new(std::ptr::null_mut()),
             driving: Cell::new(false),
-            switched: None,
-            switched_user: std::ptr::null_mut(),
-            failed: None,
-            failed_user: std::ptr::null_mut(),
+            hooks: Rc::new(Cell::new(Hooks::NONE)),
             load: None,
             load_user: std::ptr::null_mut(),
             events,
@@ -266,7 +279,9 @@ pub unsafe extern "C" fn lactea_playlist_destroy(playlist: *mut LacteaPlaylist) 
     }
     guard_value((), || {
         unsafe { lactea_playlist_connect(playlist, std::ptr::null_mut()) };
-        drop(unsafe { Box::from_raw(playlist) });
+        let playlist = unsafe { Box::from_raw(playlist) };
+        // events still queued for it are dropped
+        playlist.hooks.set(Hooks::NONE);
     });
 }
 
@@ -701,25 +716,32 @@ fn drive(
             // taken now: a nested drive on this handle must not deliver (or mis-flag) this call's events
             let p = unsafe { &*h };
             let queued = std::mem::take(&mut *p.events.borrow_mut());
-            let hooks = (p.switched, p.switched_user, p.failed, p.failed_user);
-            (position, queued, handled.get(), p.engine.get(), hooks)
+            (
+                position,
+                queued,
+                handled.get(),
+                p.engine.get(),
+                p.hooks.clone(),
+            )
         };
-        // engine-side events (failed loads) and then the playlist's own
+        // engine-side events (failed loads) and then the playlist's own. Any callback may destroy the playlist or
+        // change its callbacks: `h` is not used from here on and the hooks are read for every event
         unsafe { deliver_events(engine) };
-        let (switched, switched_user, failed, failed_user) = hooks;
         for ev in queued {
             match ev {
                 // the host loaded it and announces the switch itself
                 PlEvent::Switched { .. } if handled => {}
                 PlEvent::Switched { hard_cut, index } => {
-                    if let Some(f) = switched {
-                        unsafe { f(hard_cut, index, switched_user) };
+                    let hooks = hooks.get();
+                    if let Some(f) = hooks.switched {
+                        unsafe { f(hard_cut, index, hooks.switched_user) };
                     }
                 }
                 PlEvent::Failed { filename, message } => {
-                    if let Some(f) = failed {
+                    let hooks = hooks.get();
+                    if let Some(f) = hooks.failed {
                         let (n, m) = (cstring(&filename), cstring(&message));
-                        unsafe { f(n.as_ptr(), m.as_ptr(), failed_user) };
+                        unsafe { f(n.as_ptr(), m.as_ptr(), hooks.failed_user) };
                     }
                 }
             }
@@ -865,8 +887,11 @@ pub unsafe extern "C" fn lactea_playlist_set_preset_switched_event_callback(
     user_data: *mut c_void,
 ) {
     with_pl(playlist, (), |p| {
-        p.switched = callback;
-        p.switched_user = user_data;
+        p.hooks.set(Hooks {
+            switched: callback,
+            switched_user: user_data,
+            ..p.hooks.get()
+        });
     });
 }
 
@@ -881,8 +906,11 @@ pub unsafe extern "C" fn lactea_playlist_set_preset_switch_failed_event_callback
     user_data: *mut c_void,
 ) {
     with_pl(playlist, (), |p| {
-        p.failed = callback;
-        p.failed_user = user_data;
+        p.hooks.set(Hooks {
+            failed: callback,
+            failed_user: user_data,
+            ..p.hooks.get()
+        });
     });
 }
 
@@ -1358,6 +1386,87 @@ mod tests {
             lactea_destroy(e);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Engine failed-load callback that destroys the playlist whose call raised it.
+    unsafe extern "C" fn destroy_playlist_on_failure(
+        _preset: *const c_char,
+        _message: *const c_char,
+        user: *mut c_void,
+    ) {
+        let h = unsafe { &mut *user.cast::<*mut LacteaPlaylist>() };
+        unsafe { lactea_playlist_destroy(std::mem::replace(h, null_mut())) };
+    }
+
+    #[test]
+    fn a_playlist_destroyed_by_an_engine_callback_reports_nothing_more() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        unsafe {
+            let mut seen = Seen::default();
+            let user = (&raw mut seen).cast();
+            let mut h = lactea_playlist_create(e);
+            lactea_playlist_set_preset_switched_event_callback(h, Some(on_switched), user);
+            lactea_playlist_set_preset_switch_failed_event_callback(h, Some(on_failed), user);
+            lactea_playlist_set_retry_count(h, 1);
+            assert!(lactea_playlist_add_preset(
+                h,
+                c"/nope/missing.milk".as_ptr(),
+                false
+            ));
+            let playlist = h;
+            lactea_set_switch_failed_callback(
+                e,
+                Some(destroy_playlist_on_failure),
+                (&raw mut h).cast(),
+            );
+            lactea_playlist_play_next(playlist, true);
+            assert!(h.is_null(), "the engine callback did not run");
+            assert!(seen.failed.is_empty(), "{:?}", seen.failed);
+            assert!(seen.switched.is_empty(), "{:?}", seen.switched);
+            lactea_destroy(e);
+        }
+    }
+
+    #[test]
+    fn a_preset_the_host_loads_ends_a_parked_retry() {
+        let Some(e) = engine() else {
+            eprintln!("skipping: no wgpu adapter");
+            return;
+        };
+        unsafe {
+            let mut seen = Seen::default();
+            let h = lactea_playlist_create(e);
+            for i in 0..40 {
+                let missing = CString::new(format!("/nope/missing-{i:02}.milk")).unwrap();
+                assert!(lactea_playlist_add_preset(h, missing.as_ptr(), false));
+            }
+            lactea_playlist_set_preset_load_event_callback(
+                h,
+                Some(count_load),
+                (&raw mut seen).cast(),
+            );
+            // as from the event delivery of a render call, which leaves the rest of the loop for the next call
+            (*e).outbox.delivering = true;
+            assert!(handle_switch_request(e, true));
+            (*e).outbox.delivering = false;
+            assert_eq!(seen.requested, SWITCH_ATTEMPTS_PER_CALL);
+            assert!((*e).outbox.retry_playlist);
+            let idle = lactea::IDLE_PRESET;
+            assert_eq!(
+                lactea_load_preset(e, idle.as_ptr(), idle.len(), null_mut()),
+                LacteaStatus::Ok
+            );
+            assert_eq!(lactea_render(e, 0.0, 0), LacteaStatus::Ok);
+            assert_eq!(
+                seen.requested, SWITCH_ATTEMPTS_PER_CALL,
+                "the playlist loaded over the host's preset"
+            );
+            lactea_playlist_destroy(h);
+            lactea_destroy(e);
+        }
     }
 
     /// What a load callback that uses the engine and the playlist from inside a `play_*` saw.

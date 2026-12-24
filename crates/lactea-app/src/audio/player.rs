@@ -238,6 +238,8 @@ fn decode_loop(
     let mut pcm = Vec::new();
     let mut pending: Vec<f32> = Vec::new();
     let mut off = 0usize;
+    // this pass over the file produced samples
+    let mut audible = false;
     while !stop.load(Ordering::Relaxed) {
         if off < pending.len() {
             let room = prod.slots() & !1;
@@ -265,12 +267,20 @@ fn decode_loop(
         off = 0;
         pcm.clear();
         match dec.next_packet(&mut pcm) {
-            Ok(true) => match rs.as_mut() {
-                Some(rs) => rs.process(&pcm, &mut pending),
-                None => std::mem::swap(&mut pending, &mut pcm),
-            },
+            Ok(true) => {
+                audible |= !pcm.is_empty();
+                match rs.as_mut() {
+                    Some(rs) => rs.process(&pcm, &mut pending),
+                    None => std::mem::swap(&mut pending, &mut pcm),
+                }
+            }
             Ok(false) => {
                 if looping {
+                    // nothing fills the ring, so nothing would slow the loop down
+                    if !std::mem::take(&mut audible) {
+                        shared.set_failure(Some(format!("{}: no audio to loop", path.display())));
+                        break;
+                    }
                     match AudioDecoder::open(&path) {
                         Ok(d) => dec = d,
                         Err(e) => {
@@ -505,6 +515,37 @@ mod tests {
         // User delay shifts it back, `now` before the callback is handled.
         let p = audible_position(&c, t0 - Duration::from_millis(10), 48_000, 0.010);
         assert!((p - (10_000.0 - 0.070 * 48_000.0)).abs() < 1.0, "{p}");
+    }
+
+    #[test]
+    fn looping_a_file_without_samples_ends() {
+        let path = std::env::temp_dir().join(format!("lactea-empty-{}.wav", std::process::id()));
+        let mut wav = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&176_400u32.to_le_bytes());
+        wav.extend_from_slice(b"\x04\0\x10\0data\0\0\0\0");
+        std::fs::write(&path, wav).unwrap();
+        let dec = AudioDecoder::open(&path).unwrap();
+        let (prod, _cons) = rtrb::RingBuffer::<f32>::new(64);
+        let (stop, eof) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let shared = Arc::new(SourceShared::default());
+        let thread = {
+            let (stop, eof, shared) = (stop.clone(), eof.clone(), shared.clone());
+            std::thread::spawn(move || decode_loop(dec, 44_100, prod, stop, eof, true, shared))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !eof.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = eof.load(Ordering::Acquire);
+        stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(ended, "the decoder keeps reopening the file");
+        assert!(shared.failure().is_some_and(|f| f.contains("no audio")));
     }
 
     #[test]

@@ -114,6 +114,23 @@ fn diff_step_vars_sheet_corpus() {
     assert_eq!(rep["stages"][0]["frames"][0]["psnr"], "inf");
     let img = rep["stages"][0]["images"][0].as_str().unwrap();
     assert!(out.join(img).exists());
+    // without SSIM there is no SSIM gate
+    let out_fast = td.path().join("rep_fast");
+    let o = fd()
+        .args(["diff"])
+        .arg(&r)
+        .arg(&same)
+        .arg("--out")
+        .arg(&out_fast)
+        .args(["--gate", "psnr=40,ssim=0.98", "--no-ssim"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let rep: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out_fast.join("report.json")).unwrap())
+            .unwrap();
+    assert_eq!(rep["gate"]["psnr"], 40.0);
+    assert!(rep["gate"]["ssim"].is_null(), "{}", rep["gate"]);
     // without a gate: exit 0
     let o = fd()
         .args(["diff"])

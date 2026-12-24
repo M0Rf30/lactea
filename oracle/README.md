@@ -5,7 +5,7 @@ variables and the static textures in the `lactea_abi::dump` layout. It is an **e
 only** (LGPL-2.1): never linked into lactea crates.
 
 ```
-oracle/build.sh                       # clone @ PROJECTM_COMMIT, apply patches, build, build refrender (+ texture pack)
+oracle/build.sh                       # clone @ PROJECTM_COMMIT (another commit there is an error), apply patches, build, build refrender (+ texture pack)
 oracle/build/refrender --preset P.milk --audio fixtures/audio/synth128.wav --out out/ref/x \
         --frames 120 --stages all --vars --textures
 oracle/run_corpus.sh starter oracle/starter_set.txt        # -> out/ref/starter/<preset>/ , summary.tsv
@@ -188,8 +188,7 @@ program, VAO, array buffer) and restores it afterwards, so no stage depends on w
 ## Gotchas / projectM ≠ MD2 divergences found
 
 1. **Blur source** — in MD2 `BlurPasses()` reads `m_lpVS[0]` = the *previous* frame (the warp's source, motion vectors
-   already drawn onto it), not the warped image; projectM does the same. `docs/ARCHITECTURE.md` ("blur levels are taken from
-   the warped image") is wrong for both. Measured: blur1 is closer to the downsampled `warpsrc` (2.3) than to `warped` (3.4).
+   already drawn onto it), not the warped image; projectM does the same. Measured: blur1 is closer to the downsampled `warpsrc` (2.3) than to `warped` (3.4).
 2. **Blur texture sizes**: `((w/2 → 16-multiple width, 4-multiple height)` as MD2: 640x360 → blur1 160x92, blur2 80x48,
    blur3 32x24 (width rounded *down* to /16, height *up* to /4). Blur textures are RGB8; the quad covers the padded size.
    projectM's `GetSafeBlurMinMaxValues` has `blurMax = avg - 0.05` where MD2 has `+` (typo) — affects `blurN_min/max` close together.

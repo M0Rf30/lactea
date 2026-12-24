@@ -270,7 +270,10 @@ pub unsafe extern "C" fn lactea_set_log_callback(
                 user: user_data as usize,
             });
         }
-        log::set_max_level(filter(LEVEL.load(Ordering::Relaxed)));
+        // the level is the process's: without a callback it belongs to whatever logger is installed
+        if callback.is_some() {
+            log::set_max_level(filter(LEVEL.load(Ordering::Relaxed)));
+        }
         LacteaStatus::Ok
     })
 }
@@ -650,6 +653,13 @@ mod tests {
             let m = unsafe { CStr::from_ptr(msg) }.to_str().unwrap().to_owned();
             GOT.lock().unwrap().push((level, m));
         }
+        // removing a callback that was never set leaves the level of the host's logger alone
+        log::set_max_level(log::LevelFilter::Trace);
+        assert_eq!(
+            unsafe { lactea_set_log_callback(None, std::ptr::null_mut()) },
+            LacteaStatus::Ok
+        );
+        assert_eq!(log::max_level(), log::LevelFilter::Trace);
         let status = unsafe { lactea_set_log_callback(Some(cb), 7 as *mut c_void) };
         if status != LacteaStatus::Ok {
             // another test binary logger owns the process

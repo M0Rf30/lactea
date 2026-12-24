@@ -10,7 +10,7 @@
 | [`lactea-audio`](../../crates/lactea-audio) | bass/mid/treb, waveform and spectrum analysis | yes |
 | [`lactea-jpeg`](../../crates/lactea-jpeg) | JPEG decoder byte-identical to `stb_image` | yes |
 | [`lactea-abi`](../../crates/lactea-abi) | shared contract: shader constants, bindings, dump layout | yes |
-| `lactea-host` | native host helpers: texture directories, image/media/WAV decode, GPU init, preset scan | no |
+| `lactea-host` | native host helpers: texture directories, image/media/WAV decode, GPU init, preset scan | yes |
 | `lactea-testutil` | GPU helpers for tests | no |
 | `lactea-preset-check` | Renders a preset collection and reports what each preset needs | no |
 | `lactea-compare` | dump reader/writer, PSNR/SSIM/variable diffs, `fdcompare` CLI | no (repo tooling) |

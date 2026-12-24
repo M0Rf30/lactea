@@ -121,10 +121,14 @@ impl FrameRange {
                     .map_err(|_| Error::Msg(format!("bad frame number {t:?}")))
             }
         };
+        let after = |n: u32| {
+            n.checked_add(1)
+                .ok_or_else(|| Error::Msg(format!("frame number {n} is too large")))
+        };
         if let Some((a, b)) = s.split_once("..=") {
             return Ok(Self {
                 start: num(a)?,
-                end: num(b)?.map(|e| e + 1),
+                end: num(b)?.map(after).transpose()?,
             });
         }
         if let Some((a, b)) = s.split_once("..") {
@@ -136,7 +140,7 @@ impl FrameRange {
         let n = num(s)?.ok_or_else(|| Error::Msg("empty frame range".into()))?;
         Ok(Self {
             start: Some(n),
-            end: Some(n + 1),
+            end: Some(after(n)?),
         })
     }
     /// Whether frame `f` is selected.
@@ -677,6 +681,13 @@ pub fn run_diff(
                 opts.frames.describe()
             ));
         }
+        if let Some(first) = sr.missing_in_ref.first() {
+            warnings.push(format!(
+                "stage {}: {} candidate frames have no reference and were not compared (first {first})",
+                s.dir(),
+                sr.missing_in_ref.len()
+            ));
+        }
         stage_reports.push(sr);
     }
 
@@ -1063,6 +1074,13 @@ pub(crate) mod tests {
         assert!(FrameRange::parse("5..").unwrap().contains(1000));
         assert!(FrameRange::parse("7").unwrap().contains(7));
         assert!(FrameRange::parse("a..b").is_err());
+        assert!(FrameRange::parse("4294967295").is_err());
+        assert!(FrameRange::parse("0..=4294967295").is_err());
+        assert!(
+            FrameRange::parse("4294967294")
+                .unwrap()
+                .contains(u32::MAX - 1)
+        );
     }
 
     #[test]
@@ -1155,6 +1173,17 @@ pub(crate) mod tests {
         };
         let rep = run_diff(&rd, &cd, None, &opts).unwrap();
         assert!(rep.passed && rep.stages[0].summary.frames == 4);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        // the other way round the reference is the short one: said, not failed
+        let rep = run_diff(&cd, &rd, None, &DiffOptions::default()).unwrap();
+        assert!(rep.passed);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.starts_with("stage final: 1 candidate frames have no reference")),
+            "{:?}",
+            rep.warnings
+        );
         // missing stage requested explicitly -> failure, absent stage by default -> warning
         let opts = DiffOptions {
             stages: Some(vec![Stage::Blur1]),

@@ -508,12 +508,19 @@ fn check_id(id: &str) -> Result<(), PackError> {
     }
 }
 
-/// A sub-path of a pack folder: relative, no `..`, so it cannot leave the folder it is joined to.
+/// Whether a path component starts with a drive (`C:`). In the middle of a path Windows reads it as an ordinary
+/// name, but a path rebuilt from the components after it starts at that drive. Refused everywhere, so an archive is
+/// accepted or not regardless of the platform.
+fn names_a_drive(part: &std::ffi::OsStr) -> bool {
+    matches!(part.as_encoded_bytes(), [d, b':', ..] if d.is_ascii_alphabetic())
+}
+
+/// A sub-path of a pack folder: relative, no `..` or drive, so it cannot leave the folder it is joined to.
 fn check_subpath(sub: &str) -> Result<(), PackError> {
-    if Path::new(sub)
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
+    if Path::new(sub).components().all(|c| match c {
+        Component::Normal(p) => !names_a_drive(p),
+        c => c == Component::CurDir,
+    }) {
         Ok(())
     } else {
         Err(PackError::InvalidSpec(format!(
@@ -596,7 +603,7 @@ fn extract(archive: impl Read, dest: &Path, exclude: &[String]) -> Result<(), Pa
         let mut parts = Vec::new();
         for c in path.components() {
             match c {
-                Component::Normal(p) => parts.push(p.to_owned()),
+                Component::Normal(p) if !names_a_drive(p) => parts.push(p.to_owned()),
                 Component::CurDir => {}
                 _ => return Err(unsafe_entry(&path, "path leaves the pack folder")),
             }

@@ -432,6 +432,14 @@ fn unsafe_archives_are_rejected_and_clean() {
             "two tops",
             tarball(&[Entry::File("one/a", b"x"), Entry::File("two/b", b"y")]),
         ),
+        (
+            "drive",
+            tarball(&[Entry::File("top/C:/Users/evil.milk", b"x")]),
+        ),
+        (
+            "drive-relative",
+            tarball(&[Entry::File("top/C:evil.milk", b"x")]),
+        ),
         ("file at top", tarball(&[Entry::File("loose", b"x")])),
     ];
     for (name, archive) in cases {

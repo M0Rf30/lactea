@@ -38,6 +38,9 @@ const SCAN_CHUNK: usize = 255;
 /// `fgets(buf, 256)`: the chunk size of the header key reader.
 const HEADER_CHUNK: usize = 256;
 
+/// The longest line the marker scan counts once with either line ending: two bytes of a chunk go to `\r\n`.
+const MAX_LINE: usize = SCAN_CHUNK - 3;
+
 /// The value of the eight header keys, in the form they are carried from one load to the next.
 ///
 /// MD3 keeps these in globals: a `.milk2` that lacks a key keeps what the previous load left there, and every
@@ -121,7 +124,9 @@ impl Milk2 {
 
     /// Assemble a double preset from two `.milk` bodies (each without its `NAME=` line; the name goes in front).
     /// `sprite` is the sprite block's lines between `[SPRITE1_BEGIN]` and `[SPRITE1_END]` (LF-terminated), which
-    /// makes `has_sprite` true. The result equals what [`parse_milk2`] returns for the written file.
+    /// makes `has_sprite` true. The result equals what [`parse_milk2`] returns for the written file, except when a
+    /// line is longer than 252 bytes: the loader counts such a line twice and cuts the halves at the wrong lines (see
+    /// the module docs). Each one is reported in `warnings`; split it, or do not write the file.
     pub fn new(
         header: &Milk2Header,
         name1: &str,
@@ -167,6 +172,21 @@ impl Milk2 {
             preset2_begin: head + 4 + l1,
             preset2_end: head + 5 + l1 + l2,
         };
+        let long = |what: &str, text: &[u8], warnings: &mut Vec<String>| {
+            for (i, line) in text.split(|&b| b == b'\n').enumerate() {
+                if line.len() > MAX_LINE {
+                    warnings.push(format!(
+                        "{what}: line {} has {} bytes; a file with a line over {MAX_LINE} bytes does not read back",
+                        i + 1,
+                        line.len()
+                    ));
+                }
+            }
+        };
+        let pattern = format!("blending_pattern={}", m.pattern);
+        long("header", pattern.as_bytes(), &mut m.warnings);
+        long("PRESET1", &m.preset1, &mut m.warnings);
+        long("PRESET2", &m.preset2, &mut m.warnings);
         m
     }
 }
@@ -488,7 +508,8 @@ pub enum LineEnding {
 }
 
 /// The `.milk2` saver. `created` is the timestamp of the first line (`dd/mm/YYYY at HH:MM:SS`, local time);
-/// everything else is determined by `m`. [`parse_milk2`] reads the result back into an equal [`Milk2`].
+/// everything else is determined by `m`. [`parse_milk2`] reads the result back into an equal [`Milk2`],
+/// unless [`Milk2::new`] warned about a line that is too long for the loader.
 pub fn write_milk2(m: &Milk2, created: &str, eol: LineEnding) -> Vec<u8> {
     let mut lf = Vec::with_capacity(m.preset1.len() + m.preset2.len() + 512);
     let mut line = |s: &str| {
@@ -732,6 +753,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.markers.preset1_begin, 2);
+    }
+
+    #[test]
+    fn new_warns_about_lines_that_do_not_read_back() {
+        let make = |n: usize| {
+            let body = format!("per_frame_1={}\n", "x".repeat(n - "per_frame_1=".len()));
+            Milk2::new(
+                &Milk2Header::default(),
+                "a",
+                body.as_bytes(),
+                "b",
+                b"x=1\n",
+                None,
+            )
+        };
+        let reads_back = |m: &Milk2, eol| {
+            let bytes = write_milk2(m, "05/01/2026 at 12:34:56", eol);
+            parse_milk2(&bytes, &Milk2Header::default()).as_ref() == Ok(m)
+        };
+        let fits = make(MAX_LINE);
+        assert!(fits.warnings.is_empty(), "{:?}", fits.warnings);
+        assert!(reads_back(&fits, LineEnding::Lf) && reads_back(&fits, LineEnding::Crlf));
+        let mut over = make(MAX_LINE + 1);
+        let warnings = std::mem::take(&mut over.warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("PRESET1: line 2 has 253 bytes"));
+        assert!(!reads_back(&over, LineEnding::Crlf));
     }
 
     #[test]

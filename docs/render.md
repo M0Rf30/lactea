@@ -1,6 +1,6 @@
 # lactea-render notes
 
-Port of MD2 `RenderFrame` (milkdropfs.cpp) to wgpu 30. See the crate docs (`src/lib.rs`) for the
+Port of MD2 `RenderFrame` (milkdropfs.cpp) to wgpu 31. See the crate docs (`src/lib.rs`) for the
 pass order and `src/config.rs` for the full MD2-vs-projectM table (`Compat`, default projectM).
 
 ## Conventions

@@ -47,7 +47,7 @@ frame clock.
 ### Build
 
 Build needs `libpipewire-0.3` headers + clang (bindgen) for the `pipewire` feature and ALSA headers
-for cpal. Version choices: winit 0.30.13 (0.31 is still beta), wgpu 30, cpal 0.18, pipewire 0.10,
+for cpal. Version choices: winit 0.30.13 (0.31 is still beta), wgpu 31, cpal 0.18, pipewire 0.10,
 symphonia 0.6.1 (M0Rf30's git fork, default features off; formats mp3, flac, vorbis, ogg, wav, pcm, isomp4, aac,
 alac, plus all metadata readers), rtrb 0.4. `lactea-app` is not published to crates.io (`publish = false`): it
 depends on that git fork, which crates.io does not accept. The `gles` feature enables `wgpu/gles`.

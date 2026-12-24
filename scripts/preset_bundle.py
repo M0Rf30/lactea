@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import zipfile
+from collections import Counter
 from pathlib import Path
 
 COLUMNS = [
@@ -27,6 +28,8 @@ COLUMNS = [
     "frame_ms_max", "frame_ms_mean", "gpu_ms_mean", "fallbacks", "textures", "missing",
 ]
 SCHEMA = 1
+# What lactea-preset-check looks for (`lactea_host::scan_preset_files` without `.milk2`).
+PRESET_SUFFIXES = (".milk", ".prjm")
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 INDEX_NAME = "lactea-presets.json"
 
@@ -85,6 +88,21 @@ def safe_relpath(path):
     if any(ord(c) < 32 for c in path):
         raise ValueError(f"control character in {path!r}")
     return "/".join(parts)
+
+
+def check_complete(rows, presets_dir):
+    """Every preset must have exactly one row: a run that died early leaves a valid but shorter report."""
+    root = Path(presets_dir)
+    found = sorted(
+        p.relative_to(root).as_posix() for p in root.rglob("*") if p.suffix.lower() in PRESET_SUFFIXES and p.is_file()
+    )
+    reported = sorted(r["path"] for r in rows)
+    if reported != found:
+        missing, extra = Counter(found) - Counter(reported), Counter(reported) - Counter(found)
+        raise SystemExit(
+            f"the reports do not match {presets_dir}: {missing.total()} presets missing, {extra.total()} rows extra; "
+            f"first: {sorted((missing + extra).elements())[:3]}"
+        )
 
 
 def rejection(r, limits):
@@ -158,6 +176,7 @@ on request of their authors. The selection keeps the presets that the Lactea eng
 def build(args):
     limits = Limits(args.loop_budget, args.memory_budget, args.max_frame_ms, args.max_gpu_ms, args.exclude)
     rows = read_reports(args.reports)
+    check_complete(rows, args.presets)
     kept, dropped = select(rows, limits)
     if not kept:
         raise SystemExit("no preset passed the limits")

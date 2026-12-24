@@ -29,11 +29,13 @@ in `Slow` nodes and evaluated by `eval.rs`.  Both paths are covered by the diffe
 ## Nesting limit
 
 The parser, `fast::lower`, both interpreters and the drop of the tree recurse once per nesting level, so
-`Context::set_max_depth` (default 64) bounds the stack: about 1 KiB per level in release and 3.5 KiB in an unoptimised
-build, which keeps compile + run + drop of a maximum-depth program inside a 256 KiB thread.  The recursive functions are
+`Context::set_max_depth` (default 64, 256 under `Dialect::NsEel2`) bounds the stack: about 1 KiB per level in release and 3.5 KiB in an unoptimised
+build, which keeps compile + run + drop of a maximum-depth program inside a 256 KiB thread (1 MiB under
+`NsEel2`).  The recursive functions are
 deliberately small (their non-recursive work sits in helpers, and in unoptimised builds the interpreter's operand reads
-and arm groups are kept out of line) because an unoptimised frame is the sum of all its arms' locals.  Real presets nest
-10-30 levels.
+and arm groups are kept out of line) because an unoptimised frame is the sum of all its arms' locals.  Over projectM's
+Cream of the Crop collection the deepest block needs 24 levels, but 122 under `NsEel2`, whose rewriter turns infix
+operators into nested calls (`cargo run --release -p lactea-eel-oracle --example depth_probe -- DIR` measures it).
 
 A left-associative spine of `+ - * / ... && ||` is not nesting: projectm-eval accepts any number of terms, so past 8
 levels the parser flattens it into `Node::Chain` / `FNode::Chain` (first operand plus `(operator, operand)` steps, `&&` /

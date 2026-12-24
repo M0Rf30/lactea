@@ -114,6 +114,7 @@ pub struct Context {
 impl Context {
     /// New context with no variables, sharing `global` with the other contexts of the engine.
     pub fn new(global: Arc<GlobalMemory>) -> Self {
+        let max_depth = crate::parser::default_max_depth(global.dialect());
         Context {
             id: NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed),
             dialect: global.dialect(),
@@ -123,12 +124,13 @@ impl Context {
             vars: Vec::new(),
             scratch: vec![0.0; 16],
             mem: LocalMem::new(),
-            max_depth: crate::parser::DEFAULT_MAX_DEPTH,
+            max_depth,
             loop_budget: crate::eval::LOOP_BUDGET,
         }
     }
 
-    /// Maximum nesting accepted by [`compile`](Self::compile) (default 64): parenthesised
+    /// Maximum nesting accepted by [`compile`](Self::compile) (default 64, or 256
+    /// under [`Dialect::NsEel2`], whose rewriter nests infix operators as calls): parenthesised
     /// groups, calls, operands of right-associative operators and the like.  Deeper programs
     /// are rejected with a [`CompileError`].  A long left-associative chain such as
     /// `a+b+c+...` is not nesting: it compiles and runs however many terms it has (so do `&&` /
@@ -138,9 +140,9 @@ impl Context {
     /// The parser, the lowering pass, the interpreter and the drop of the compiled tree are
     /// recursive, so the limit is only as safe as the stack of the calling thread.  Measured per
     /// level of the worst construct (calls, `if`, `loop`): about 1 KiB in an optimised build and
-    /// 3.5 KiB in an unoptimised one, plus a fixed 20 KiB or so.  The default therefore fits a
-    /// 256 KiB thread in either; raising the limit needs a thread stack of at least
-    /// `depth * 4 KiB` (unoptimised) to stay clear of a stack overflow, which aborts the process.
+    /// 3.5 KiB in an unoptimised one, plus a fixed 20 KiB or so.  The defaults therefore fit a
+    /// 256 KiB thread (1 MiB under [`Dialect::NsEel2`]) in either; raising the limit needs a
+    /// thread stack of at least `depth * 4 KiB` (unoptimised) to stay clear of a stack overflow, which aborts the process.
     pub fn set_max_depth(&mut self, depth: u32) {
         self.max_depth = depth;
     }

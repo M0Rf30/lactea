@@ -489,11 +489,11 @@ fn rewriter_operator_levels() {
 }
 
 /// Adversarial nesting is an error (rewriter recursion / tree depth), never a stack overflow, on
-/// the 256 KiB stack the default limit is sized for (an unoptimised build included).
+/// the 1 MiB stack the default limit is sized for (an unoptimised build included).
 #[test]
 fn deep_nesting_is_rejected_not_overflowed() {
     std::thread::Builder::new()
-        .stack_size(256 << 10)
+        .stack_size(1 << 20)
         .spawn(|| {
             let n = 5_000;
             for src in [
@@ -512,12 +512,12 @@ fn deep_nesting_is_rejected_not_overflowed() {
         .unwrap();
 }
 
-/// Programs nested right up to the default limit compile, run and drop on a 256 KiB thread, and
-/// the limit leaves room for real presets.
+/// Programs nested right up to the default limit compile, run and drop on a 1 MiB thread, and
+/// the limit leaves room for real presets (the deepest need 122 levels).
 #[test]
 fn programs_at_the_nesting_limit_fit_a_small_stack() {
     std::thread::Builder::new()
-        .stack_size(256 << 10)
+        .stack_size(1 << 20)
         .spawn(|| {
             let kinds = [
                 ("(", ")"),
@@ -536,7 +536,7 @@ fn programs_at_the_nesting_limit_fit_a_small_stack() {
                 ("1+(", ")"),
             ];
             for (pre, suf) in kinds {
-                let mut n = 200;
+                let mut n = 400;
                 let (mut c, p) = loop {
                     let mut c = ctx();
                     let src = format!("r={}x{};", pre.repeat(n), suf.repeat(n));
@@ -546,7 +546,7 @@ fn programs_at_the_nesting_limit_fit_a_small_stack() {
                     n -= 1;
                 };
                 // A repetition can add several levels.
-                assert!(n >= 10, "{pre}: default limit too low ({n} repetitions)");
+                assert!(n >= 62, "{pre}: default limit too low ({n} repetitions)");
                 c.run(&p);
             }
         })

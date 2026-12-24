@@ -13,8 +13,19 @@ use crate::tree::{
 /// Default maximum nesting accepted.  The parser, the lowering pass, the interpreter and the drop
 /// of the tree are recursive, so this bounds the stack a program can use: at this depth compiling,
 /// running and dropping the worst construct fits a 256 KiB thread even in an unoptimised build
-/// (see `Context::set_max_depth` for the per-level cost).  Real presets nest 10-30 levels.
-pub(crate) const DEFAULT_MAX_DEPTH: u32 = 64;
+/// (see `Context::set_max_depth` for the per-level cost).  Real presets nest up to 24 levels.
+const DEFAULT_MAX_DEPTH: u32 = 64;
+
+/// The same for ns-eel2, whose rewriter turns infix operators into nested calls: the deepest real
+/// presets need 122 levels there.  Fits a 1 MiB thread, an unoptimised build included.
+const DEFAULT_MAX_DEPTH_NS: u32 = 256;
+
+pub(crate) fn default_max_depth(dialect: Dialect) -> u32 {
+    match dialect {
+        Dialect::ProjectMEval => DEFAULT_MAX_DEPTH,
+        Dialect::NsEel2 => DEFAULT_MAX_DEPTH_NS,
+    }
+}
 
 /// Depth at which a left-associative spine of binary operators (`+ - * / ... && ||`) is flattened
 /// into a `Node::Chain`.

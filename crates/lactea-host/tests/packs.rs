@@ -535,7 +535,53 @@ fn install_refuses_a_users_own_folder() {
     );
     assert!(matches!(r, Err(PackError::InvalidSpec(_))));
     assert_eq!(std::fs::read(s.0.join("p/x.milk")).unwrap(), b"mine");
-    assert!(!s.0.join(".old-p").exists());
+    assert_eq!(std::fs::read_dir(&s.0).unwrap().count(), 1);
+}
+
+/// Installs the same pack itself while the download of another install runs.
+struct Rival<'a> {
+    store: &'a PackStore,
+    spec: &'a PackSpec,
+    inner: MemFetch,
+}
+
+impl Fetch for Rival<'_> {
+    fn fetch(
+        &self,
+        url: &str,
+        sink: &mut dyn Write,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<(), String> {
+        let (head, tail) = self.inner.body.split_at(5);
+        sink.write_all(head).map_err(|e| e.to_string())?;
+        self.store
+            .install(self.spec, &self.inner, &mut no_progress())
+            .map_err(|e| e.to_string())?;
+        let _ = (url, progress);
+        sink.write_all(tail).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn installs_of_the_same_pack_do_not_disturb_each_other() {
+    let s = Scratch::new("rivals");
+    let store = PackStore::new(&s.0);
+    // left by a version that crashed; removed because it is old, unlike the files of the running installs
+    std::fs::create_dir_all(s.0.join(".staging-p/x")).unwrap();
+    let archive = good_archive(b"a");
+    let spec = spec_for("p", 'a', &archive);
+    let rival = Rival {
+        store: &store,
+        spec: &spec,
+        inner: MemFetch::new(archive),
+    };
+    store.install(&spec, &rival, &mut no_progress()).unwrap();
+    assert!(store.is_current(&spec));
+    let names: Vec<_> = std::fs::read_dir(&s.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["p"]);
 }
 
 #[test]

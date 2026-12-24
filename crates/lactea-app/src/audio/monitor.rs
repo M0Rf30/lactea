@@ -69,17 +69,19 @@ impl Default for MonitorConfig {
 
 /// Sample frames the analysis keeps (`lactea_audio::WAVE_BUF`): more silence than this changes nothing.
 const FILL_MAX_FRAMES: usize = 576;
-/// Frames in a row without data before a capture counts as stalled.
-const STALLED_AFTER_FRAMES: u32 = 3;
+/// Time without data before a capture counts as stalled. Captures deliver in blocks, which on a fast display leave
+/// several frames in a row empty; the largest PipeWire block (8192 samples at 48 kHz) lasts 171 ms.
+const STALLED_AFTER: Duration = Duration::from_millis(200);
 
 /// Keeps the visualizer's waveform and spectrum from freezing on the last sound when a live capture stops delivering:
 /// the analysis only sees what is pushed, so a stalled capture would hold its last 576 samples forever. Once a
-/// capture has delivered nothing for a few frames in a row (or the monitor reports `NoData`) every frame gets as many
+/// capture has delivered nothing for [`STALLED_AFTER`] (or the monitor reports `NoData`) every frame gets as many
 /// zero samples as it lasted, which the analysis decays to silence. Not for file playback (a pause there is not a
 /// stall: the analysis stays on the audible sound) nor for feeds that never had a capture.
 #[derive(Default)]
 pub struct StallFill {
-    empty_frames: u32,
+    /// Time since the capture last delivered.
+    empty_for: Duration,
 }
 
 impl StallFill {
@@ -87,11 +89,11 @@ impl StallFill {
     /// zeros for a frame of `dt` at `rate` Hz when the capture has stalled: `min(round(dt * rate), 576)` frames.
     pub fn fill(&mut self, no_data: bool, dt: Duration, rate: u32, out: &mut Vec<f32>) {
         if !out.is_empty() {
-            self.empty_frames = 0;
+            self.empty_for = Duration::ZERO;
             return;
         }
-        self.empty_frames = self.empty_frames.saturating_add(1);
-        if !no_data && self.empty_frames < STALLED_AFTER_FRAMES {
+        self.empty_for = self.empty_for.saturating_add(dt);
+        if !no_data && self.empty_for < STALLED_AFTER {
             return;
         }
         let frames = ((dt.as_secs_f64() * f64::from(rate)).round() as usize).min(FILL_MAX_FRAMES);
@@ -265,12 +267,12 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_capture_is_fed_silence_after_a_few_frames() {
+    fn a_stalled_capture_is_fed_silence() {
         let dt = Duration::from_millis(10);
         let mut fill = StallFill::default();
         let mut pcm = Vec::new();
         // a gap shorter than the threshold is left alone
-        for _ in 0..STALLED_AFTER_FRAMES - 1 {
+        for _ in 0..19 {
             fill.fill(false, dt, 44_100, &mut pcm);
             assert!(pcm.is_empty());
         }
@@ -278,7 +280,7 @@ mod tests {
         fill.fill(false, dt, 44_100, &mut pcm);
         assert_eq!(pcm.len(), 441 * 2);
         assert!(pcm.iter().all(|s| *s == 0.0));
-        // data resets the count
+        // data ends the stall
         pcm.clear();
         pcm.extend([0.5, 0.5]);
         fill.fill(false, dt, 44_100, &mut pcm);
@@ -289,6 +291,25 @@ mod tests {
         // `NoData` from the monitor does not wait, and a long frame is capped at what the analysis keeps
         fill.fill(true, Duration::from_secs(1), 48_000, &mut pcm);
         assert_eq!(pcm.len(), FILL_MAX_FRAMES * 2);
+    }
+
+    /// PipeWire's default block (1024 samples at 48 kHz) and its largest (8192), at display rates up to 500 Hz.
+    #[test]
+    fn a_capture_that_delivers_in_blocks_is_not_stalled() {
+        for block in [1024.0 / 48_000.0, 8192.0 / 48_000.0] {
+            for hz in [60.0, 144.0, 240.0, 500.0] {
+                let dt = Duration::from_secs_f64(1.0 / hz);
+                let mut fill = StallFill::default();
+                let mut delivered = 0;
+                for frame in 1..1000 {
+                    let blocks = (f64::from(frame) / hz / block) as u32;
+                    let mut pcm = vec![0.5f32; 2 * (blocks - delivered) as usize];
+                    delivered = blocks;
+                    fill.fill(false, dt, 48_000, &mut pcm);
+                    assert!(pcm.iter().all(|s| *s != 0.0), "{block} s blocks, {hz} Hz");
+                }
+            }
+        }
     }
 
     #[test]

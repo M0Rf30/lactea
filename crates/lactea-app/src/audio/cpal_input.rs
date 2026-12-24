@@ -51,19 +51,14 @@ impl Backoff {
     }
 }
 
-/// What a reopen needs: the arguments of the original [`CpalCapture::open`].
-struct Origin {
-    wanted: Option<String>,
-    backend: AudioBackend,
-}
-
 pub struct CpalCapture {
     consumer: rtrb::Consumer<f32>,
     shared: Arc<SourceShared>,
     rate: u32,
     desc: String,
     kind: CaptureKind,
-    origin: Origin,
+    /// The device asked for by name; `None` follows the default device of `kind`.
+    wanted: Option<String>,
     backoff: Backoff,
     /// Set while the stream is down (a fatal error): when to try reopening it.
     retry_at: Option<Instant>,
@@ -149,17 +144,13 @@ impl CpalCapture {
     /// loopback), else the default device `backend` selects, trying its fallback when the first
     /// choice cannot be opened.
     pub fn open(wanted: Option<&str>, backend: AudioBackend) -> Result<Self, String> {
-        let origin = Origin {
-            wanted: wanted.map(str::to_owned),
-            backend,
-        };
-        let mut capture = Self::open_once(wanted, backend)?;
-        capture.origin = origin;
+        let mut capture = Self::open_first(wanted, backend)?;
+        capture.wanted = wanted.map(str::to_owned);
         capture.backoff.opened(Instant::now());
         Ok(capture)
     }
 
-    fn open_once(wanted: Option<&str>, backend: AudioBackend) -> Result<Self, String> {
+    fn open_first(wanted: Option<&str>, backend: AudioBackend) -> Result<Self, String> {
         let host = cpal::default_host();
         if let Some(w) = wanted {
             let (dev, kind) = find_capture(&host, w)?;
@@ -178,6 +169,20 @@ impl CpalCapture {
             }
             (result, _) => result,
         }
+    }
+
+    /// Open the device again as the same kind of source. The first open may choose between the kinds; doing so again
+    /// would turn a loopback whose device went away into a recording of the microphone.
+    fn open_again(wanted: Option<&str>, kind: CaptureKind) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let dev = match wanted {
+            None => default_capture_device(&host, kind)?,
+            Some(w) => match find_capture(&host, w)? {
+                (dev, found) if found == kind => dev,
+                (_, found) => return Err(format!("'{w}' is now an {found} device, not {kind}")),
+            },
+        };
+        Self::open_device(&dev, kind)
     }
 
     fn open_device(dev: &cpal::Device, kind: CaptureKind) -> Result<Self, String> {
@@ -211,10 +216,7 @@ impl CpalCapture {
             rate: config.sample_rate,
             desc: format!("cpal {kind} '{desc}'"),
             kind,
-            origin: Origin {
-                wanted: None,
-                backend: AudioBackend::Auto,
-            },
+            wanted: None,
             backoff: Backoff::default(),
             retry_at: None,
             _stream: stream,
@@ -242,7 +244,7 @@ impl CpalCapture {
         if now < retry_at {
             return;
         }
-        match Self::open_once(self.origin.wanted.as_deref(), self.origin.backend) {
+        match Self::open_again(self.wanted.as_deref(), self.kind) {
             Ok(new) => {
                 log::info!("audio: capture reopened");
                 self.backoff.opened(now);
@@ -250,7 +252,6 @@ impl CpalCapture {
                 self.shared = new.shared;
                 self.rate = new.rate;
                 self.desc = new.desc;
-                self.kind = new.kind;
                 self._stream = new._stream;
                 self.retry_at = None;
             }

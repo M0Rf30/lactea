@@ -15,6 +15,26 @@ fn guarded(globals: &str, body: &str) -> bool {
     guarded_with(Options::default().max_loop_iterations, globals, body)
 }
 
+/// Globals that differ in leading underscores only, or are named like the emitter's own variables and locals.
+#[test]
+fn global_names_do_not_clash() {
+    let mut opts = Options::default();
+    opts.max_loop_iterations = Some(4);
+    let src = "float _a = 1; float a = 2; float loop_budget = 3; float nan_bits = 4; float fold0 = 5; float v_1 = 6;
+        shader_body { float v = 0; while (v < q1) v += v_1; ret = _a * a + loop_budget + nan_bits + fold0 + v; }";
+    let wgsl = translate(PassKind::Comp, src, &opts).unwrap().wgsl;
+    let mut names: Vec<&str> = wgsl
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("var<private> ")?.split(':').next())
+        .collect();
+    let declared = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert!(declared >= 7 && names.len() == declared, "{wgsl}");
+    assert!(!names.contains(&"g_v_1"), "{wgsl}");
+    naga::front::wgsl::parse_str(&wgsl).unwrap_or_else(|e| panic!("{e}: {wgsl}"));
+}
+
 #[test]
 fn counted_loops_are_left_alone() {
     for body in [

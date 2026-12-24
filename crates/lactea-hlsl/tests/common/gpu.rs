@@ -347,7 +347,17 @@ pub fn make_uniforms() -> MilkUniforms {
 }
 
 impl Gpu {
+    /// `None` without an adapter, a failure if `LACTEA_REQUIRE_GPU` is set.
     pub fn new() -> Option<Gpu> {
+        let gpu = Self::open();
+        assert!(
+            gpu.is_some() || std::env::var_os("LACTEA_REQUIRE_GPU").is_none(),
+            "no wgpu adapter (LACTEA_REQUIRE_GPU is set)"
+        );
+        gpu
+    }
+
+    fn open() -> Option<Gpu> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

@@ -3,6 +3,7 @@
 //! fixed deterministic inputs through the ABI bind layout.
 
 use lactea_abi::*;
+use std::sync::LazyLock;
 use wgpu::util::DeviceExt;
 
 pub const SIZE: u32 = 64;
@@ -357,7 +358,15 @@ impl Gpu {
         gpu
     }
 
-    fn open() -> Option<Gpu> {
+    /// Every harness of a test process uses one device, for the reason given at `lactea_testutil::gpu`: the Vulkan
+    /// loader of the CI runner crashes when parallel tests create or destroy devices.
+    fn device() -> Option<(wgpu::Device, wgpu::Queue, String)> {
+        static DEVICE: LazyLock<Option<(wgpu::Device, wgpu::Queue, String)>> =
+            LazyLock::new(Gpu::open_device);
+        DEVICE.clone()
+    }
+
+    fn open_device() -> Option<(wgpu::Device, wgpu::Queue, String)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -367,6 +376,11 @@ impl Gpu {
         let adapter_name = adapter.get_info().name;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        Some((device, queue, adapter_name))
+    }
+
+    fn open() -> Option<Gpu> {
+        let (device, queue, adapter_name) = Self::device()?;
         let n = SIZE;
         let main = tex2d(&device, &queue, n, n, &pattern(n, n, 0.3, 3.0));
         let blur = [

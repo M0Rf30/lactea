@@ -20,23 +20,23 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.8"
+version = "0.3.9"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/M0Rf30/lactea"
 
 [workspace.dependencies]
-lactea-abi = { path = "crates/lactea-abi", version = "0.3.8" }
-lactea-eel = { path = "crates/lactea-eel", version = "0.3.8" }
-lactea-preset = { path = "crates/lactea-preset", version = "0.3.8" }
-lactea-audio = { path = "crates/lactea-audio", version = "0.3.8" }
-lactea-hlsl = { path = "crates/lactea-hlsl", version = "0.3.8" }
-lactea-jpeg = { path = "crates/lactea-jpeg", version = "0.3.8" }
-lactea-render = { path = "crates/lactea-render", version = "0.3.8" }
-lactea-compare = { path = "crates/lactea-compare", version = "0.3.8" }
-lactea = { path = "crates/lactea", version = "0.3.8" }
-lactea-host = { path = "crates/lactea-host", version = "0.3.8" }
+lactea-abi = { path = "crates/lactea-abi", version = "0.3.9" }
+lactea-eel = { path = "crates/lactea-eel", version = "0.3.9" }
+lactea-preset = { path = "crates/lactea-preset", version = "0.3.9" }
+lactea-audio = { path = "crates/lactea-audio", version = "0.3.9" }
+lactea-hlsl = { path = "crates/lactea-hlsl", version = "0.3.9" }
+lactea-jpeg = { path = "crates/lactea-jpeg", version = "0.3.9" }
+lactea-render = { path = "crates/lactea-render", version = "0.3.9" }
+lactea-compare = { path = "crates/lactea-compare", version = "0.3.9" }
+lactea = { path = "crates/lactea", version = "0.3.9" }
+lactea-host = { path = "crates/lactea-host", version = "0.3.9" }
 lactea-testutil = { path = "crates/lactea-testutil" }
 
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }

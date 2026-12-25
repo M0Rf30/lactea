@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-25
+
+### Added
+
+- **eel:** Loop and memory budgets shared by a memory's contexts
+- **hlsl:** Bound the loops of preset shaders
+- **engine:** Prepare pipelines ahead of time, on any thread
+- **engine:** Budgets for preset expressions, on by default
+- **decode:** Configurable allocation bounds for JPEG, GIF and host images
+
+### Changed
+
+- **render:** Reuse uniform and vertex buffers and bind groups across frames
+- **eel:** Run per-vertex code many vertices at a time
+
+### Fixed
+
+- **render:** Warp shaders on GLES devices without independent blend
+- **render:** No panic when a frame is uploaded after the device was lost
+- **eel:** Raise the ns-eel2 nesting limit so real presets compile
+- Keep hostile presets within the documented limits ([#84](https://github.com/M0Rf30/lactea/pull/84))
+- **engine:** Keep the audio levels across automatic mode switches
+- Robustness of rendering, audio, presets and hosts ([#86](https://github.com/M0Rf30/lactea/pull/86))
+- Remaining review findings in tools, playlist, C API and app ([#87](https://github.com/M0Rf30/lactea/pull/87))
+
+
 ## [0.3.8] - 2026-12-22
 
 ### Added

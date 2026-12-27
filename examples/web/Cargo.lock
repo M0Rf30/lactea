@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "lactea"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "gif",
  "lactea-abi",
@@ -341,34 +341,35 @@ dependencies = [
 
 [[package]]
 name = "lactea-abi"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "lactea-audio"
-version = "0.3.6"
+version = "0.4.0"
 
 [[package]]
 name = "lactea-eel"
-version = "0.3.6"
+version = "0.4.0"
 
 [[package]]
 name = "lactea-hlsl"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "lactea-abi",
 ]
 
 [[package]]
 name = "lactea-host"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "ash",
  "image",
  "lactea",
  "lactea-jpeg",
+ "lactea-preset",
  "log",
  "objc2",
  "objc2-metal",
@@ -378,15 +379,15 @@ dependencies = [
 
 [[package]]
 name = "lactea-jpeg"
-version = "0.3.6"
+version = "0.4.0"
 
 [[package]]
 name = "lactea-preset"
-version = "0.3.6"
+version = "0.4.0"
 
 [[package]]
 name = "lactea-render"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "lactea-abi",
@@ -903,18 +904,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",

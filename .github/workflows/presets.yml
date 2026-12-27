@@ -116,7 +116,7 @@ jobs:
         with:
           name: bundle
           path: dist
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/lactea-presets-*.zip
